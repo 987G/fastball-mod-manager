@@ -1,11 +1,12 @@
-"""File mods: real install status, planning, and journaled install/uninstall runs."""
+"""File mods: real install status, planning, and journaled install/uninstall runs.
+A file mod changes game files through its "files" scripts, or is a game-file pack (packs.py)."""
 import json
 import re
 import subprocess
 from pathlib import Path
 from typing import Callable
 
-from . import procs
+from . import packs, procs
 from .config import Settings, write_json_atomic
 from .mods import Mod, expand
 
@@ -30,11 +31,70 @@ class StepFailed(Exception):
         super().__init__(procs.failure_text(f"mod {mod_id!r} {what}", tail, TAIL_LINES))
 
 
-def _run(mod: Mod, key: str, settings: Settings, log: Callable[[str], None] | None = None):
+class PackRefused(StepFailed):
+    """A game-file pack's step or status that cannot go on; its message is already plain."""
+
+    def __init__(self, mod_id: str, message: str, tail: str | None = None):
+        self.mod_id = mod_id
+        self.tail = message if tail is None else tail
+        Exception.__init__(self, message)
+
+
+class PackNote(PackRefused):
+    """A game-file pack's status that is no error: it is part-way between on and off (`kind`
+    "older" or "partly", see packs.PackPending) and the next Play finishes the job."""
+
+    def __init__(self, mod_id: str, message: str, kind: str):
+        super().__init__(mod_id, message)
+        self.kind = kind
+
+
+def _pack_text(mod: Mod, err: Exception) -> str:
+    if isinstance(err, packs.PackError):
+        return str(err)
+    return f"{mod.name}: cannot read or change its game files: {err}"   # OSError
+
+
+def _pack(mod: Mod, call, *args):
+    """packs.call(mod, ...) with PackError and OSError as PackRefused naming the mod (PackNote for
+    a pack that is part-way)."""
+    try:
+        return call(mod, *args)
+    except packs.PackPending as err:
+        raise PackNote(mod.id, str(err), err.kind) from err
+    except (packs.PackError, OSError) as err:
+        raise PackRefused(mod.id, _pack_text(mod, err)) from err
+
+
+def _run_pack(mod: Mod, action: str, settings: Settings, log) -> tuple[int, str]:
+    """A pack's install or uninstall, as _run answers for a script: (0, its log lines)."""
+    lines = []
+
+    def say(line: str) -> None:
+        lines.append(line)
+        if log:
+            log(line)
+
+    step = packs.install if action == "install" else packs.uninstall
+    try:
+        step(mod, settings, say)
+    except (packs.PackError, OSError) as err:
+        text = _pack_text(mod, err)
+        raise PackRefused(mod.id, text, "\n".join(lines + [text])) from err
+    return 0, "\n".join(lines)
+
+
+def _extra(profile) -> dict:
+    return {} if profile is None else {"profile": profile}
+
+
+def _run(mod: Mod, key: str, settings: Settings, log: Callable[[str], None] | None = None,
+         profile=None):
     """Run files[key] in files.cwd; return (exit code, combined stdout+stderr).
+    {profile} in the command is the profile Play uses (when given).
     A script that cannot start (missing cwd or executable) raises StepFailed."""
-    argv = procs.python_argv(expand(mod.files[key], mod, settings))
-    cwd = expand(mod.files["cwd"], mod, settings)
+    argv = procs.python_argv(expand(mod.files[key], mod, settings, _extra(profile)))
+    cwd = expand(mod.files["cwd"], mod, settings, _extra(profile))
     try:
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -55,15 +115,19 @@ def _tail(output: str) -> str:
     return "\n".join(output.splitlines()[-TAIL_LINES:])
 
 
-def is_installed(mod: Mod, settings: Settings) -> bool:
-    """The status script's answer; StepFailed if it fails (its output is then no answer)."""
-    code, output = _run(mod, "status", settings)
+def is_installed(mod: Mod, settings: Settings, profile=None) -> bool:
+    """The status script's answer for `profile`; StepFailed if it fails (its output is
+    then no answer). A game-file pack answers itself (PackRefused when it cannot say)."""
+    if mod.romfs is not None:
+        return _pack(mod, packs.is_installed, settings)
+    code, output = _run(mod, "status", settings, profile=profile)
     if code != 0:
         raise StepFailed(mod.id, _tail(output), what=f"status check failed (exit {code})")
     return re.search(mod.files["installed_when"], output) is not None
 
 
-def plan(selected: set[str], all_mods: list[Mod], settings: Settings) -> list[tuple[str, str]]:
+def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
+         profile=None) -> list[tuple[str, str]]:
     """Steps that bring every file mod's real state in line with `selected`.
     A mod whose last step was interrupted or failed (journal) gets a step toward the
     selection whatever its status says: the status reads one marker, the scripts change
@@ -72,7 +136,7 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings) -> list[tu
     redo = {mod_id for _, mod_id in pending_from_journal(settings)}
     uninstalls, installs = [], []
     for mod in all_mods:
-        if not mod.files:
+        if not mod.has_files:
             continue
         if mod.id in redo:
             if mod.id in selected:
@@ -80,7 +144,12 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings) -> list[tu
             else:
                 uninstalls.append(("uninstall", mod.id))
             continue
-        installed = is_installed(mod, settings)
+        if mod.romfs is not None:
+            if _pack(mod, packs.needs_step, settings, mod.id in selected):
+                (installs if mod.id in selected else uninstalls).append(
+                    ("install" if mod.id in selected else "uninstall", mod.id))
+            continue
+        installed = is_installed(mod, settings, profile)
         if mod.id in selected and not installed:
             installs.append(("install", mod.id))
         elif mod.id not in selected and installed:
@@ -97,8 +166,8 @@ def _write_journal(settings: Settings, entries: list[dict]) -> None:
 
 
 def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
-          log: Callable[[str], None]) -> None:
-    """Run each step's script in order, journaling it before and after.
+          log: Callable[[str], None], profile=None) -> None:
+    """Run each step's script in order ({profile} = `profile`), journaling it before and after.
     Refuses (GameRunning) before touching anything while mlb.exe runs and there are
     steps; with no steps it changes nothing (not even the journal) and never refuses.
     Stops at the first failing step (StepFailed). Steps an earlier apply left
@@ -110,7 +179,7 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
         raise GameRunning(games)
     by_id = {m.id: m for m in all_mods}
     carried = [e for e in _pending_entries(settings)
-               if e["step"][1] in by_id and by_id[e["step"][1]].files]
+               if e["step"][1] in by_id and by_id[e["step"][1]].has_files]
     entries = list(carried)
     for action, mod_id in steps:
         mod = by_id[mod_id]
@@ -120,7 +189,10 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
         entries.append(entry)
         _write_journal(settings, entries)
         try:
-            code, output = _run(mod, action, settings, log)
+            if mod.romfs is not None:
+                code, output = _run_pack(mod, action, settings, log)
+            else:
+                code, output = _run(mod, action, settings, log, profile)
         except StepFailed as err:
             entry["output"] = err.tail
             entry["status"] = "failed"

@@ -1,0 +1,19 @@
+{
+ "art": "ICON_MILESTONE_GOLD_INNINGSPITCHED_LG",
+ "card": "release/card.json",
+ "features": "release/features.md",
+ "name": "Rotation Order",
+ "version": "1",
+ "order": 75,
+ "description": "Fixes your Road to the Show starter being left out of the playoffs, and orders your team's rotation by OVR and this season's pitching (WAR per inning, K/9, wins) instead of OVR alone. In the playoffs, rested starters go in that order; the MVP or Cy Young favorite is the ace and a Cy Young top-3 pitcher starts no lower than 3rd. Other teams are unchanged.",
+ "patches": "patches.txt",
+ "runtime": {
+  "branch": "mod/rotation-order",
+  "env_on": {
+   "MLB_ROTATION_ORDER": "1"
+  },
+  "env_off": {
+   "MLB_ROTATION_ORDER": "0"
+  }
+ }
+}

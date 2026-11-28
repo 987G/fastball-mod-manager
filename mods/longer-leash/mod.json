@@ -1,0 +1,10 @@
+{
+ "art": "ICON_MILESTONE_SILVER_INNINGSPITCHED_LG",
+ "card": "release/card.json",
+ "features": "release/features.md",
+ "name": "Longer Leash",
+ "version": "1",
+ "order": 76,
+ "description": "Starters who are dealing stay in longer: the game's own reward for pitching well (strikeouts, few hits and walks) now also counts in the 8th and 9th innings instead of stopping after the 7th, so complete games can happen without a no-hitter. Tired pitchers still come out.",
+ "patches": "patches.txt"
+}

@@ -9,9 +9,9 @@ from dataclasses import fields, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import actions, applier, builder, config, launcher, mods, procs, profiles, releases
+from . import actions, applier, builder, config, launcher, mods, packs, procs, profiles, releases
 from . import features as feature_list
 from .config import Settings
 
@@ -28,10 +28,15 @@ ART_FILE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpe
 PING = {"app": "show-mod-manager"}  # GET /api/ping: a second start knows the port is ours
 
 
+def _url_id(mod_id: str) -> str:
+    """A mod id (its folder name, spaces, "+" and brackets included) as one URL path part."""
+    return quote(mod_id, safe="")
+
+
 def art_url(mod) -> str | None:
     """Where the page gets a mod's picture: its own image file, or a game art name from CROSS/LIVE."""
     if mod.art_file:
-        return f"/modart/{mod.id}"
+        return f"/modart/{_url_id(mod.id)}"
     if isinstance(mod.art, str) and ART_NAME.match(mod.art):
         return f"/art/{mod.art}"
     return None
@@ -151,6 +156,7 @@ class App:
         self._lock = threading.Lock()
         self._installed: dict[str, bool | None] = {}
         self._status_errors: dict[str, str] = {}  # mod id -> why its status check failed
+        self._status_notes: dict[str, str] = {}  # mod id -> a pack part-way: "older" or "partly"
         self._refreshes = 0  # installed-status refreshes started
         self._shown = 0  # the refresh whose answers are cached
         self._games: tuple[float, list] = (0.0, [])
@@ -215,20 +221,30 @@ class App:
             all_mods = mods.load_all(self.settings)
         except (mods.ManifestError, OSError):
             return
-        result, errors = {}, {}
+        result, errors, notes = {}, {}, {}
+        profile = self._current_profile(all_mods)  # a mod's status may depend on it
+        selected = set(self._selected_or_none(all_mods))
         for mod in all_mods:
-            if not mod.files:
+            if not mod.has_files:
                 result[mod.id] = None
                 continue
             try:
-                result[mod.id] = applier.is_installed(mod, self.settings)
+                result[mod.id] = applier.is_installed(mod, self.settings, profile)
+            except applier.PackNote as note:  # a pack part-way: the next Play finishes it
+                result[mod.id] = None
+                if note.kind != "missing":
+                    notes[mod.id] = note.kind
+                elif mod.id in selected:  # it gained a file the game lacks: Play refuses to switch it on
+                    errors[mod.id] = str(note)
+                else:  # ... but takes the older version out
+                    notes[mod.id] = "older"
             except Exception as err:  # a status script that fails or cannot run: unknown
                 result[mod.id] = None
                 errors[mod.id] = str(err)
         with self._lock:
             if generation > self._shown:
                 self._shown = generation
-                self._installed, self._status_errors = result, errors
+                self._installed, self._status_errors, self._status_notes = result, errors, notes
 
     def refresh_in_background(self) -> None:
         threading.Thread(target=self.refresh_installed, daemon=True).start()
@@ -307,18 +323,25 @@ class App:
         # its atomic write (Windows), and an in-progress step reads as interrupted.
         redo = (set() if session["status"] in launcher.BUSY else
                 {mod_id for _, mod_id in applier.pending_from_journal(self.settings)})
+        names = {m.id: m.name for m in all_mods}
         out["mods"] = [{"id": m.id, "name": m.name, "description": m.description, "art": m.art,
                         "on": m.id in selected, "installed": self._installed.get(m.id),
                         "status_error": self._status_errors.get(m.id),
-                        "redo": bool(m.files) and m.id in redo,
-                        "has_files": bool(m.files), "has_runtime": bool(m.runtime),
+                        "status_note": self._status_notes.get(m.id),
+                        "redo": m.has_files and m.id in redo,
+                        "has_files": m.has_files, "has_runtime": bool(m.runtime),
                         "branch": (m.runtime or {}).get("branch") or None,
                         "has_server": bool(m.server), "own_profile": m.profile == "own",
                         "has_patches": bool(m.patches), "art_url": art_url(m),
-                        "card_url": f"/modcard/{m.id}" if m.card else None,
-                        "card_text": m.card_text, "features": m.features, "version": m.version}
+                        "card_url": f"/modcard/{_url_id(m.id)}" if m.card else None,
+                        "card_text": m.card_text, "features": m.features, "version": m.version,
+                        "needs": [{"id": n, "name": names.get(n, n), "on": n in selected}
+                                  for n in m.needs],
+                        "folders": list(m.folders)}
                        for m in all_mods]
         out["selected"] = selected
+        out["play_block"] = (out["play_block"] or launcher.missing_needs(set(selected), all_mods)
+                             or packs.clash(set(selected), all_mods))
         try:
             out["build"] = builder.state(self.settings)
         except builder.BuildFailed as err:
@@ -481,7 +504,7 @@ class App:
         pending = {mod_id for _, mod_id in applier.pending_from_journal(settings)}
         steps, names = [], {}
         for mod in all_mods:
-            if not mod.files or records.get(mod.id) in (None, release):
+            if not mod.has_files or records.get(mod.id) in (None, release):
                 continue
             if mod.id not in pending and not self._files_in_game(mod, settings, "updated"):
                 continue
@@ -526,7 +549,7 @@ class App:
         name = mod.name if mod else mod_id
         if mod is not None and mod_id in self._selected_or_none(all_mods):
             raise _Stopped(f"{name} is switched on; turn it off first, then remove it.")
-        if mod is not None and mod.files and mod_id in releases.installed(settings):
+        if mod is not None and mod.has_files and mod_id in releases.installed(settings):
             pending = {i for _, i in applier.pending_from_journal(settings)}
             if mod_id in pending or self._files_in_game(mod, settings, "removed"):
                 log(f"Taking {name}'s files out of the game ...")
@@ -598,7 +621,9 @@ class App:
             return {"opened": page}
         all_mods = mods.load_all(self.settings)
         path = actions.folder_for(what, self.settings, {m.id: m.folder for m in all_mods},
-                                  self._current_profile(all_mods))
+                                  self._current_profile(all_mods),
+                                  {f"{m.id}:{name}": path for m in all_mods
+                                   for name, path in m.folders.items()})
         actions.open_folder(path)
         return {"opened": str(path)}
 

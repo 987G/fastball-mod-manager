@@ -11,8 +11,11 @@ from app import __main__ as app_main
 from app import applier, builder, config, launcher, mods
 
 FAKE_GAME = [sys.executable, "-c", "import time; time.sleep(1)"]
-FAKE_SERVER = ["python", "-c",
-               "print('listening on 127.0.0.1:10010', flush=True); import time; time.sleep(60)"]
+FAKE_SERVER = ["python", "-c",  # the packages server: it listens on the Packages port ({port})
+               "import sys, time; print('listening on 127.0.0.1:' + sys.argv[1], flush=True); time.sleep(60)",
+               "{port}"]
+FAKE_WATCHER = ["python", "-c",  # a server without a port (Face Scan's folder watcher)
+                "import time; print('face scan: watching C:/faces', flush=True); time.sleep(60)"]
 
 
 class LaunchEnvTests(unittest.TestCase):
@@ -203,9 +206,13 @@ class PlayTests(unittest.TestCase):
         self.servers = []
         real_spawn = launcher._spawn_server
 
-        def spawn(argv, cwd):
-            proc = real_spawn(argv, cwd)
+        self.server_envs = []
+        self.applied = []
+
+        def spawn(argv, cwd, env):
+            proc = real_spawn(argv, cwd, env)
             self.servers.append(proc)
+            self.server_envs.append(env)
             return proc
 
         patches = [
@@ -213,7 +220,8 @@ class PlayTests(unittest.TestCase):
             mock.patch("app.procs.running_games", return_value=[]),
             mock.patch("app.procs.port_owner", return_value=None),
             mock.patch("app.applier.plan", return_value=[("install", "rtts-bundle")]),
-            mock.patch("app.applier.apply", side_effect=lambda *a: self.calls.append("apply")),
+            mock.patch("app.applier.apply",
+                       side_effect=lambda *a: (self.calls.append("apply"), self.applied.append(a))),
             mock.patch("app.builder.state", return_value={"up_to_date": True}),
             mock.patch("app.builder.build", side_effect=self._build),
             mock.patch("app.builder.stage_runtime", side_effect=lambda *a: self.calls.append("stage")),
@@ -244,6 +252,56 @@ class PlayTests(unittest.TestCase):
 
     def _launched(self):
         return [c for c in self.calls if isinstance(c, tuple) and c[0] == "launch"]
+
+    def _face(self):
+        self.bundle.name = "RTTS Equipment & Packages"
+        return mods.Mod(
+            id="face-scan", name="Face Scan", description="", folder=self.bundle.folder.parent / "face-scan",
+            art="", files=None, server=None, profile=None, order=30, needs=["rtts-bundle"],
+            runtime={"branch": "mod/face-scan-net", "env_on": {"MLB_FACESCAN": "{mod}"}, "env_off": {}})
+
+    def test_play_refuses_missing_need(self):
+        face = self._face()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]):
+            launcher.play({"face-scan", "pitch-types"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "error")
+        self.assertEqual(self.session.message,
+                         "Face Scan needs RTTS Equipment & Packages switched on.")
+        applier.plan.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.servers, [])
+        self.assertEqual(self._launched(), [])
+
+    def test_missing_needs_names_the_mods(self):
+        face = self._face()
+        all_mods = [self.bundle, self.pitch, face]
+        self.assertIsNone(launcher.missing_needs({"face-scan", "rtts-bundle"}, all_mods))
+        self.assertIsNone(launcher.missing_needs({"rtts-bundle"}, all_mods))
+        self.assertEqual(launcher.missing_needs({"face-scan"}, all_mods),
+                         "Face Scan needs RTTS Equipment & Packages switched on.")
+        face.needs = ["gone"]
+        self.assertEqual(launcher.missing_needs({"face-scan"}, all_mods),
+                         "Face Scan needs the mod 'gone', which is not in the mods folder.")
+
+    def test_server_gets_launch_env(self):
+        face = self._face()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]):
+            launcher.play({"face-scan", "rtts-bundle"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        [env] = self.server_envs
+        self.assertEqual(env["MLB_PROFILE"], str(self.game / "profile"))
+        self.assertEqual(env["MLB_ROMFS"], str(self.game / "game" / "romfs"))
+        self.assertEqual(env["MLB_FACESCAN"], os.path.normpath(str(face.folder)))
+        self.assertEqual(env["MLB_NETPROBE"], "1")
+        self.assertEqual(env["PATH"], os.environ["PATH"])
+
+    def test_profile_ready_before_file_steps_which_get_it(self):
+        launcher.play({"rtts-bundle"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        applier.plan.assert_called_once()
+        self.assertEqual(applier.plan.call_args.args[3], self.game / "profile")
+        self.assertLess(self.calls.index("profile"), self.calls.index("apply"))
+        self.assertEqual(self.applied[0][4:], (self.game / "profile",))
 
     def test_play_refuses_while_game_runs(self):
         exe = str(self.game / "mlb.exe")  # the install's own game
@@ -434,6 +492,53 @@ class PlayTests(unittest.TestCase):
         self.assertIn("4242", self.session.message)
         self.assertEqual(self._launched(), [])
         self.assertEqual(self.servers, [])
+
+    def _watcher(self):
+        """Face Scan as v2 ships it: a server with no port (its folder watcher), a switch, no needs."""
+        return mods.Mod(
+            id="face-scan", name="Face Scan", description="", folder=self.bundle.folder.parent / "face-scan",
+            art="", files=None, profile=None, order=60,
+            runtime={"branch": "mod/face-values", "env_on": {"MLB_FACEVALUES": "1"},
+                     "env_off": {"MLB_FACEVALUES": "off"}},
+            server={"cwd": "{state}", "cmd": FAKE_WATCHER, "ready": "face scan: watching"})
+
+    def test_server_without_port_skips_port_check(self):
+        """Only a server that is given the Packages port ({port} in its cmd) needs it free."""
+        face = self._watcher()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]), \
+                mock.patch("app.procs.port_owner", return_value=4242) as owner:
+            launcher.play({"face-scan"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        owner.assert_not_called()
+        self.assertEqual(len(self.servers), 1)
+        self.assertEqual(self.servers[0].args[-1], FAKE_WATCHER[-1])
+        self.assertTrue(any(line.startswith("[server] face scan: watching") for line in self.session.log))
+        self.assertEqual(self.server_envs[0]["MLB_FACEVALUES"], "1")
+        self.assertEqual(self.server_envs[0]["MLB_PROFILE"], str(self.game / "profile"))
+        self.assertEqual(len(self._launched()), 1)
+
+    def test_two_servers_start(self):
+        """The packages server and Face Scan's watcher both start, each waiting for its own ready line."""
+        face = self._watcher()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]):
+            launcher.play({"rtts-bundle", "face-scan"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        self.assertEqual(len(self.servers), 2)
+        self.assertEqual([p.args[-1] for p in self.servers], ["10010", FAKE_WATCHER[-1]])
+        self.assertTrue(all(p.poll() is not None for p in self.servers))   # both stopped after the game
+        self.assertTrue(any(line.startswith("[server] listening") for line in self.session.log))
+        self.assertTrue(any(line.startswith("[server] face scan: watching") for line in self.session.log))
+        self.assertEqual(len(self._launched()), 1)
+
+    def test_packages_server_still_checks_its_port_beside_face_scan(self):
+        face = self._watcher()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]), \
+                mock.patch("app.procs.port_owner", return_value=4242):
+            launcher.play({"rtts-bundle", "face-scan"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "error")
+        self.assertIn("10010", self.session.message)
+        self.assertEqual(self.servers, [])
+        self.assertEqual(self._launched(), [])
 
     def test_play_stops_when_server_never_ready(self):
         self.bundle.server = dict(self.bundle.server, cmd=["python", "-c", "print('nope')"])

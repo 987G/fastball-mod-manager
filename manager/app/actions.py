@@ -37,10 +37,13 @@ def backup_profile(profile: Path) -> Path:
     return target
 
 
-def folder_for(what, settings: Settings, mod_folders: dict[str, Path], profile: Path) -> Path:
-    """The folder a UI "open" request names; ActionError(400) for anything not whitelisted."""
+def folder_for(what, settings: Settings, mod_folders: dict[str, Path], profile: Path,
+               named: dict[str, Path] | None = None) -> Path:
+    """The folder a UI "open" request names; ActionError(400) for anything not whitelisted.
+    `named` maps "<mod id>:<name>" to a folder a mod's manifest lists under "folders"."""
     if not isinstance(what, str):
-        raise ActionError('expected {"what": "profile" | "mods" | "mod:<id>" | "logs" | "build"}')
+        raise ActionError('expected {"what": "profile" | "mods" | "mod:<id>" | "mod:<id>:<name>"'
+                          ' | "logs" | "build"}')
     if what == "profile":
         return Path(profile)
     if what == "mods":
@@ -53,6 +56,13 @@ def folder_for(what, settings: Settings, mod_folders: dict[str, Path], profile: 
         return Path(settings.build_out)
     if what.startswith("mod:") and what[4:] in mod_folders:
         return Path(mod_folders[what[4:]])
+    if what.startswith("mod:") and what[4:] in (named or {}):
+        path = Path(named[what[4:]]).resolve()
+        mod_id = what[4:].split(":", 1)[0]
+        root = Path(mod_folders[mod_id]).resolve() if mod_id in mod_folders else None
+        if root is not None and path != root and path.is_relative_to(root):
+            path.mkdir(parents=True, exist_ok=True)   # declared folders only, inside the mod folder
+        return path
     raise ActionError(f"cannot open {what!r}")
 
 

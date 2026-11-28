@@ -1,0 +1,10 @@
+{
+ "art": "ICON_MILESTONE_DIAMOND_STRIKEOUTS_LG",
+ "card": "release/card.json",
+ "features": "release/features.md",
+ "name": "Stuff Counts",
+ "version": "1",
+ "order": 77,
+ "description": "Pitchers' OVR now counts their stuff: fastball velocity and how much their pitches break make up about a quarter of it. Upgrading a pitch in Road to the Show raises your OVR. Every pitcher is re-rated, with the league's average OVR kept where it was.",
+ "patches": "patches.txt"
+}

@@ -381,6 +381,34 @@ class LoadTests(unittest.TestCase):
                 self.assertIn("odd-mod", str(cm.exception))
 
 
+    def test_needs_parsed(self):
+        _write(self.settings.mods / "face", '{"name": "Face", "needs": ["rtts-bundle"]}')
+        _write(self.settings.mods / "plain", '{"name": "Plain"}')
+        by_id = {m.id: m for m in mods.load_all(self.settings)}
+        self.assertEqual(by_id["face"].needs, ["rtts-bundle"])
+        self.assertEqual(by_id["plain"].needs, [])
+        for bad in ('"rtts-bundle"', '[1]', '[""]'):
+            with self.subTest(needs=bad):
+                _write(self.settings.mods / "face", '{"name": "Face", "needs": %s}' % bad)
+                with self.assertRaises(mods.ManifestError) as cm:
+                    mods.load_all(self.settings)
+                self.assertIn("face", str(cm.exception))
+
+    def test_folders_resolve_inside_the_mod_folder(self):
+        folder = self.settings.mods / "face"
+        _write(folder, '{"name": "Face", "folders": {"faces": "faces"}}')
+        _write(self.settings.mods / "plain", '{"name": "Plain"}')
+        by_id = {m.id: m for m in mods.load_all(self.settings)}
+        self.assertEqual(by_id["face"].folders, {"faces": (folder / "faces").resolve()})
+        self.assertEqual(by_id["plain"].folders, {})
+        for bad in ('{"out": "../elsewhere"}', '["faces"]', '{"faces": 3}', '{"a:b": "x"}'):
+            with self.subTest(folders=bad):
+                _write(folder, '{"name": "Face", "folders": %s}' % bad)
+                with self.assertRaises(mods.ManifestError) as cm:
+                    mods.load_all(self.settings)
+                self.assertIn("face", str(cm.exception))
+
+
 class ExpandTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

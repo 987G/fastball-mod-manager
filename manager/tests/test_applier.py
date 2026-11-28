@@ -61,6 +61,22 @@ class ApplierTests(unittest.TestCase):
         self._marker(mod).write_text("x")
         self.assertTrue(applier.is_installed(mod, self.settings))
 
+    def test_file_step_expands_profile(self):
+        mod = self._mod("a")
+        record = "import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); print('ok')"
+        mod.files["install"] = ["python", "-c", record, "{mod}/seen", "{profile}"]
+        mod.files["status"] = ["python", "-c", "import sys; print('profile=' + sys.argv[1])",
+                               "{profile}"]
+        mod.files["installed_when"] = "profile=P:.here$"
+        profile = Path(r"P:\here")
+        applier.apply([("install", "a")], [mod], self.settings, lambda line: None, profile)
+        self.assertEqual((mod.folder / "seen").read_text(), r"P:\here")
+        self.assertTrue(applier.is_installed(mod, self.settings, profile))
+        self.assertFalse(applier.is_installed(mod, self.settings, Path(r"Q:\else")))
+        with mock.patch("app.applier.is_installed", return_value=True) as check:
+            applier.plan({"a"}, [mod], self.settings, profile)
+        check.assert_called_once_with(mod, self.settings, profile)
+
     def test_scripts_run_under_python_exe(self):
         mod = self._mod("a")
         real = applier.procs.python_exe()

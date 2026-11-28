@@ -325,7 +325,7 @@ index a54f9c3..00e6cd5 100644
  
  void *rt_patch_page(void) {
 diff --git a/runtime/mlb/boot.c b/runtime/mlb/boot.c
-index 8fb9bc7..9098940 100644
+index 8fb9bc7..cb40c95 100644
 --- a/runtime/mlb/boot.c
 +++ b/runtime/mlb/boot.c
 @@ -12,10 +12,12 @@
@@ -349,7 +349,7 @@ index 8fb9bc7..9098940 100644
      void tutorials_apply(void);
      tutorials_apply();   // tutorials.c: MLB_KEEP_TUTORIALS, the list of finished tutorials kept in the profile
      void rtts_autosave_apply(void);
-@@ -139,6 +142,7 @@ void rt_boot(void) {
+@@ -139,15 +142,18 @@ void rt_boot(void) {
      cache_storage_apply();   // cache_storage.c: MLB_CACHE_STORAGE, <profile>/cache/0 for the game's FS_GameData
      rt_patches_init();
      res_apply();   // fastball, resolution.c: MLB_RENDER_SCALE rewrites the scene size table before the game reads it
@@ -357,7 +357,10 @@ index 8fb9bc7..9098940 100644
      cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
      cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
      cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
-@@ -148,6 +152,7 @@ void rt_boot(void) {
++    { void rotation_order_apply(void); rotation_order_apply(); }   // rotation_order.c: MLB_ROTATION_ORDER (before the seal)
+     void mlb_heap_init(void);
+     mlb_heap_init();   // heap.c: the census callback (MLB_TRACE=perf, MLB_HEAP_CENSUS=1)
+     hostfn_seal();
      rt_log("boot: guest starts %llu ms after process start",
             (unsigned long long)(plat_process_uptime_ns() / 1000000));
      rt_guest_start_ns = kern_now_ns();
@@ -6077,6 +6080,390 @@ index 0000000..b90d8f5
 +    }
 +    rt_log("quirkmod: new-season trigger installed (slot %#llx -> %#llx)", (unsigned long long)SLOT_SEASON,
 +           (unsigned long long)sh);
++}
+diff --git a/runtime/mlb/rotation_order.c b/runtime/mlb/rotation_order.c
+new file mode 100644
+index 0000000..6526b2d
+--- /dev/null
++++ b/runtime/mlb/rotation_order.c
+@@ -0,0 +1,378 @@
++// fastball, Rotation Order (TheShow/mods/rotation-order): the Road to the Show player's team orders its starting
++// rotation by OVR and this season's pitching, instead of by OVR alone. Other teams are unchanged.
++// Score = OVR + 2 x (OVR - 85 when above 85) + 6 x WAR per 200 IP + 1.5 x (K/9 - 8) + 2 x W (rates evened out with 60
++// average innings). Elite OVR counts triple, so a 96 coming back from an injury still leads (user 2026-11-26).
++// Playoffs: #1 on his league's MVP or Cy Young favorites list makes him the ace; on its Cy Young favorites list (the game's top 3)
++// he is no lower than 3rd.
++//
++// Game 1.0.20, read statically (atlas, 2026-11-26): f_70007325c0 builds a team's rotation. Its second pass fills a
++// list of 16-byte records {roster entry pointer, float score} on its stack, the score being the pitcher's rating byte
++// (attr+0x27, or rating 0), sorts the first N (<= 5) with qsort f_7001c20160(base, n, 0x10, f_700184a478) at
++// 0x7000732f64 (descending by score), then places them into rotation slots 1..5 in that order. The patch (set
++// rotation_order, mods/rotation-order/patches.txt) turns that `bl f_7001c20160` into `bl HOOK_SORT`; the host function
++// below adds weight x WAR to each score when the RTTS player is in the list, then runs the game's qsort itself.
++// The builder runs after roster changes and when the postseason starts (setting 0x14 = 6), not every day; at the
++// postseason the RTTS team is ordered by order_rtts_team before every game (setup_hook) and after every energy
++// re-sort (resort_hook), see there.
++//
++// WAR (pitching only, so a two-way player's hitting never counts): runs saved against a replacement pitcher over his
++// innings, RA9 being the mean of ERA and FIP, 10 runs a win:
++//     FIP = (13 HR + 3 (BB + HBP) - 2 K) / IP + 3.10,  WAR = (5.20 - (ERA + FIP) / 2) * IP / 9 / 10
++// Season stats: see rtts_line (the RTTS player) and roster_line (everyone else). f_700183eafc(rec, id) reads a stat
++// as a float in s0. Ids (s16 0..0x15, then bytes): 9 ER, 0x0c K, 0x13 outs, 0x3b HR, 0x3e BB, 0x48 HBP.
++//
++// MLB_ROTATION_ORDER=1 turns it on (hook always registered; off = the plain qsort).
++// Weights: MLB_ROTATION_W_RATE (6), MLB_ROTATION_W_K9 (1.5), MLB_ROTATION_W_WIN (2), MLB_ROTATION_ELITE_OVR (85),
++// MLB_ROTATION_ELITE_EXTRA (2). MLB_ROTATION_PROBE=1 logs each reorder;
++// with it, MLB_ROTATION_TEST_ALL=1 scores every team's rotation (tests only).
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "cfg.h"
++#include "host.h"
++
++#define HOOK_SORT 0x7004b90000ull       // = mods/rotation-order/tools/make_patches.py HOOK_SORT
++#define F_QSORT 0x7001c20160ull         // qsort(base, n, size, cmp)
++#define HOOK_SETUP 0x7004b90030ull      // = make_patches.py HOOK_SETUP (game setup: each team's starter pick)
++#define F_PICK 0x700184c1e4ull          // (R, &out, flag): the starter at the cursor (flag 1: skip a tired one)
++#define HOOK_RESORT 0x7004b90040ull     // = make_patches.py HOOK_RESORT (the end of the energy re-sort f_7000735d00)
++#define F_RESET 0x7000753960ull         // (R): rotation cursor back to slot 1
++#define HOOK_VIEW 0x7004b90050ull       // = make_patches.py HOOK_VIEW (Up Next, calendar, matchup: starter k games ahead)
++#define F_PREVIEW 0x700075487cull       // (R, k, &out) (Perks++ may redirect it; it is called, not patched, here)
++#define HOOK_SCREEN 0x7004b90060ull     // = make_patches.py HOOK_SCREEN (the Pitching Rotation screen's team lookup)
++#define F_TEAM_ROSTER 0x700181ad74ull   // (table, team, &R) -> bit 0: R = that team's roster/rotation object
++#define RESTED 250                      // energy (P+0xa3, 0..255) counted as fully rested (MLB_ROTATION_RESTED)
++                                        // (200 = the game's own cutoff let the ace back after one off day, user 2026-11-26)
++#define LOOKUP_PTR 0x700227e6c0ull      // roster table; f_700181a6fc(table, 0xd06) = the RTTS player's entry
++#define F_LOOKUP 0x700181a6fcull
++#define RTTS_PLAYER 0xd06
++#define F_PLAYER_SEASON 0x70006b7f54ull // (entry, &rec): his season record
++#define F_STAT_OF 0x700183eafcull       // (rec, id) -> float in s0
++#define F_SETTING 0x7001824b74ull       // (id) -> setting byte; 0x14 = season phase (4 regular, 6..8 postseason)
++#define CRH_PTR 0x7002c5b020ull         // D_CR_HISTORY, the RTTS player's career lines (Perks++ perkspp.c)
++#define CRH_SLOTS 111
++#define AWARDS_PTR 0x700464fd70ull      // award race (f_700180ef20): league*0x1518 + award*0xd8, top 3 player ids s16 at
++                                        // +0x20/+0x68/+0xb0 (f_700180f368); award 1 = Cy Young (news "Cy Young Favorites")
++#define RTTS_BLOCK_PTR 0x7002c53e50ull  // the Road to the Show block (Perks++); 0 outside a career
++
++enum { ST_ER = 0x09, ST_K = 0x0c, ST_OUTS = 0x13, ST_W = 0x1f, ST_HR = 0x3b, ST_BB = 0x3e, ST_HBP = 0x48 };
++
++static int g_on, g_probe, g_all;   // g_all: MLB_ROTATION_TEST_ALL=1 (tests only) scores every team
++static uint64_t g_mine;   // the RTTS player's entry when this sort is his team's
++static float g_w_rate = 6.0f, g_w_k9 = 1.5f, g_w_win = 2.0f;
++static int g_rested = RESTED;
++static float g_elite = 85.0f, g_elite_extra = 2.0f;   // each OVR point above 85 counts 1 + 2 = 3 times
++
++static uint64_t rd64(uint64_t a) { return a ? *(const uint64_t *)(uintptr_t)a : 0; }
++
++static float stat_of(Cpu *c, uint64_t rec, int id) {
++    rt_call(c, F_STAT_OF, 2, rec, (uint64_t)id);
++    uint32_t bits = (uint32_t)c->v[0];
++    float f;
++    memcpy(&f, &bits, 4);
++    return f;
++}
++
++typedef struct { float outs, er, k, hr, bb, hbp, w; } Line;
++
++static float war_from(Line t, float *ip, float *era, float *fip) {
++    *ip = *era = *fip = 0;
++    if (t.outs <= 0) return 0;
++    *ip = t.outs / 3.0f;
++    *era = t.er * 9.0f / *ip;
++    *fip = (13.0f * t.hr + 3.0f * (t.bb + t.hbp) - 2.0f * t.k) / *ip + 3.10f;
++    return (5.20f - (*era + *fip) / 2.0f) * *ip / 90.0f;
++}
++
++// Season part of the score (user 2026-11-26: "a combo of OVR, WAR/IP, K/9, W"). Rates are evened out with REG_IP
++// innings of an average pitcher (0 WAR, 8 K/9), so a short or injured season counts for less but is not punished
++// for the missed time:  6 x WAR per 200 IP + 1.5 x (K/9 - 8) + 2 x W.
++#define REG_IP 60.0f
++static float season_points(Line t, float *war, float *rate, float *k9) {
++    float ip, era, fip;
++    *war = war_from(t, &ip, &era, &fip);
++    *rate = *war * 200.0f / (ip + REG_IP);
++    *k9 = (t.k + 8.0f / 9.0f * REG_IP) * 9.0f / (ip + REG_IP);
++    return g_w_rate * *rate + g_w_k9 * (*k9 - 8.0f) + g_w_win * t.w;
++}
++
++// The RTTS player: the roster's records stay empty for him; his lines are in the career history D_CR_HISTORY
++// (*CRH_PTR): 0x66-byte stat lines at +0x18 (same layout as a stat record: s16 id*2, bytes at 0x2c + id - 0x16), the
++// season of each at +0x6240 (u32, 0xffffffff unused). This season = every line of the newest season (all levels).
++// Seen 2026-11-26: newest MLB line 576 outs, 64 ER, 156 K, 17 W = the user's season.
++static Line rtts_line(void) {
++    Line t = {0};
++    uint64_t crh = rd64(CRH_PTR);
++    if (!crh) return t;
++    uint32_t latest = 0;
++    int any = 0;
++    for (int s = 0; s < CRH_SLOTS; s++) {
++        uint32_t y = *(const uint32_t *)(uintptr_t)(crh + 0x6240 + (uint64_t)s * 4);
++        if (y != 0xffffffffu && (!any || y > latest)) latest = y, any = 1;
++    }
++    for (int s = 0; any && s < CRH_SLOTS; s++) {
++        if (*(const uint32_t *)(uintptr_t)(crh + 0x6240 + (uint64_t)s * 4) != latest) continue;
++        const uint8_t *r = (const uint8_t *)(uintptr_t)(crh + 0x18 + (uint64_t)s * 0x66);
++        t.outs += *(const int16_t *)(r + ST_OUTS * 2), t.er += *(const int16_t *)(r + ST_ER * 2);
++        t.k += *(const int16_t *)(r + ST_K * 2);
++        t.hr += r[0x2c + ST_HR - 0x16], t.bb += r[0x2c + ST_BB - 0x16], t.hbp += r[0x2c + ST_HBP - 0x16];
++        t.w += r[0x2c + ST_W - 0x16];
++    }
++    return t;
++}
++
++// Everyone else: in the regular season the game's own pick f_70006b7f54 (entry+0x08 in MLB); in the postseason
++// (phase setting 0x14 = 6..8) entry+0x08 holds postseason games only, so the regular season's record at entry+0x18
++// (seen 2026-11-26: its innings match the save's season lines for all four Brewers starters).
++static int postseason(Cpu *c);
++static Line roster_line(Cpu *c, uint64_t entry) {
++    Line t = {0};
++    uint64_t rec = 0;
++    if (postseason(c)) {
++        rec = rd64(entry + 0x18);
++    } else {
++        uint64_t sp = c->sp;
++        c->sp = (sp - 0x100) & ~0xfull;
++        uint64_t out = c->sp + 0x80;
++        *(uint64_t *)(uintptr_t)out = 0;
++        rt_call(c, F_PLAYER_SEASON, 2, entry, out);
++        rec = rd64(out);
++        c->sp = sp;
++    }
++    if (!rec) return t;
++    t.outs = stat_of(c, rec, ST_OUTS);
++    if (t.outs <= 0) return t;
++    t.er = stat_of(c, rec, ST_ER), t.k = stat_of(c, rec, ST_K), t.hr = stat_of(c, rec, ST_HR);
++    t.bb = stat_of(c, rec, ST_BB), t.hbp = stat_of(c, rec, ST_HBP), t.w = stat_of(c, rec, ST_W);
++    return t;
++}
++
++// 1..3 when the RTTS player is on a league's favorites list for an award (0 MVP, 1 Cy Young; the game keeps only
++// the top 3), else 0.
++static int award_place(int award) {
++    uint64_t A = rd64(AWARDS_PTR);
++    for (int lg = 0; A && lg < 2; lg++)
++        for (int k = 0; k < 3; k++)
++            if (*(const int16_t *)(uintptr_t)(A + (uint64_t)lg * 0x1518 + (uint64_t)award * 0xd8 + 0x20 + (uint64_t)k * 0x48) == RTTS_PLAYER)
++                return k + 1;
++    return 0;
++}
++static int cy_place(void) { return award_place(1); }
++
++static int postseason(Cpu *c) {
++    int phase = (int)(rt_call(c, F_SETTING, 1, (uint64_t)0x14) & 0xff);
++    return phase >= 6 && phase <= 8;
++}
++
++static float ovr_of(uint64_t e);
++static void sort_hook(Cpu *c) {
++    uint64_t base = c->x[0], n = c->x[1], size = c->x[2], cmp = c->x[3];
++    static int logged;
++    uint64_t A = rd64(AWARDS_PTR);
++    if (g_probe && g_on && A && !logged++) {   // the Cy Young favorites, both leagues
++        const uint8_t *cy = (const uint8_t *)(uintptr_t)(A + 0xd8 + 0x20);
++        rt_log("rotation_order: Cy Young favorites: league 0 %d %d %d, league 1 %d %d %d",
++               *(const int16_t *)cy, *(const int16_t *)(cy + 0x48), *(const int16_t *)(cy + 0x90),
++               *(const int16_t *)(cy + 0x1518), *(const int16_t *)(cy + 0x1518 + 0x48), *(const int16_t *)(cy + 0x1518 + 0x90));
++    }
++    if (g_on && base && size == 0x10 && n > 1 && n <= 5) {
++        uint64_t table = rd64(RTTS_BLOCK_PTR) ? rd64(LOOKUP_PTR) : 0;   // only in a Road to the Show career
++        uint64_t me = table ? rt_call(c, F_LOOKUP, 2, table, (uint64_t)RTTS_PLAYER) : 0;
++        int mine = 0;
++        for (uint64_t i = 0; me && i < n; i++)
++            if (rd64(base + i * 16) == me) mine = 1;
++        if (mine) g_mine = me;
++        if (mine || g_all) {
++            for (uint64_t i = 0; i < n; i++) {
++                uint64_t e = rd64(base + i * 16);
++                float *score = (float *)(uintptr_t)(base + i * 16 + 8);
++                if (!e) continue;
++                Line t = e == me ? rtts_line() : roster_line(c, e);
++                float war, rate, k9, pts = season_points(t, &war, &rate, &k9);
++                float ovr = ovr_of(e);   // the shown OVR, not the builder's own byte (*score)
++                *score = ovr + (ovr > g_elite ? (ovr - g_elite) * g_elite_extra : 0.0f) + pts;
++                if (g_probe)
++                    rt_log("rotation_order: %s%#llx OVR %.0f, %.1f IP, WAR %.2f (%.2f per 200 IP), K/9 %.2f, W %.0f -> %.1f",
++                           e == me ? "(you) " : "", (unsigned long long)e, ovr, t.outs / 3.0f, war, rate, k9, t.w, *score);
++            }
++        }
++    }
++    c->x[0] = rt_call(c, F_QSORT, 4, base, n, size, cmp);
++    // Playoffs: on the Cy Young favorites list (top 3 of his league) he starts no lower than 3rd (user 2026-11-26).
++    if (g_on && g_mine && n > 3 && postseason(c)) {
++        int place = cy_place(), at = -1;
++        for (int i = 0; i < (int)n; i++)
++            if (rd64(base + (uint64_t)i * 16) == g_mine) at = i;
++        if (g_probe) rt_log("rotation_order: postseason, Cy Young favorites place %d, sorted slot %d", place, at + 1);
++        if (place && at > 2) {
++            uint8_t row[16];
++            memcpy(row, (void *)(uintptr_t)(base + (uint64_t)at * 16), 16);
++            memmove((void *)(uintptr_t)(base + 3 * 16), (void *)(uintptr_t)(base + 2 * 16), (size_t)(at - 2) * 16);
++            memcpy((void *)(uintptr_t)(base + 2 * 16), row, 16);
++        }
++    }
++    g_mine = 0;
++    if (g_probe && g_on && base && size == 0x10 && n > 1 && n <= 5) {
++        for (uint64_t i = 0; i < n; i++)
++            rt_log("rotation_order: slot %llu = %#llx (score %.1f)", (unsigned long long)(i + 1),
++                   (unsigned long long)rd64(base + i * 16), *(const float *)(uintptr_t)(base + i * 16 + 8));
++    }
++}
++
++// OVR: rating 0 of the player's attributes *(P+0x48) (f_700183bb94(attrs, 0) = attrs[0], what f_7000437c18 reads),
++// expected to be the OVR the screens show. The builder's own sort byte is attrs[0x27] (f_7001843d80 + ldrb #0x27),
++// which differs (seen 2026-11-26: deGrom 86 there, 80 on the Pitching Rotation screen).
++static float ovr_of(uint64_t e) {
++    uint64_t P = rd64(e), A = P ? rd64(P + 0x48) : 0;
++    return A ? (float)*(const uint8_t *)(uintptr_t)A : 0.0f;
++}
++static int sort_byte_of(uint64_t e) {
++    uint64_t P = rd64(e), A = P ? rd64(P + 0x48) : 0;
++    return A ? *(const uint8_t *)(uintptr_t)(A + 0x27) : 0;
++}
++
++// The postseason (seen 2026-11-26 from a Sept 27 save): nothing rebuilds the rotations when it starts, and before every
++// game the energy re-sort f_7000735d00 orders a rotation by energy alone, resets the cursor to slot 1, and left the RTTS
++// player in slot 5 even at full energy, so he never started. For the RTTS team the module orders the five slots itself
++// (R+0..+0x20) before each postseason game and after each re-sort: fully rested starters (energy >= 250) first, best season
++// score first (the MVP or Cy Young favorite is the ace, a Cy Young top-3 is no lower than 3rd); tired ones after, most rested first.
++// Cursor: slot 1.
++static void order_rtts_team(Cpu *c, uint64_t R, uint64_t me, const char *why) {
++    uint64_t e[5];
++    float sc[5], key[5];
++    int n = 0, mine = -1;
++    for (int i = 0; i < 5; i++) {
++        e[i] = rd64(R + (uint64_t)i * 8);
++        if (!e[i]) break;
++        n++;
++        if (e[i] == me) mine = i;
++    }
++    if (n < 2 || mine < 0) return;
++    for (int i = 0; i < n; i++) {
++        Line t = e[i] == me ? rtts_line() : roster_line(c, e[i]);
++        float war, rate, k9, ovr = ovr_of(e[i]);
++        sc[i] = ovr + (ovr > g_elite ? (ovr - g_elite) * g_elite_extra : 0.0f) + season_points(t, &war, &rate, &k9);
++    }
++    for (int i = 1; i < n; i++)   // by score, highest first; ties keep the current order
++        for (int j = i; j > 0 && sc[j] > sc[j - 1]; j--) {
++            float f = sc[j]; sc[j] = sc[j - 1]; sc[j - 1] = f;
++            uint64_t x = e[j]; e[j] = e[j - 1]; e[j - 1] = x;
++        }
++    int place = cy_place(), mvp = award_place(0) == 1, at = 0;
++    for (int i = 0; i < n; i++) if (e[i] == me) at = i;
++    int top = mvp || place == 1 ? 0 : place ? 2 : at;   // MVP or Cy Young favorite: the ace; Cy Young top 3: no lower than 3rd
++    if (top < at && top < n) {
++        uint64_t x = e[at];
++        float f = sc[at];
++        for (int i = at; i > top; i--) e[i] = e[i - 1], sc[i] = sc[i - 1];
++        e[top] = x, sc[top] = f;
++    }
++    for (int i = 0; i < n; i++) {   // rested by that rank, then tired by energy
++        uint64_t P = rd64(e[i]);
++        int en = P ? *(const uint8_t *)(uintptr_t)(P + 0xa3) : 0;
++        key[i] = en >= g_rested ? 1000.0f - (float)i : (float)en;
++    }
++    for (int i = 1; i < n; i++)
++        for (int j = i; j > 0 && key[j] > key[j - 1]; j--) {
++            float f = key[j]; key[j] = key[j - 1]; key[j - 1] = f;
++            f = sc[j]; sc[j] = sc[j - 1]; sc[j - 1] = f;
++            uint64_t x = e[j]; e[j] = e[j - 1]; e[j - 1] = x;
++        }
++    for (int i = 0; i < n; i++) *(uint64_t *)(uintptr_t)(R + (uint64_t)i * 8) = e[i];
++    *(uint8_t *)(uintptr_t)(R + 0x364) = 0;
++    if (g_probe) {
++        char b[300];
++        int k = 0;
++        for (int i = 0; i < n; i++) {
++            uint64_t P = rd64(e[i]);
++            k += snprintf(b + k, sizeof b - k, " %s%#llx(%.1f, OVR %.0f/%d, energy %u)", e[i] == me ? "you:" : "",
++                          (unsigned long long)e[i], sc[i], ovr_of(e[i]), sort_byte_of(e[i]),
++                          P ? *(const uint8_t *)(uintptr_t)(P + 0xa3) : 0);
++        }
++        rt_log("rotation_order: postseason %s: Cy Young place %d, MVP favorite %d; slots%s", why, place, mvp, b);
++    }
++}
++
++// 1 when R is the RTTS team's rotation (the RTTS player is in its five slots); *me gets his entry.
++static int rtts_rotation(Cpu *c, uint64_t R, uint64_t *me) {
++    *me = 0;
++    if (!g_on || !R || !rd64(RTTS_BLOCK_PTR)) return 0;
++    uint64_t table = rd64(LOOKUP_PTR);
++    *me = table ? rt_call(c, F_LOOKUP, 2, table, (uint64_t)RTTS_PLAYER) : 0;
++    for (int i = 0; *me && i < 5; i++)
++        if (rd64(R + (uint64_t)i * 8) == *me) return 1;
++    return 0;
++}
++
++// The end of the energy re-sort f_7000735d00: after the game's own order, the RTTS team's postseason order.
++static void resort_hook(Cpu *c) {
++    uint64_t R = c->x[0], me;
++    int his = rtts_rotation(c, R, &me) && postseason(c);
++    if (his) order_rtts_team(c, R, me, "re-sort");
++    c->x[0] = rt_call(c, F_RESET, 1, R);
++    if (his) *(uint8_t *)(uintptr_t)(R + 0x364) = 0;
++}
++
++// Up Next, the calendar and the matchup title (starter k games ahead): the RTTS team is ordered first in the postseason.
++static void view_hook(Cpu *c) {
++    uint64_t R = c->x[0], k = c->x[1], out = c->x[2], me;
++    if (rtts_rotation(c, R, &me) && postseason(c)) order_rtts_team(c, R, me, "view");
++    c->x[0] = rt_call(c, F_PREVIEW, 3, R, k, out);
++}
++
++// The Pitching Rotation screen's team lookup: the RTTS team is ordered before the screen reads its slots.
++static void screen_hook(Cpu *c) {
++    uint64_t table = c->x[0], team = c->x[1], out = c->x[2], me;
++    uint64_t ok = rt_call(c, F_TEAM_ROSTER, 3, table, team, out);
++    uint64_t R = (ok & 1) && out ? rd64(out) : 0;
++    if (rtts_rotation(c, R, &me) && postseason(c)) order_rtts_team(c, R, me, "rotation screen");
++    c->x[0] = ok;
++}
++
++// Game setup (f_700066f390, f_700066f770): before every game, played or simmed, each team's starter is picked from its
++// rotation (x0 = R). In the postseason the RTTS team's rotation is ordered first.
++static void setup_hook(Cpu *c) {
++    uint64_t R = c->x[0], out = c->x[1], flag = c->x[2], me;
++    int his = rtts_rotation(c, R, &me) && postseason(c);
++    if (his) order_rtts_team(c, R, me, "game setup");
++    c->x[0] = rt_call(c, F_PICK, 3, R, out, flag);
++    if (g_probe && his && out) {
++        char b[256];
++        int n = 0;
++        for (int i = 0; i < 5; i++) {
++            uint64_t e = rd64(R + (uint64_t)i * 8), P = rd64(e);
++            n += snprintf(b + n, sizeof b - n, " %s%#llx(energy %u)", e == me ? "you:" : "", (unsigned long long)e,
++                          P ? *(const uint8_t *)(uintptr_t)(P + 0xa3) : 0);
++        }
++        rt_log("rotation_order: game setup: RTTS team starter = %s%#llx (cursor %u); slots%s", rd64(out) == me ? "(you) " : "",
++               (unsigned long long)rd64(out), *(const uint8_t *)(uintptr_t)(R + 0x364), b);
++    }
++}
++
++void rotation_order_apply(void) {
++    rt_register_host(HOOK_SORT, sort_hook);
++    rt_register_host(HOOK_SETUP, setup_hook);
++    rt_register_host(HOOK_RESORT, resort_hook);
++    rt_register_host(HOOK_VIEW, view_hook);
++    rt_register_host(HOOK_SCREEN, screen_hook);
++    const char *on = cfg_get("MLB_ROTATION_ORDER");
++    g_on = on && !strcmp(on, "1");
++    g_probe = cfg_get("MLB_ROTATION_PROBE") && !strcmp(cfg_get("MLB_ROTATION_PROBE"), "1");
++    g_all = g_probe && cfg_get("MLB_ROTATION_TEST_ALL") && !strcmp(cfg_get("MLB_ROTATION_TEST_ALL"), "1");
++    const char *w;
++    if ((w = cfg_get("MLB_ROTATION_W_RATE")) && *w) g_w_rate = (float)atof(w);
++    if ((w = cfg_get("MLB_ROTATION_W_K9")) && *w) g_w_k9 = (float)atof(w);
++    if ((w = cfg_get("MLB_ROTATION_W_WIN")) && *w) g_w_win = (float)atof(w);
++    const char *el = cfg_get("MLB_ROTATION_ELITE_OVR"), *ex = cfg_get("MLB_ROTATION_ELITE_EXTRA");
++    if (el && *el) g_elite = (float)atof(el);
++    if (ex && *ex) g_elite_extra = (float)atof(ex);
++    if ((w = cfg_get("MLB_ROTATION_RESTED")) && *w) g_rested = atoi(w);
++    if (g_on && strcmp(rt_game_build, "1.0.20")) {
++        rt_log("rotation_order: game %s is not 1.0.20; off", rt_game_build);
++        g_on = 0;
++    }
++    if (g_on) rt_log("rotation_order: on: OVR (above %.0f x%.0f) + %.1f x WAR/200 IP + %.1f x (K/9 - 8) + %.1f x W",
++                     g_elite, 1 + g_elite_extra, g_w_rate, g_w_k9, g_w_win);
 +}
 diff --git a/runtime/mlb/rtts_autosave.c b/runtime/mlb/rtts_autosave.c
 index 32a2270..bb3b382 100644

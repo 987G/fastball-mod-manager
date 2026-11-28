@@ -70,7 +70,8 @@ function toast(text, bad) {
 // an older server sends only the game art name.
 const artSrc = (mod) => {
   const url = mod && mod.art_url;
-  if (typeof url === "string" && /^\/(art|modart)\/[A-Za-z0-9_\-]+$/.test(url)) return url;
+  // a mod id is its folder name, sent percent-encoded ("My Pack (2)" -> My%20Pack%20%282%29)
+  if (typeof url === "string" && /^\/(art|modart)\/[A-Za-z0-9_.~%\-]+$/.test(url)) return url;
   const name = mod && mod.art;
   return name && /^[A-Z0-9_]+$/.test(name) ? `/art/${name}` : null;
 };
@@ -244,11 +245,24 @@ function partsOf(mod) {
     ["server", mod.has_server], ["profile", mod.own_profile]].filter(([, has]) => has).map(([p]) => PART_LABELS[p]);
 }
 
+/** A game-file pack part-way between on and off (status_note): [badge, what is in the game, what Play does when on]. */
+const STATUS_NOTES = {
+  older: ["OLDER VERSION", "an older version of it is in the game", "the next Play updates it"],
+  partly: ["PARTLY INSTALLED", "only part of it is in the game", "the next Play finishes it"],
+};
+/** [badge, sentence] for a pack part-way, else null. */
+function packNote(mod) {
+  const note = STATUS_NOTES[mod.status_note];
+  if (!note) return null;
+  return [note[0], note[1] + " — " + (mod.on ? note[2] : "the next Play takes it out")];
+}
+
 /** Small state badges for a list row: [[text, kind, why]]. */
 function badgesOf(mod) {
   const out = [];
   if (mod.has_files) {
     if (mod.redo) out.push(["INTERRUPTED", "warn", "The last Play stopped half-way: the next Play redoes it."]);
+    else if (packNote(mod)) out.push([packNote(mod)[0], "warn", packNote(mod)[1]]);
     else if (mod.status_error) out.push(["STATUS CHECK FAILED", "warn", mod.status_error]);
     else if (mod.installed === true) out.push(["INSTALLED ✓", "ok", "Its game files are installed."]);
     else if (mod.installed === false) {
@@ -312,6 +326,7 @@ function rowKey(ev, mod) {
 function installedText(mod) {
   if (!mod.has_files) return ["no game files", ""];
   if (mod.redo) return ["interrupted — the next Play redoes it", "warn"];
+  if (packNote(mod)) return [packNote(mod)[1], "warn"];
   if (mod.status_error) return ["unknown — status check failed", "warn", mod.status_error];
   if (mod.installed === null) return ["checking…", ""];
   if (mod.installed) return mod.on ? ["installed (modded files)", "ok"]
@@ -566,6 +581,22 @@ function detailTitle(name, version) {
     version ? h("span", { class: "part detail-version", title: "Version " + version }, versionText(version)) : null);
 }
 
+/** "Needs <mod>": the mods that must be on with this one; a warning while one is off. */
+function needsNote(mod) {
+  const needs = mod.needs || [];
+  if (!needs.length) return null;
+  const off = needs.filter((n) => !n.on);
+  return h("p", { class: "mod-note" + (mod.on && off.length ? " warn" : "") },
+    "Needs " + needs.map((n) => n.name).join(" and ") + " switched on.");
+}
+
+/** One button per folder the mod's manifest lists ("folders"), e.g. OPEN FACES FOLDER. */
+function folderButtons(mod) {
+  return (mod.folders || []).map((name) => h("button", { class: "btn ghost", type: "button",
+    "data-key": "open:" + mod.id + ":" + name, title: "Opens the mod's " + name + " folder in Explorer.",
+    onclick: () => openFolder("mod:" + mod.id + ":" + name) }, "OPEN " + name.toUpperCase() + " FOLDER"));
+}
+
 function detailFor(mod) {
   if (!mod) {
     return [h("div", { class: "detail-body" },
@@ -583,6 +614,7 @@ function detailFor(mod) {
           h("button", { class: "btn " + (mod.on ? "ghost" : "mint"), type: "button", "data-key": "toggle:" + mod.id,
             onclick: () => toggleMod(mod) }, mod.on ? "TURN OFF" : "TURN ON"))),
       h("p", { class: "detail-desc" }, mod.description || "No description."),
+      needsNote(mod),
       leftOutNote(mod),
       featureList(mod),
       h("div", { class: "sub-head" }, "What it changes"),
@@ -590,6 +622,7 @@ function detailFor(mod) {
       h("div", { class: "row-actions" },
         h("button", { class: "btn ghost", type: "button", "data-key": "open:" + mod.id,
           onclick: () => openFolder("mod:" + mod.id) }, "OPEN FOLDER"),
+        ...folderButtons(mod),
         h("button", { class: "btn ghost", type: "button", "data-key": "recheck", disabled: recheckBusy,
           onclick: recheck }, recheckBusy ? "CHECKING …" : "RE-CHECK INSTALLED"))),
   ];

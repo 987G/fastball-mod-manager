@@ -1,6 +1,6 @@
 """Mod manifests: MODS/<id>/mod.json -> Mod, and placeholder expansion."""
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import features as feature_list
@@ -30,6 +30,14 @@ class Mod:
     card_text: dict | None = None  # its title card text ("card": a .json file in its folder), validated
     ship: list | None = None      # globs of the only files ever published ("ship"), relative to its folder
     version: str | None = None    # its own version ("version": short text like "6" or "1.2")
+    needs: list[str] = field(default_factory=list)  # ids of mods that must be on whenever this one is
+    folders: dict[str, Path] = field(default_factory=dict)  # name -> folder inside the mod folder (UI opens it)
+    romfs: Path | None = None  # a game-file pack: replacement game files laid out as under <game>/game/romfs
+
+    @property
+    def has_files(self) -> bool:
+        """Whether switching it on or off changes game files: file steps, or a game-file pack."""
+        return bool(self.files) or self.romfs is not None
 
 
 ART_FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -181,6 +189,57 @@ def _features(folder: Path, value) -> list | None:
         raise ManifestError(f"mod {folder.name!r}: cannot read its feature list {path}: {e}") from e
 
 
+def _needs(folder: Path, needs) -> list[str]:
+    if needs is None:
+        return []
+    if not isinstance(needs, list) or not all(isinstance(n, str) and n.strip() for n in needs):
+        raise ManifestError(f"mod {folder.name!r}: needs must be a list of mod ids")
+    return list(needs)
+
+
+def _folders(folder: Path, folders) -> dict[str, Path]:
+    """"folders": {name: path in the mod folder}; the UI offers to open each one."""
+    if folders is None:
+        return {}
+    if not isinstance(folders, dict):
+        raise ManifestError(f"mod {folder.name!r}: folders must map names to folders in the mod folder")
+    root = folder.resolve()
+    out = {}
+    for name, rel in folders.items():
+        if not name or ":" in name or not isinstance(rel, str) or not rel.strip():
+            raise ManifestError(f"mod {folder.name!r}: folders entry {name!r} must name a folder "
+                                "in the mod folder")
+        path = (root / rel).resolve()
+        if not path.is_relative_to(root):
+            raise ManifestError(f"mod {folder.name!r}: its folder {rel} is outside the mod folder")
+        out[name] = path
+    return out
+
+
+PACK_FOLDER = "romfs"  # a mod folder with this subfolder and no "files" steps is a game-file pack
+
+
+def _romfs(folder: Path, data: dict) -> Path | None:
+    """The folder of a game-file pack's replacement files: "romfs" names it, else a romfs folder
+    beside mod.json makes the mod a pack when it has no "files" steps; None for any other mod."""
+    if "romfs" not in data:
+        path = folder / PACK_FOLDER
+        return path if not data.get("files") and path.is_dir() else None
+    value = data["romfs"]
+    if data.get("files"):
+        raise ManifestError(f"mod {folder.name!r}: has both \"romfs\" and \"files\"; a game-file pack "
+                            "has only its romfs folder")
+    if not isinstance(value, str) or not value.strip():
+        raise ManifestError(f"mod {folder.name!r}: romfs must name a folder in the mod folder")
+    root = folder.resolve()
+    path = (root / value).resolve()
+    if not path.is_relative_to(root) or path == root:
+        raise ManifestError(f"mod {folder.name!r}: its romfs folder {value} is outside the mod folder")
+    if not path.is_dir():
+        raise ManifestError(f"mod {folder.name!r}: its romfs folder {path} is missing")
+    return folder / value
+
+
 def _load(folder: Path) -> Mod:
     path = folder / "mod.json"
     try:
@@ -212,7 +271,8 @@ def _load(folder: Path) -> Mod:
                art_file=_art_file(folder, data.get("art")), card=_card(folder, data.get("card")),
                features=_features(folder, data.get("features")),
                card_text=_card_text(folder, data.get("card")), ship=_ship(folder, data.get("ship")),
-               version=version)
+               version=version, needs=_needs(folder, data.get("needs")),
+               folders=_folders(folder, data.get("folders")), romfs=_romfs(folder, data))
 
 
 def load_all(settings: Settings) -> list[Mod]:

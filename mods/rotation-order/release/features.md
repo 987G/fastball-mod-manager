@@ -1,0 +1,12 @@
+**What it changes**
+- **Playoff starts:** you now take your turn in the playoff rotation
+  - The game used to leave the Road to the Show pitcher last, even fully rested, so he never started a playoff game
+  - Before each playoff game the fully rested starters go first, in score order; tired starters wait
+  - The ace can come back once fully rested (usually after an off day), not on short rest ahead of you
+  - Up Next and the Pitching Rotation screen show that order
+- **Rotation score on your team:** OVR plus how this season is going
+  - OVR as shown on screen, with each point above 85 counting triple
+  - Pitching WAR per 200 innings, strikeouts per 9 and wins (a short or injured season is evened out, not punished)
+  - Only pitching counts, so a two-way player's hitting never moves him up
+- **Awards race:** first in your league's MVP or Cy Young race makes you the ace; a top-3 Cy Young spot keeps you no lower than 3rd
+- **Other teams:** unchanged

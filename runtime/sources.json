@@ -3,7 +3,8 @@
  "branches": {
   "mod/pitch-types": "b0e2f17e4a908c9a492ae2ac78355b0a720382d0",
   "mod/rtts-quirks": "ccdf8e3d3f97e658f23b55f584d61e745c374446",
-  "mod/bug-fixes": "07da9955120268f2e2bd02d01edef3a3d3e156e3"
+  "mod/bug-fixes": "07da9955120268f2e2bd02d01edef3a3d3e156e3",
+  "mod/rotation-order": "8266483b3851531af9c93834d7b9dfd361539d86"
  },
- "manager": "425613acfc0c9b8e7b48b509b56de1bd66edb523"
+ "manager": "01d69119a635236943b16e5d37bb4794439b6099"
 }

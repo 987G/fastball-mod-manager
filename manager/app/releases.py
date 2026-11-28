@@ -708,7 +708,7 @@ def remove(mod_id: str, settings: Settings, log: Log) -> None:
             raise ReleaseError(f"{name} is off, but its last install or uninstall step did not "
                                "finish, so some of its files may still be in the game; press Play "
                                "once so they are taken out, then remove it.")
-        if mod and mod.files:
+        if mod and mod.has_files:
             try:
                 in_game = applier.is_installed(mod, settings)
             except applier.StepFailed as err:

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import applier, builder, config, mods, patchsets, procs, profiles
+from . import applier, builder, config, mods, packs, patchsets, procs, profiles
 from .config import Settings
 
 LOG_LINES = 500
@@ -120,6 +120,22 @@ def play_note(games: list[dict]) -> str | None:
             f"Play works if no mod files need changing.")
 
 
+def missing_needs(selected, all_mods: list) -> str | None:
+    """Why Play cannot start this selection: the first selected mod (in mod order) that
+    needs a mod which is off or missing, as one sentence; None when every need is met."""
+    by_id = {m.id: m for m in all_mods}
+    for mod in all_mods:
+        if mod.id not in selected:
+            continue
+        for need in mod.needs:
+            if need not in by_id:
+                return f"{mod.name} needs the mod {need!r}, which is not in the mods folder."
+        off = [by_id[n].name for n in mod.needs if n not in selected]
+        if off:
+            return f"{mod.name} needs {' and '.join(off)} switched on."
+    return None
+
+
 def uses_combined_exe(selected: set[str], all_mods: list, settings: Settings) -> bool:
     """Whether Play runs the combined exe: a selected mod has code in it (a runtime
     branch or code patches), or the setting says always. A switch-only runtime (env_on /
@@ -190,17 +206,28 @@ def _game_argv(exe: Path) -> list[str]:
     return [str(exe)]
 
 
-def _spawn_server(argv: list[str], cwd: str) -> subprocess.Popen:
-    return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+def _spawn_server(argv: list[str], cwd: str, env: dict[str, str]) -> subprocess.Popen:
+    return subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace",
                             creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def _start_server(mod, settings: Settings, session: Session) -> subprocess.Popen:
-    owner = procs.port_owner(settings.packages_port)
-    if owner:
-        raise _Stop(f"Port {settings.packages_port} is in use by PID {owner}; "
-                    f"close that process, then Play again.")
+def _uses_port(cmd) -> bool:
+    """Whether a server command is given the Packages port: "{port}" in any of its parts."""
+    parts = cmd if isinstance(cmd, list) else [cmd]
+    return any(isinstance(part, str) and "{port}" in part for part in parts)
+
+
+def _start_server(mod, settings: Settings, session: Session,
+                  env: dict[str, str]) -> subprocess.Popen:
+    """Start the mod's server with the game's environment (MLB_PROFILE, MLB_ROMFS, the
+    mods' switches) and wait for its ready line. Only a server given the Packages port
+    ({port} in its cmd) needs that port free; one without it (a folder watcher) does not."""
+    if _uses_port(mod.server["cmd"]):
+        owner = procs.port_owner(settings.packages_port)
+        if owner:
+            raise _Stop(f"Port {settings.packages_port} is in use by PID {owner}; "
+                        f"close that process, then Play again.")
     state = Path(settings.state)
     (state / "logs").mkdir(parents=True, exist_ok=True)
     (state / "profiles" / mod.id).mkdir(parents=True, exist_ok=True)
@@ -209,7 +236,7 @@ def _start_server(mod, settings: Settings, session: Session) -> subprocess.Popen
     ready_text = mod.server["ready"]
     session.add(f"Starting {mod.id} server: {argv}")
     try:
-        proc = _spawn_server(argv, cwd)
+        proc = _spawn_server(argv, cwd, env)
     except OSError as err:
         raise _Stop(f"Cannot start the {mod.id} server: {err}") from err
     ready = threading.Event()
@@ -267,16 +294,23 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
     if block:
         raise _Stop(block)
     all_mods = mods.load_all(settings)
+    missing = missing_needs(selected, all_mods) or packs.clash(selected, all_mods)
+    if missing:
+        raise _Stop(missing)
+    profile = profiles.for_selection(selected, all_mods, settings)
     session.set("applying", "Installing and removing file mods ...")
-    steps = applier.plan(selected, all_mods, settings)
+    steps = applier.plan(selected, all_mods, settings, profile)
     if beside and steps:
         one = len(beside) == 1
         raise _Stop(f"{_copies_text(beside, start=True)} of the game {'is' if one else 'are'} running "
                     f"and mod files need changing; close {'it' if one else 'them'} first, then Play again.")
     if beside:
         session.add(f"No mod files need changing; playing beside {_copies_text(beside)}.")
+    # The profile exists before any file step writes into it (a step creating part of a
+    # missing own profile would stop ensure() from copying the normal one).
+    profiles.ensure(profile, settings, session.add)
     try:
-        applier.apply(steps, all_mods, settings, session.add)
+        applier.apply(steps, all_mods, settings, session.add, profile)
     finally:
         if on_applied is not None:  # the files may have changed, even on a failed step
             on_applied()
@@ -289,13 +323,11 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
             builder.build(branches, settings, session.add, optional=optional)
         builder.stage_runtime(settings, session.add)
 
-    profile = profiles.for_selection(selected, all_mods, settings)
-    profiles.ensure(profile, settings, session.add)
-
+    env = launch_env(selected, all_mods, settings, profile)
     session.set("starting", "Starting mod servers ...")
     for mod in all_mods:
         if mod.id in selected and mod.server:
-            servers.append(_start_server(mod, settings, session))
+            servers.append(_start_server(mod, settings, session, env))
 
     # Again just before launch: a build can take minutes, and a game started meanwhile
     # (one copy too many, or the user's own) must not get another copy beside it.
@@ -303,7 +335,6 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
     if block:
         raise _Stop(block)
 
-    env = launch_env(selected, all_mods, settings, profile)
     session.add(f"Launching {exe} with profile {profile}")
     code = _run_game(exe, env, settings, session)
     session.add(f"The game exited with code {code}.")

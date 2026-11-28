@@ -23,6 +23,7 @@ ALPHA = {"name": "Alpha", "order": 10, "art": "ART_A", "profile": "own", "descri
          "runtime": {"branch": "br/alpha", "env_on": {}, "env_off": {}},
          "server": {"cwd": "{mod}", "cmd": ["x"], "ready": "ok"}}
 BETA = {"name": "Beta", "order": 20, "art": "ART_B", "description": "b",
+        "needs": ["alpha"], "folders": {"faces": "faces"},
         "runtime": {"branch": "br/beta", "env_on": {}, "env_off": {}}}
 BUILD_STATE = {"exe": None, "built_from": None, "needed": {}, "up_to_date": False,
                "last_error": None}
@@ -91,12 +92,14 @@ class ServerTests(unittest.TestCase):
         alpha, beta = body["mods"]
         self.assertEqual(alpha, {"id": "alpha", "name": "Alpha", "description": "a", "art": "ART_A",
                                  "on": True, "installed": True, "status_error": None,
-                                 "redo": False, "has_files": True,
+                                 "status_note": None, "redo": False, "has_files": True,
                                  "has_runtime": True, "branch": "br/alpha",
                                  "has_server": True, "own_profile": True,
                                  "has_patches": False, "art_url": "/art/ART_A",
                                  "card_url": None, "card_text": None, "features": None,
-                                 "version": None})
+                                 "version": None, "needs": [], "folders": []})
+        self.assertEqual(beta["needs"], [{"id": "alpha", "name": "Alpha", "on": True}])
+        self.assertEqual(beta["folders"], ["faces"])
         self.assertIsNone(beta["installed"])  # no file part: nothing to install
         self.assertFalse(beta["has_server"])
         self.assertFalse(beta["has_files"])
@@ -283,6 +286,37 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.open_ok("mod:beta"), self.settings.mods / "beta")
         self.assertEqual(self.open_ok("logs"), self.state / "logs")  # created if missing
         self.assertEqual(self.open_ok("build"), self.settings.build_out)
+
+    def test_open_a_mods_named_folder(self):
+        faces = self.settings.mods / "beta" / "faces"
+        faces.mkdir()
+        self.assertEqual(self.open_ok("mod:beta:faces"), faces.resolve())
+        for what in ("mod:beta:nope", "mod:alpha:faces", "mod:nope:faces"):
+            with mock.patch("os.startfile", create=True) as startfile:
+                code, _, _ = self.request("/api/open", {"what": what})
+            self.assertEqual(code, 400, what)
+            startfile.assert_not_called()
+
+    def test_open_a_mods_named_folder_creates_it(self):
+        """A mod's declared folder is made when missing (before the mod's own install ever ran)."""
+        faces = self.settings.mods / "beta" / "faces"
+        self.assertFalse(faces.exists())
+        self.assertEqual(self.open_ok("mod:beta:faces"), faces.resolve())
+        self.assertTrue(faces.is_dir())
+        # nothing else is made: an unknown name is refused before any folder is created
+        with mock.patch("os.startfile", create=True):
+            code, _, _ = self.request("/api/open", {"what": "mod:beta:nope"})
+        self.assertEqual(code, 400)
+        self.assertFalse((self.settings.mods / "beta" / "nope").exists())
+
+    def test_play_blocked_while_a_needed_mod_is_off(self):
+        self.request("/api/select", {"id": "alpha", "on": False})
+        _, body, _ = self.request("/api/state")
+        self.assertEqual(body["play_block"], "Beta needs Alpha switched on.")
+        self.assertEqual(body["mods"][1]["needs"], [{"id": "alpha", "name": "Alpha", "on": False}])
+        self.request("/api/select", {"id": "beta", "on": False})
+        _, body, _ = self.request("/api/state")
+        self.assertIsNone(body["play_block"])
 
     def test_open_refuses_anything_else(self):
         for what in (r"C:\Windows", "mod:nope", "mod:../alpha", "", None, 5, "state"):
@@ -593,7 +627,7 @@ class ServerTests(unittest.TestCase):
         from app import applier
         release, first_running = threading.Event(), threading.Event()
 
-        def slow_then_fast(mod, settings):
+        def slow_then_fast(mod, settings, profile=None):
             if not first_running.is_set():
                 first_running.set()
                 release.wait(10)

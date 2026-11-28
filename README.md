@@ -52,6 +52,13 @@ the game with them, which takes a few minutes; later Plays use that build until 
 - To delete a mod, switch it off, press **GET MODS**, then press **REMOVE** beside it. The manager takes its files out
   of the game and deletes it from your mods folder.
 
+## Roster and texture packs
+
+A pack that is a `mod.json` plus a `romfs` folder of replacement game files (a roster pack, for example) works too: put
+its folder in the manager's `mods` folder and it shows on HOME with an ON / OFF switch. Switching it on backs up the
+game's own files first and puts the pack's in at your next Play; switching it off puts the originals back. Two packs
+that replace the same file can't be on together, and a career you already started keeps the roster it was made with.
+
 ## Updating
 
 The manager checks GitHub for a newer release when it starts and when you open **GET MODS**, and shows a line on
