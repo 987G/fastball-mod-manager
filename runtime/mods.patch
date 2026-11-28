@@ -6083,10 +6083,10 @@ index 0000000..b90d8f5
 +}
 diff --git a/runtime/mlb/rotation_order.c b/runtime/mlb/rotation_order.c
 new file mode 100644
-index 0000000..6526b2d
+index 0000000..a62ef07
 --- /dev/null
 +++ b/runtime/mlb/rotation_order.c
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,405 @@
 +// fastball, Rotation Order (TheShow/mods/rotation-order): the Road to the Show player's team orders its starting
 +// rotation by OVR and this season's pitching, instead of by OVR alone. Other teams are unchanged.
 +// Score = OVR + 2 x (OVR - 85 when above 85) + 6 x WAR per 200 IP + 1.5 x (K/9 - 8) + 2 x W (rates evened out with 60
@@ -6145,6 +6145,11 @@ index 0000000..6526b2d
 +#define AWARDS_PTR 0x700464fd70ull      // award race (f_700180ef20): league*0x1518 + award*0xd8, top 3 player ids s16 at
 +                                        // +0x20/+0x68/+0xb0 (f_700180f368); award 1 = Cy Young (news "Cy Young Favorites")
 +#define RTTS_BLOCK_PTR 0x7002c53e50ull  // the Road to the Show block (Perks++); 0 outside a career
++// The RTTS player's current team: player record +0x70, low 9 bits signed (as f_7000400428 reads it; Quirks+
++// quirkmod.c): high school 0x83..0x86, college 0x87..0x99, negative = none yet; seen 2026-11-28: 0x84 (high school)
++// and then 0x80 or 0x7d (draft round 0) on the way to the Draft Combine, 0x42 for a Double-A player (draft round 1).
++// (f_70003ff064 is NOT it: it gave 0x95 for that Double-A player, his school.) Draft round: record +0x84 bits 14-20;
++// that is what decides, the team is only logged.
 +
 +enum { ST_ER = 0x09, ST_K = 0x0c, ST_OUTS = 0x13, ST_W = 0x1f, ST_HR = 0x3b, ST_BB = 0x3e, ST_HBP = 0x48 };
 +
@@ -6255,6 +6260,28 @@ index 0000000..6526b2d
 +    return phase >= 6 && phase <= 8;
 +}
 +
++// A Road to the Show career whose player has been drafted. Before the draft the game still builds rotations for his
++// amateur team, and putting him first there made the Draft Combine load a plain batting-practice scene, with another
++// player batting under CPU control, in place of his own hitting drill (seen 2026-11-28 with a two-way prospect: the
++// builder ran while the schedule simmed to the Combine and the score put him in slot 1). The mod is about his pro
++// club, so until he is drafted every rotation keeps the game's own order.
++static int pro_career(Cpu *c) {
++    uint64_t table = rd64(RTTS_BLOCK_PTR) ? rd64(LOOKUP_PTR) : 0;
++    uint64_t rec = table ? rd64(rt_call(c, F_LOOKUP, 2, table, (uint64_t)RTTS_PLAYER)) : 0;
++    if (!rec) return 0;
++    int team = (int)((*(const int32_t *)(uintptr_t)(rec + 0x70) << 23) >> 23);
++    int round = (int)((*(const uint32_t *)(uintptr_t)(rec + 0x84) >> 14) & 0x7f);
++    // drafted: the team id alone can't tell (on the way to the Combine it was 0x80 in one run, 0x7d in another)
++    int pro = round > 0;
++    if (g_probe) {
++        static int last = -1000;
++        if (team != last)
++            rt_log("rotation_order: RTTS team %#x, draft round %d (%s)", team, round, pro ? "pro" : "amateur: game order"),
++                last = team;
++    }
++    return pro;
++}
++
 +static float ovr_of(uint64_t e);
 +static void sort_hook(Cpu *c) {
 +    uint64_t base = c->x[0], n = c->x[1], size = c->x[2], cmp = c->x[3];
@@ -6267,7 +6294,7 @@ index 0000000..6526b2d
 +               *(const int16_t *)(cy + 0x1518), *(const int16_t *)(cy + 0x1518 + 0x48), *(const int16_t *)(cy + 0x1518 + 0x90));
 +    }
 +    if (g_on && base && size == 0x10 && n > 1 && n <= 5) {
-+        uint64_t table = rd64(RTTS_BLOCK_PTR) ? rd64(LOOKUP_PTR) : 0;   // only in a Road to the Show career
++        uint64_t table = pro_career(c) ? rd64(LOOKUP_PTR) : 0;   // only in a Road to the Show career, pro team
 +        uint64_t me = table ? rt_call(c, F_LOOKUP, 2, table, (uint64_t)RTTS_PLAYER) : 0;
 +        int mine = 0;
 +        for (uint64_t i = 0; me && i < n; i++)
@@ -6387,7 +6414,7 @@ index 0000000..6526b2d
 +// 1 when R is the RTTS team's rotation (the RTTS player is in its five slots); *me gets his entry.
 +static int rtts_rotation(Cpu *c, uint64_t R, uint64_t *me) {
 +    *me = 0;
-+    if (!g_on || !R || !rd64(RTTS_BLOCK_PTR)) return 0;
++    if (!g_on || !R || !pro_career(c)) return 0;
 +    uint64_t table = rd64(LOOKUP_PTR);
 +    *me = table ? rt_call(c, F_LOOKUP, 2, table, (uint64_t)RTTS_PLAYER) : 0;
 +    for (int i = 0; *me && i < 5; i++)

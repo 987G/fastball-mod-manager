@@ -9,4 +9,6 @@
   - Pitching WAR per 200 innings, strikeouts per 9 and wins (a short or injured season is evened out, not punished)
   - Only pitching counts, so a two-way player's hitting never moves him up
 - **Awards race:** first in your league's MVP or Cy Young race makes you the ace; a top-3 Cy Young spot keeps you no lower than 3rd
+- **Before the draft:** nothing changes until you are drafted
+  - 1.1 fixes the Draft Combine: the hitting drill showed another player batting by himself instead of yours
 - **Other teams:** unchanged
