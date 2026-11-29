@@ -325,7 +325,7 @@ index a54f9c3..00e6cd5 100644
  
  void *rt_patch_page(void) {
 diff --git a/runtime/mlb/boot.c b/runtime/mlb/boot.c
-index 8fb9bc7..cb40c95 100644
+index 8fb9bc7..6c2d52b 100644
 --- a/runtime/mlb/boot.c
 +++ b/runtime/mlb/boot.c
 @@ -12,10 +12,12 @@
@@ -341,7 +341,7 @@ index 8fb9bc7..cb40c95 100644
  static volatile int32_t inits_done;
  uint64_t rt_guest_start_ns;
  
-@@ -131,6 +133,7 @@ void rt_boot(void) {
+@@ -131,23 +133,29 @@ void rt_boot(void) {
      packages_start();    // packages.c, only with MLB_OFFLINE_PACKAGES: must come before the modules are linked
      ldr_load(rt_config()->exefs);
      packages_loaded();
@@ -349,7 +349,10 @@ index 8fb9bc7..cb40c95 100644
      void tutorials_apply(void);
      tutorials_apply();   // tutorials.c: MLB_KEEP_TUTORIALS, the list of finished tutorials kept in the profile
      void rtts_autosave_apply(void);
-@@ -139,15 +142,18 @@ void rt_boot(void) {
+     rtts_autosave_apply();   // rtts_autosave.c: MLB_RTTS_AUTOSAVE, hub upgrades saved when their screen is left
++    void count_check_apply(void);
++    count_check_apply();   // count_check.c: MLB_COUNT_CHECK (Bug Fixes), ball-strike count checked after every pitch
+     void cache_storage_apply(void);
      cache_storage_apply();   // cache_storage.c: MLB_CACHE_STORAGE, <profile>/cache/0 for the game's FS_GameData
      rt_patches_init();
      res_apply();   // fastball, resolution.c: MLB_RENDER_SCALE rewrites the scene size table before the game reads it
@@ -1194,6 +1197,259 @@ index 0000000..ed0b678
 +    {24648, 1,   3, 17,    0, 255, 255, 255},   // Nick Raquet: SL -> SWP (Statcast sweeper)
 +    {25359, 4,   2,  1,  945,   0,  65,   4},   // Tatsuya Imai: CB -> SNK (his CB (0.4 % in 2026) -> his SI (4 %))
 +};
+diff --git a/runtime/mlb/count_check.c b/runtime/mlb/count_check.c
+new file mode 100644
+index 0000000..f963fd2
+--- /dev/null
++++ b/runtime/mlb/count_check.c
+@@ -0,0 +1,247 @@
++// Bug Fixes mod, count check (MLB_COUNT_CHECK): the ball-strike count is kept equal to "the count before the pitch
++// plus this pitch's final call". Anything unusual is logged; MLB_COUNT_CHECK_LOG=1 logs every pitch too.
++//
++// Why: a player reported (2026-11-29) that after a checked swing the pitch history said Ball and the scoreboard
++// 2-1, yet the next called strike was strike three; "sometimes" after ABS challenges too.
++//
++// Not reproduced (2026-11-29): 159 called pitches in four test runs (CPU vs CPU, the player batting in an
++// exhibition and in Road to the Show with Timing hitting at All-Star, 20 checked-swing appeals, button mashing after
++// swings) never needed a correction. This is a safety net that also logs the pitch if it ever happens.
++//
++// What the game does [read in the 1.0.20 code, 2026-11-29; the hooks and the per-pitch values seen in game]:
++//   The live count is the object *0x7003aeb818: balls +0x10, strikes +0x14, outs +0x18. It only ever ADDS: its event
++//   handler f_7000d4c210 adds one ball or one strike for each BallStrikeCall (event 0x51, payload byte 0 ball / 1
++//   strike) and one strike for a FoulCall (0x10d) below two strikes. Nothing subtracts. Two functions post 0x51:
++//   the plate umpire's call f_700166f6d0 (once per pitch while the call is pending) and the same function FORCED by
++//   the checked-swing appeal (f_7000293bf8, 1.4 s after the appeal starts), which skips the "already called" test.
++//   The pitch history record is filled separately on PitchCompleted (0x213, f_70001dcce0 -> f_70001e2498): its
++//   called-strike bit (bit 55 of the u64 at record +0x21) is "pitch in the umpire's zone OR the batter went". An ABS
++//   overturn (f_7000e2e208 on event 1 -> f_7000e2da50) rebuilds the count from that record (count before the pitch
++//   + the flipped call), not from the live count. So the live count and the record can disagree, and the record
++//   wins only after a challenge.
++//
++// How: the game registers its handlers through function-pointer slots; this file puts host functions in three of
++// them (game-state handler, pitch history handler, ABS result handler) and calls the game's function from there.
++//   - PitchReleased (0x21f): note the count before the pitch.
++//   - A second BallStrikeCall on the same pitch REPLACES the first instead of adding to it.
++//   - PitchCompleted: if the live count is not "count before + the record's call", set it to that (never when that
++//     would end the at-bat, never after a foul, never on a pitch without a counted call: logged only).
++// MLB_COUNT_CHECK=1 checks and corrects, =log only logs, unset or 0 leaves everything alone. Game 1.0.20 only.
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "cfg.h"
++#include "host.h"
++#include "platform/platform.h"
++
++#define COUNT_VAR 0x7003aeb818ull     // *COUNT_VAR = live count object
++#define UMP_VAR 0x70045c2428ull       // *UMP_VAR + 8 = plate umpire actor (+0x304 call state 2/3/4/5, +0x310, +0x30c)
++#define SWING_INFO 0x70022b6778ull    // checked swing info: +0x82 u16 category (1 held, 2 borderline, 3 went), +0x34 f32
++#define FN_BATTER 0x70002803f0ull     // batter object: +0x14c went, +0x175
++#define FN_SET_STRIKES 0x7000d4bbbcull
++#define RECORD_FILLED 0x7002b14a79ull // byte f_70001e2498 sets to 1 when it fills a pitch record
++
++#define EV_CALL 0x51
++#define EV_FOUL 0x10d
++#define EV_RELEASE 0x21f
++#define EV_COMPLETE 0x213
++#define EV_ABS_RESULT 1
++
++static const struct { uint64_t slot, fn; const char *name; } k_slots[3] = {
++    {0x70022943d0ull, 0x7000d4c210ull, "<count check: game state>"},
++    {0x700227eee0ull, 0x70001dcce0ull, "<count check: pitch history>"},
++    {0x7002295b30ull, 0x7000e2e208ull, "<count check: abs result>"},
++};
++
++static int g_mode;      // 0 off, 1 log, 2 log + correct
++static int g_verbose;   // MLB_COUNT_CHECK_LOG=1: a line for every pitch, not only the unusual ones
++
++// One pitch. The handlers run on the game's main thread [H: all three come through the same event list].
++static struct {
++    int valid;       // a PitchReleased was seen
++    unsigned n;      // pitch number since start
++    int b, s, o;     // count before the pitch
++    int calls;       // BallStrikeCalls that changed the count
++    int posts;       // BallStrikeCalls seen
++    int last;        // last call: 0 ball, 1 strike
++    int foul;        // a FoulCall came on this pitch
++    int done;        // PitchCompleted handled
++} P;
++
++static uint64_t rd64(uint64_t a) { return a && mem_guest_readable(a, 8) ? *(const uint64_t *)(uintptr_t)a : 0; }
++static int rd32(uint64_t a) { return a && mem_guest_readable(a, 4) ? *(const int32_t *)(uintptr_t)a : -1; }
++static int rd8(uint64_t a) { return a && mem_guest_readable(a, 1) ? *(const uint8_t *)(uintptr_t)a : -1; }
++static uint64_t count_obj(void) { return rd64(COUNT_VAR); }
++
++static int poke64(uint64_t addr, uint64_t val) {
++    uint64_t page = addr & ~0xfffull, end = (addr + 8 + 0xfff) & ~0xfffull, stop = 0;
++    int prot = plat_mem_state(page, end, &stop);
++    if (prot < PLAT_PROT_READ || stop < end) return 0;
++    if (prot != PLAT_PROT_RW && !plat_mem_protect(page, end - page, PLAT_PROT_RW)) return 0;
++    memcpy((void *)(uintptr_t)addr, &val, 8);
++    if (prot != PLAT_PROT_RW) plat_mem_protect(page, end - page, prot);
++    return 1;
++}
++
++// The at-bat already ended (walk or strikeout reached, or the strikeout flag the game sets in f_7000d4ba20).
++static int ended(uint64_t cnt, int b, int s) { return b >= 4 || s >= 3 || rd8(cnt + 0x177) > 0; }
++
++// Set the live count. Strikes through the game's own setter (it notes the pitcher at two strikes).
++static void set_count(Cpu *c, uint64_t cnt, int b, int s) {
++    *(int32_t *)(uintptr_t)(cnt + 0x10) = b;
++    rt_call(c, FN_SET_STRIKES, 2, cnt, (uint64_t)(uint32_t)s);
++}
++
++// What the umpire and the batter show right now, for the log.
++static void scene(Cpu *c, char *out, size_t n) {
++    uint64_t ump = rd64(rd64(UMP_VAR) + 8);
++    uint64_t bat = rt_call(c, FN_BATTER, 0);
++    float f34 = 0;
++    if (mem_guest_readable(SWING_INFO + 0x34, 4)) memcpy(&f34, (const void *)(uintptr_t)(SWING_INFO + 0x34), 4);
++    int cat = f34 > -42.0f && mem_guest_readable(SWING_INFO + 0x82, 2) ? *(const uint16_t *)(uintptr_t)(SWING_INFO + 0x82) : 0;
++    snprintf(out, n, "ump call state %d sub %d/%d, batter went %d, check category %d contact %d", rd32(ump + 0x304),
++             rd32(ump + 0x310), rd32(ump + 0x30c), rd8(bat + 0x14c), cat, rd8(SWING_INFO + 0x85));
++}
++
++// Game-state handler f_7000d4c210(event, payload, count object).
++static void state_hook(Cpu *c) {
++    uint64_t a[8];
++    memcpy(a, c->x, sizeof a);
++    int ev = (int)(uint32_t)a[0];
++    uint64_t cnt = a[2];
++    int b0 = rd32(cnt + 0x10), s0 = rd32(cnt + 0x14), o0 = rd32(cnt + 0x18);
++    int call = -1, replaced = 0, kb = b0, ks = s0;
++    char sc[160] = "";
++
++    if (ev == EV_RELEASE) {
++        P.valid = 1, P.n++, P.b = b0, P.s = s0, P.o = o0;
++        P.calls = P.posts = P.foul = P.done = 0, P.last = -1;
++    } else if (ev == EV_CALL) {
++        call = rd8(a[1]) & 1;
++        if (g_verbose || P.posts > 0) scene(c, sc, sizeof sc);
++        P.posts++;
++        // A second call on a pitch whose first call was counted: take the first one back so this one replaces it.
++        if (g_mode == 2 && P.valid && P.calls > 0 && !ended(cnt, b0, s0) && (b0 != P.b || s0 != P.s)) {
++            set_count(c, cnt, P.b, P.s);
++            replaced = 1;
++        }
++    }
++
++    rt_call(c, k_slots[0].fn, 8, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++
++    int b1 = rd32(cnt + 0x10), s1 = rd32(cnt + 0x14);
++    if (ev == EV_CALL) {
++        if (replaced && b1 == P.b && s1 == P.s) {   // the game did not count this call (mode rules): put back
++            set_count(c, cnt, kb, ks);
++            b1 = kb, s1 = ks, replaced = 0;
++        }
++        if (b1 != (replaced ? P.b : b0) || s1 != (replaced ? P.s : s0)) P.calls++, P.last = call;
++        if (g_verbose || P.posts > 1) rt_log("count check: pitch %u call %s (post %d this pitch): %d-%d -> %d-%d%s; %s", P.n,
++               call ? "STRIKE" : "BALL", P.posts, b0, s0, b1, s1,
++               replaced ? " (REPLACED the earlier call on this pitch)" :
++               P.posts > 1 ? " (SECOND call on this pitch, added)" : "", sc);
++    } else if (ev == EV_FOUL) {
++        P.foul = 1;
++        if (g_verbose) rt_log("count check: pitch %u foul: %d-%d -> %d-%d", P.n, b0, s0, b1, s1);
++    } else if (ev == EV_RELEASE && g_verbose) {
++        rt_log("count check: pitch %u released at %d-%d, %d out", P.n, b0, s0, o0);
++    }
++}
++
++// Pitch history handler f_70001dcce0(event, payload, history object): on PitchCompleted it fills the pitch record.
++static void history_hook(Cpu *c) {
++    uint64_t a[8];
++    memcpy(a, c->x, sizeof a);
++    // f_70001e2498 sets this byte when it fills a record (it returns early during replays): cleared here to see
++    // whether it ran, put back when it did not.
++    volatile uint8_t *filled = (volatile uint8_t *)(uintptr_t)RECORD_FILLED;
++    uint8_t was = *filled;
++    *filled = 0;
++    rt_call(c, k_slots[1].fn, 8, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++    int wrote = *filled != 0;
++    if (!wrote) *filled = was;
++    if ((int)(uint32_t)a[0] != EV_COMPLETE || !P.valid || P.done) return;
++    P.done = 1;
++    if (!wrote) {
++        rt_log("count check: pitch %u completed but no pitch record was written: not checked", P.n);
++        return;
++    }
++
++    // The record f_70001e2498 just filled (same arithmetic as there).
++    uint64_t h = a[2], rec = h;
++    if (rd8(h + 0x19f8) > 0) {
++        int side = rd32(h + 0x1e9ac4);
++        rec = h + (uint64_t)(side & 1) * 0xd0000 + (uint64_t)(rd32(h + (side > 0 ? 4 : 0)) & 0x1fff) * 0x68;
++    }
++    uint64_t q = rd64(rec + 0x927d);
++    int rcall = (int)(q >> 55 & 1), r10 = rd8(rec + 0x9266);
++    int rb = r10 >> 4 & 3, rs = r10 >> 6 & 3;
++
++    uint64_t cnt = count_obj();
++    int b = rd32(cnt + 0x10), s = rd32(cnt + 0x14);
++    int eb = P.b + !rcall, es = P.s + rcall;
++    char sc[160] = "";
++    const char *what = "agrees";
++    if (rb != P.b || rs != P.s) {
++        rt_log("count check: pitch %u record's count before the pitch is %d-%d, live was %d-%d", P.n, rb, rs, P.b,
++               P.s);
++    }
++    if (P.foul || P.calls == 0) {
++        what = P.foul ? "foul, not checked" : "NO COUNTED CALL, not checked";
++    } else if (b != eb || s != es) {
++        if (g_mode < 2) what = "DIFFERS (log only)";
++        else if (ended(cnt, b, s) || eb >= 4 || es >= 3) what = "DIFFERS, at-bat over: left alone";
++        else {
++            set_count(c, cnt, eb, es);
++            what = "DIFFERS: CORRECTED to the record";
++        }
++    }
++    int odd = strcmp(what, "agrees") && !P.foul;
++    if (!g_verbose && !odd) return;
++    scene(c, sc, sizeof sc);
++    rt_log("count check: pitch %u completed: before %d-%d, record says %s, live %d-%d, expected %d-%d: %s; %s", P.n,
++           P.b, P.s, rcall ? "STRIKE" : "BALL", b, s, eb, es, what, sc);
++}
++
++// ABS result handler f_7000e2e208(event, payload, ctx): event 1 payload +4 = overturned.
++static void abs_hook(Cpu *c) {
++    uint64_t a[8];
++    memcpy(a, c->x, sizeof a);
++    uint64_t cnt = count_obj();
++    int b0 = rd32(cnt + 0x10), s0 = rd32(cnt + 0x14);
++    rt_call(c, k_slots[2].fn, 8, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++    if ((int)(uint32_t)a[0] != EV_ABS_RESULT) return;
++    rt_log("count check: pitch %u ABS challenge %s: %d-%d -> %d-%d", P.n, rd8(a[1] + 4) > 0 ? "OVERTURNED" : "upheld",
++           b0, s0, rd32(cnt + 0x10), rd32(cnt + 0x14));
++}
++
++// boot.c: after the modules are loaded, before hostfn_seal.
++void count_check_apply(void) {
++    const char *v = cfg_get("MLB_COUNT_CHECK");
++    g_mode = !v || !strcmp(v, "0") ? 0 : !strcmp(v, "log") ? 1 : 2;
++    if (!g_mode) return;
++    v = cfg_get("MLB_COUNT_CHECK_LOG");
++    g_verbose = v && strcmp(v, "0");
++    if (strcmp(rt_game_build, "1.0.20")) {
++        rt_log("count check: no addresses for game %s; off", rt_game_build);
++        return;
++    }
++    for (int i = 0; i < 3; i++) {
++        uint64_t have = rd64(k_slots[i].slot);
++        if (have != k_slots[i].fn) {
++            rt_log("count check: slot %#llx holds %#llx, not %#llx; off", (unsigned long long)k_slots[i].slot,
++                   (unsigned long long)have, (unsigned long long)k_slots[i].fn);
++            return;
++        }
++    }
++    static void (*const hooks[3])(Cpu *) = {state_hook, history_hook, abs_hook};
++    for (int i = 0; i < 3; i++) {
++        if (!poke64(k_slots[i].slot, hostfn_register(k_slots[i].name, hooks[i]))) {
++            for (int j = 0; j < i; j++) poke64(k_slots[j].slot, k_slots[j].fn);
++            rt_log("count check: could not write slot %#llx; off", (unsigned long long)k_slots[i].slot);
++            return;
++        }
++    }
++    rt_log("count check: on (%s)", g_mode == 2 ? "checks and corrects" : "logs only");
++}
 diff --git a/runtime/mlb/extension.c b/runtime/mlb/extension.c
 new file mode 100644
 index 0000000..c8f5c66

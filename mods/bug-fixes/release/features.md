@@ -8,6 +8,9 @@
 - **Road to the Show manual save:** once you name the save, it is written
   - No second confirm on the save list, and no second save prompt by accident right after
   - Cancelling the name still cancels the save; saves always go to a new file
+- **Ball-strike count:** after every pitch the count is set to the count before the pitch plus the umpire's final call
+  - A checked swing or an ABS challenge can no longer leave the count different from the pitch history
+  - A checked-swing appeal replaces the first call instead of adding to it
 - **New Road to the Show player:** this fix now comes with Fastball 0.2.1, so the mod no longer carries it
   - A half-made player named "Joe Random" is no longer saved as your career
   - Player edits you keep while making the player are not saved early either
