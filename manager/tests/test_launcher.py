@@ -183,7 +183,8 @@ class PlayTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.game = root / "MLB The Show 26"
-        self.game.mkdir()
+        (self.game / "game" / "romfs").mkdir(parents=True)
+        (self.game / "mlb.exe").write_bytes(b"MZ")  # a game folder: mlb.exe beside game/romfs
         self.settings = dataclasses.replace(
             config.Settings(), game=self.game, mods=root / "mods", state=root / "state",
             build_out=root / "build", recomp=root / "recomp")

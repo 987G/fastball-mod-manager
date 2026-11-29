@@ -119,6 +119,7 @@ function showStateError(text) {
   $("play-label").textContent = "PLAY";
   btn.title = "The manager cannot read its state: " + text;
   $("play-reason").textContent = btn.title;
+  $("play-reason").title = btn.title;
 }
 
 function render() {
@@ -643,8 +644,16 @@ function renderNewer() {
 }
 $("newer-open").addEventListener("click", () => openFolder("release-page"));
 
+/** The line above the mod list when the Game folder holds no game (state.game_problem; drawn as text). */
+function renderGameProblem() {
+  const p = state.game_problem;
+  $("game-problem").hidden = !p;
+  $("game-problem-text").textContent = p || "";
+}
+
 function renderHome() {
   renderNewer();
+  renderGameProblem();
   const picking = pickerShown();
   const have = (state.mods || []).length > 0;
   const get = $("get-mods");

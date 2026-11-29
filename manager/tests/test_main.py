@@ -12,6 +12,7 @@ from unittest import mock
 
 from app import __main__ as app_main
 from app import config, server
+from tests import make_game
 
 
 class NoRealDialogs(unittest.TestCase):
@@ -29,7 +30,8 @@ class NoRealDialogs(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
-        self.settings = dataclasses.replace(config.Settings(), state=self.tmp / "state")
+        self.settings = dataclasses.replace(config.Settings(), state=self.tmp / "state",
+                                            game=make_game(self.tmp / "game"))
 
     def log(self):
         path = self.tmp / "state" / "logs" / "manager.log"
@@ -120,7 +122,7 @@ class PortOwnerTests(unittest.TestCase):
     def test_our_manager_is_ours_without_asking_for_its_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = dataclasses.replace(config.Settings(), state=Path(tmp) / "state",
-                                           mods=Path(tmp) / "mods")
+                                           mods=Path(tmp) / "mods", game=make_game(Path(tmp) / "game"))
             with mock.patch.object(server.App, "state", side_effect=AssertionError("slow")):
                 app = server.App(settings, Path(tmp) / "settings.json")
                 port = self._serve(server.make_server(app, 0))
@@ -150,7 +152,8 @@ class PortOwnerTests(unittest.TestCase):
         # make_server binds and listens before the serve thread starts: the connection is
         # accepted, but nothing answers yet.
         with tempfile.TemporaryDirectory() as tmp:
-            settings = dataclasses.replace(config.Settings(), state=Path(tmp) / "state")
+            settings = dataclasses.replace(config.Settings(), state=Path(tmp) / "state",
+                                           game=make_game(Path(tmp) / "game"))
             httpd = server.make_server(server.App(settings, Path(tmp) / "settings.json"), 0)
             self.addCleanup(httpd.server_close)
             self.assertEqual(app_main.port_owner(httpd.server_address[1], timeout=0.5),

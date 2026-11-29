@@ -30,6 +30,8 @@ class PackFixture(unittest.TestCase):
         root = Path(self._tmp.name) / "with space"
         self.game = root / "MLB The Show 26"
         self.romfs = self.game / "game" / "romfs"
+        (self.game / "mlb.exe").parent.mkdir(parents=True, exist_ok=True)
+        (self.game / "mlb.exe").write_bytes(b"MZ")  # a game folder: mlb.exe beside game/romfs
         offset = 0
         lines = ["106\t0\t/CHANGELIST.TXT"]
         for rel, data in GAME_FILES.items():

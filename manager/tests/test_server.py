@@ -14,6 +14,7 @@ from unittest import mock
 
 from app import __main__ as app_main
 from app import builder, config, launcher, mods, server
+from tests import make_game
 
 REAL_BUILD_STATE = builder.state
 
@@ -36,6 +37,7 @@ class ServerTests(unittest.TestCase):
         root = Path(self._tmp.name)
         self.game = root / "MLB The Show 26"
         (self.game / "game" / "romfs" / "CROSS" / "LIVE").mkdir(parents=True)
+        (self.game / "mlb.exe").write_bytes(b"MZ")
         (self.game / "game" / "romfs" / "CROSS" / "LIVE" / "ART_A.WEBP").write_bytes(b"RIFFwebp")
         (root / "secret.txt").write_text("secret", encoding="utf-8")
         for mod_id, manifest in (("alpha", ALPHA), ("beta", BETA)):
@@ -59,6 +61,9 @@ class ServerTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+        drives = mock.patch("app.config.drive_candidates", return_value=[])  # no real drive scan
+        drives.start()
+        self.addCleanup(drives.stop)
         self.app = server.App(self.settings, self.settings_path, web=self.web)
         self.httpd = server.make_server(self.app, 0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -1289,7 +1294,8 @@ class StartupTests(unittest.TestCase):
     def _main(self, recover):
         events = []
         with tempfile.TemporaryDirectory() as tmp:
-            settings = dataclasses.replace(config.Settings(), state=Path(tmp))
+            settings = dataclasses.replace(config.Settings(), state=Path(tmp),
+                                           game=make_game(Path(tmp) / "game"))
             httpd = mock.Mock()
             httpd.serve_forever.side_effect = lambda: events.append("serve")
             apps = []
@@ -1338,8 +1344,16 @@ class StartupTests(unittest.TestCase):
 
 
 class WindowTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.settings = dataclasses.replace(config.Settings(), state=tmp / "state",
+                                            game=make_game(tmp / "game"))
+        self.settings_path = tmp / "settings.json"
+
     def _wait(self, seconds, handoff):
-        app = server.App(config.Settings(), Path("unused.json"))
+        app = server.App(self.settings, self.settings_path)
         launched = time.monotonic()
         edge = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})"])
         self.addCleanup(edge.kill)
@@ -1361,7 +1375,7 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self._wait(1, handoff=0.5))  # returned by itself
 
     def test_no_edge_serves_until_quit(self):
-        app = server.App(config.Settings(), Path("unused.json"))
+        app = server.App(self.settings, self.settings_path)
         thread = threading.Thread(target=app_main.wait_for_exit, args=(app, None, 0.0),
                                   daemon=True)
         thread.start()

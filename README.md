@@ -31,12 +31,18 @@ file holding `{"port": 8646}` will do) and start it again.
 
 1. Open **SETTINGS**.
 2. Set **Setup folder** to your Fastball setup folder.
-3. Check that **Game folder** is the folder Fastball installed the game into (the one with `mlb.exe`), and correct it
-   if it is not.
-4. Press **SAVE**, then go back to **HOME**.
+3. Press **SAVE**. The manager finds the game by itself: first the install folder Fastball's setup
+   remembers, then `Games\MLB The Show 26` on each drive.
+4. Check that **Game folder** is the folder with `mlb.exe`, and correct it if it is not (press **SAVE** again). Then go
+   back to **HOME**.
 
 HOME now shows the mods of this release. Tick the ones you want (click the box, or press Space), then press
 **DOWNLOAD SELECTED**. The manager downloads them and the runtime they need.
+
+## If a mod says it can't find game files
+
+HOME shows a line above the mod list when **Game folder** has no game in it. Open **SETTINGS**, set **Game folder** to
+the folder with `mlb.exe` (the one Fastball installed the game into), and press **SAVE**.
 
 ## Play
 

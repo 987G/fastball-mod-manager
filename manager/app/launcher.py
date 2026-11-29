@@ -382,7 +382,10 @@ def shutdown(session: Session) -> None:
 
 def start(selected: set[str], settings: Settings, session: Session,
           on_applied: Callable[[], None] | None = None) -> threading.Thread | None:
-    """Run play() in a daemon thread; None (session untouched but its message) if busy."""
+    """Run play() in a daemon thread; None (session untouched, but for its message when busy)
+    if busy or if the Game folder holds no game."""
+    if config.game_problem(settings):
+        return None
     if not session.claim():
         return None
     thread = threading.Thread(target=play, args=(set(selected), settings, session, on_applied),

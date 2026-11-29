@@ -437,7 +437,12 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
 .status.error .dot { background: var(--warn); }
 .progress { width: min(560px, 100%); height: 6px; background: rgba(255, 255, 255, 0.12); }
 .progress-fill { height: 100%; width: 0; background: var(--focus-grad); transition: width 0.4s; }
-.reason { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* wraps rather than cutting the reason off: up to two lines, which fit beside the 64px Play button (the bar
+   keeps its height); a longer one ends in an ellipsis and shows whole on hover (title) */
+.reason {
+  font-size: 15px; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
 .reason:empty { display: none; }
 
 .play {

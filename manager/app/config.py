@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +42,101 @@ def mode(settings: Settings) -> str:
     if settings.recomp is not None and (Path(settings.recomp) / ".git").exists():
         return "dev"
     return "player"
+
+
+GAME_PROBLEM = ("There is no game in the Game folder ({path}). In SETTINGS, set Game folder to the folder "
+                "Fastball installed the game into (the one with mlb.exe).")
+# The same, short enough for the line under Play (HOME shows the whole sentence above the mod list)
+NO_GAME_PLAY = "There is no game in the Game folder: set it in SETTINGS."
+
+
+def is_game_folder(path) -> bool:
+    """Whether `path` holds an installed game: mlb.exe beside game/romfs. Never raises."""
+    try:
+        path = Path(path)
+        return (path / "mlb.exe").is_file() and (path / "game" / "romfs").is_dir()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def game_problem(settings: Settings) -> str | None:
+    """The plain sentence for a Game folder with no game in it; None when it holds one."""
+    if is_game_folder(settings.game):
+        return None
+    return GAME_PROBLEM.format(path=settings.game)
+
+
+def fixed_drives() -> list[str]:
+    """Letters of the fixed drives, C..Z (Windows GetDriveTypeW == 3, as Fastball's setup
+    looks); only C when that cannot be asked."""
+    try:
+        import ctypes
+        get_type = ctypes.windll.kernel32.GetDriveTypeW
+        return [c for c in "CDEFGHIJKLMNOPQRSTUVWXYZ" if get_type(f"{c}:\\") == 3]
+    except Exception:  # any trouble asking: only C, so finds already made are kept
+        return ["C"]
+
+
+def drive_candidates() -> list[Path]:
+    """Games/MLB The Show 26 on each fixed drive: where Fastball's setup installs."""
+    return [Path(rf"{c}:\Games\MLB The Show 26") for c in fixed_drives()]
+
+
+def find_game(settings: Settings) -> Path | None:
+    """The first game folder among: the install folder Fastball's setup remembers
+    (launcher.json in the Setup folder), the setup's portable MLBTS folder, then
+    Games/MLB The Show 26 on each fixed drive. Never raises."""
+    try:
+        candidates = []
+        if settings.setup is not None:
+            setup = Path(settings.setup)
+            try:
+                data = json.loads((setup / "launcher.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("dest"), str) and data["dest"].strip():
+                candidates.append(Path(data["dest"]))
+            candidates.append(setup / "MLBTS")
+        candidates += drive_candidates()
+        return next((c for c in candidates if is_game_folder(c)), None)
+    except Exception:
+        return None
+
+
+def game_to_adopt(settings: Settings) -> Path | None:
+    """The game folder to switch Game folder to, or None to leave it: the folder it names
+    holds a game (never changed), or its drive is missing (an unplugged USB drive: the
+    setting stays and the problem is shown), or no game is found."""
+    if is_game_folder(settings.game):
+        return None
+    try:
+        anchor = Path(settings.game).anchor
+        if anchor and not Path(anchor).exists():
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+    return find_game(settings)
+
+
+LOOK = object()  # with_found_game's `found` when nobody has looked yet (None: looked, nothing found)
+
+
+def with_found_game(settings: Settings, path: Path, found=LOOK) -> Settings:
+    """`settings`, with Game folder switched to the game Fastball installed (`found`, or
+    what game_to_adopt finds when `found` is LOOK) and saved to `path`, with one line in
+    manager.log. A Game folder that holds a game is never changed."""
+    if found is LOOK:
+        found = game_to_adopt(settings)
+    if found is None or is_game_folder(settings.game):
+        return settings
+    settings = replace(settings, game=found)
+    try:
+        save(settings, path)
+    except OSError as err:
+        _warn(path, f"Game folder: found the game at {found} but could not save it ({err})")
+        return settings
+    _warn(path, f"Game folder: found the game Fastball installed at {found}")
+    return settings
 
 
 def check_value(key: str, value):

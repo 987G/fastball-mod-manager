@@ -46,6 +46,10 @@
           <button class="btn ghost small" type="button" id="newer-open" data-key="newer-open"
             title="Opens the release's page in your browser, where you download it.">OPEN DOWNLOAD PAGE</button>
         </div>
+        <!-- the Game folder holds no game (state.game_problem): one line above the list, like the line above -->
+        <div class="newer" id="game-problem" hidden>
+          <p class="pick-note newer-text" id="game-problem-text"></p>
+        </div>
         <div class="state-error" id="mods-error" hidden></div>
         <div class="mod-list" id="mod-list" role="listbox" aria-labelledby="mods-title"></div>
         <!-- the picker (player mode: first run, and GET MODS): download the ticked release mods -->

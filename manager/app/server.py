@@ -149,8 +149,8 @@ class App:
     """Everything the handlers share: settings, the Play/build session, caches."""
 
     def __init__(self, settings: Settings, settings_path: Path, web: Path = WEB):
-        self.settings = settings
         self.settings_path = Path(settings_path)
+        self.settings = config.with_found_game(settings, self.settings_path)
         self.web = Path(web)
         self.session = launcher.Session()
         self._lock = threading.Lock()
@@ -222,10 +222,11 @@ class App:
         except (mods.ManifestError, OSError):
             return
         result, errors, notes = {}, {}, {}
+        no_game = config.game_problem(self.settings) is not None  # nothing to check against
         profile = self._current_profile(all_mods)  # a mod's status may depend on it
         selected = set(self._selected_or_none(all_mods))
         for mod in all_mods:
-            if not mod.has_files:
+            if not mod.has_files or no_game:
                 result[mod.id] = None
                 continue
             try:
@@ -308,9 +309,10 @@ class App:
         out = {"session": {"status": session["status"], "message": session["message"],
                            "last_line": session["log"][-1] if session["log"] else None},
                "games_running": self._games_running(), "mode": config.mode(self.settings),
-               "newer_release": self._newer}
+               "newer_release": self._newer, "game_problem": config.game_problem(self.settings)}
         block, beside = launcher.play_gate(out["games_running"], self.settings)
-        out["play_block"], out["play_note"] = block, launcher.play_note(beside)
+        out["play_block"] = config.NO_GAME_PLAY if out["game_problem"] else block
+        out["play_note"] = launcher.play_note(beside)
         try:
             all_mods = mods.load_all(self.settings)
         except (mods.ManifestError, OSError) as err:
@@ -350,6 +352,8 @@ class App:
         return out
 
     def play(self) -> tuple[int, dict]:
+        if config.game_problem(self.settings):
+            return HTTPStatus.CONFLICT, {"error": config.NO_GAME_PLAY}
         try:
             selected = set(self.selected(mods.load_all(self.settings)))
         except SelectionError as err:
@@ -443,8 +447,11 @@ class App:
         return self._run_session("removing", f"Removing {name} ...", self._remove_mod, mod_id)
 
     def _refused(self, what: str) -> tuple[int, dict] | None:
-        """Play's busy rule: a 409 while the game runs (play_gate) or a Play, build, download
-        or removal is under way; else None, with the session claimed for `what`."""
+        """Play's busy rule: a 409 while the Game folder holds no game, while the game runs
+        (play_gate) or a Play, build, download or removal is under way; else None, with the
+        session claimed for `what`."""
+        if config.game_problem(self.settings):
+            return HTTPStatus.CONFLICT, {"error": config.NO_GAME_PLAY}
         block, _ = launcher.play_gate(procs.running_games(), self.settings)
         if block:
             return HTTPStatus.CONFLICT, {"error": f"Cannot {what} now: {block}."}
@@ -630,6 +637,11 @@ class App:
     def update_settings(self, body) -> tuple[int, dict]:
         """Change settings (used at once, except the manager port: after a restart);
         refused while a Play/build runs on the current ones."""
+        found = config.LOOK
+        try:  # look for the game before taking the lock: a slow network path must not hold it
+            found = config.game_to_adopt(validate_settings(body, self.settings))
+        except BadRequest:
+            pass  # reported below, after the busy check
         with self._lock:
             busy = self._busy("change settings")
             if busy:
@@ -637,10 +649,13 @@ class App:
             old = self.settings
             new = validate_settings(body, old)
             config.save(new, self.settings_path)
-            self.settings = config.load(self.settings_path)
+            self.settings = config.with_found_game(config.load(self.settings_path), self.settings_path, found)
             if self._newer_source(old) != self._newer_source(self.settings):
                 # the newer-release line was found for the old ones: drop it, and check afresh
                 self._newer, self._newer_at = None, None
+            game_changed = old.game != self.settings.game
+        if game_changed:  # the mods' installed answers were for the old folder
+            self.refresh_in_background()
         return HTTPStatus.OK, settings_json(self.settings)
 
 
