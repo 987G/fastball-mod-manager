@@ -7,6 +7,7 @@ runtime/core/patches.c compiled into it against this build's own gen/patches.h (
 table depends on which mods' code patches the build translates, so the release cannot
 prebuild it)."""
 import ast
+import codecs
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ PITCH_WINS = {"runtime/mlb/hid.c", "runtime/gfx/gfx_stubs.c"}
 REFRESHED = ["totk_xlate.exe", "totk_xlate.id"]  # kept identical, with every DLL but these:
 SKIPPED_DLLS = {"sdl3.dll"}  # lower case; tools/build.py puts its own SDL3 beside the exe
 KEPT = ["mlb.cfg", "pipeline-cache.bin", "shader-cache"]  # copied once, then the game's
+CFG = "mlb.cfg"  # then settings the build's copy lacks are added from the install's (merge_cfg)
 PACKAGES = "packages"  # the offline Packages server folder (0.2 runtime), kept in sync
 # The modules the installer translates (installer/steps.py; the ExeFS has no subsdk0).
 GEN_MODULES = "main,sdk"
@@ -558,11 +560,119 @@ def sync_packages(src: Path, dst: Path, log: Callable[[str], None]) -> tuple[int
     return copied, removed
 
 
+def _games_in(folder: Path, unknown: bool = False) -> list[dict]:
+    """The running games whose exe is inside folder; with unknown, also those whose path
+    is unknown or cannot be resolved (they may be)."""
+    found = []
+    for game in procs.running_games():
+        try:
+            if game["exe"] and Path(game["exe"]).resolve().is_relative_to(folder.resolve()):
+                found.append(game)
+            elif unknown and not game["exe"]:
+                found.append(game)
+        except (OSError, ValueError):
+            if unknown:
+                found.append(game)
+    return found
+
+
+def _cfg_lines(data: bytes) -> list[bytes]:
+    """A mlb.cfg's lines without their endings (a leading UTF-8 BOM dropped)."""
+    if data.startswith(codecs.BOM_UTF8):
+        data = data[len(codecs.BOM_UTF8):]
+    return data.splitlines()
+
+
+def _cfg_setting(line: bytes) -> tuple[str, str] | None:
+    """(key, value) a mlb.cfg line sets, read as the runtime reads it (runtime/mlb/cfg.c
+    cfg_load_file): '#' or ';' starts a comment anywhere, KEY=VALUE trimmed of spaces and
+    tabs, a line without '=' or with an empty key sets nothing. None for no setting."""
+    text = line.decode("utf-8", "replace").lstrip(" \t")
+    for mark in "#;":
+        text = text.split(mark, 1)[0]
+    if "=" not in text:
+        return None
+    key, value = text.split("=", 1)
+    key = key.rstrip(" \t")
+    return (key, value.strip(" \t\r\n")) if key else None
+
+
+def _cfg_name(key: str) -> str:
+    """The setting a key names: MLB_X, TOTK_X and X are one setting, in any case (cfg.c norm_key)."""
+    for prefix in ("TOTK_", "MLB_"):
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+            break
+    return key[:63].upper()
+
+
+def _is_comment(line: bytes) -> bool:
+    return line.lstrip(b" \t")[:1] in (b"#", b";")
+
+
+def merge_cfg(src: Path, dst: Path, log: Callable[[str], None]) -> list[str]:
+    """Add to dst (the build's mlb.cfg) every setting src (the install's) has and dst lacks,
+    each with the comment lines directly above it in src, at the end of dst. A setting dst
+    has keeps its value whatever src says (the player chose it in game); src is only read.
+    dst keeps its bytes, encoding and line endings (a final newline added first when it has
+    none); it is written through a temp file only when something is missing, and left alone
+    while a game runs from its folder (the game rewrites it on exit). Without either file
+    nothing happens (the once-copy in stage_runtime makes a missing dst). The added
+    settings as KEY=VALUE, one log line each."""
+    try:
+        if not src.is_file() or not dst.is_file():
+            return []
+        game, own = src.read_bytes(), dst.read_bytes()
+    except OSError as err:
+        log(f"Settings: cannot read mlb.cfg ({err}); {dst} left as it is")
+        return []
+    have = {_cfg_name(s[0]) for s in map(_cfg_setting, _cfg_lines(own)) if s}
+    lines = _cfg_lines(game)
+    blocks = {}  # setting -> (line index, lines to add, "KEY=VALUE"); the last line of a key wins
+    for i, line in enumerate(lines):
+        setting = _cfg_setting(line)
+        if setting is None or _cfg_name(setting[0]) in have:
+            continue
+        first = i
+        while first > 0 and _is_comment(lines[first - 1]):
+            first -= 1
+        blocks[_cfg_name(setting[0])] = (i, lines[first:i + 1], "=".join(setting))
+    if not blocks:
+        return []
+    if _is_link(dst):
+        log(f"Settings: {dst} is a link; left as it is")
+        return []
+    games = _games_in(dst.parent, unknown=True)
+    if games:
+        names = ", ".join(f"PID {g['pid']}" + (f" ({g['exe']})" if g["exe"] else "") for g in games)
+        log(f"Settings: the game is running ({names}), so {dst} was not updated; "
+            "it is checked again at the next Play")
+        return []
+    nl = b"\r\n" if b"\r\n" in own else b"\n" if b"\n" in own else b"\r\n" if b"\r\n" in game else b"\n"
+    new = own if not own or own.endswith(b"\n") else own + nl
+    added = []
+    for _, block, text in sorted(blocks.values(), key=lambda b: b[0]):
+        new += b"".join(line + nl for line in block)
+        added.append(text)
+    tmp = dst.with_name(dst.name + ".manager.tmp")
+    try:
+        tmp.write_bytes(new)
+        os.replace(tmp, dst)
+    except OSError as err:
+        tmp.unlink(missing_ok=True)
+        log(f"Settings: cannot update {dst} ({err}); left as it is")
+        return []
+    for text in added:
+        log(f"Settings: added {text} from the game's mlb.cfg")
+    return added
+
+
 def stage_runtime(settings: Settings, log: Callable[[str], None]) -> None:
     """Copy the files the runtime needs beside mlb.exe from the game install:
     the translator and every DLL (DLSS, FSR; not SDL3) when missing or changed
     (size/mtime), the packages folder kept in sync, the config and warm caches only
-    when missing (the game writes its own copies afterwards)."""
+    when missing (the game writes its own copies afterwards), and then settings the
+    build's mlb.cfg lacks added from the install's (merge_cfg)."""
     src_dir, out = Path(settings.game), Path(settings.build_out)
     out.mkdir(parents=True, exist_ok=True)
     for name in REFRESHED + _install_dlls(src_dir) + KEPT:
@@ -580,6 +690,7 @@ def stage_runtime(settings: Settings, log: Callable[[str], None]) -> None:
             shutil.copytree(src, dst)
         else:
             shutil.copy2(src, dst)
+    merge_cfg(src_dir / CFG, out / CFG, log)
     packages = src_dir / PACKAGES
     if packages.is_dir():
         sync_packages(packages, out / PACKAGES, log)
@@ -887,13 +998,7 @@ def build(branches: list[str], settings: Settings, log: Callable[[str], None],
     if unset:
         raise BuildFailed("Building needs these set in Settings: " + ", ".join(unset) + ".")
     out = Path(settings.build_out)
-    inside = []
-    for game in procs.running_games():
-        try:
-            if game["exe"] and Path(game["exe"]).resolve().is_relative_to(out.resolve()):
-                inside.append(game)
-        except (OSError, ValueError):
-            continue
+    inside = _games_in(out)
     if inside:
         names = ", ".join(f"PID {g['pid']} ({g['exe']})" for g in inside)
         raise BuildFailed(f"the game is running from the build folder, close it first: {names}")

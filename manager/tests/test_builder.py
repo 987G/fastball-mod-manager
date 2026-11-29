@@ -1576,11 +1576,11 @@ class StageRuntimeTests(unittest.TestCase):
         self.assertTrue(any("totk_xlate.exe" in line for line in logged))
 
     def test_existing_cfg_and_caches_are_not_overwritten(self):
-        (self.out / "mlb.cfg").write_bytes(b"game wrote this")
+        (self.out / "mlb.cfg").write_bytes(b"# game wrote this\nMLB_DLSS=dlss\n")
         (self.out / "pipeline-cache.bin").write_bytes(b"own cache")
         (self.out / "shader-cache").mkdir()
         self._stage()
-        self.assertEqual((self.out / "mlb.cfg").read_bytes(), b"game wrote this")
+        self.assertEqual((self.out / "mlb.cfg").read_bytes(), b"# game wrote this\nMLB_DLSS=dlss\n")
         self.assertEqual((self.out / "pipeline-cache.bin").read_bytes(), b"own cache")
         self.assertFalse((self.out / "shader-cache" / "a.use").exists())
 
@@ -1768,6 +1768,227 @@ class StageRuntimeTests(unittest.TestCase):
                 mock.patch("app.builder._run_build", return_value=(0, "")):
             builder.build(BRANCHES, self.settings, lambda line: None)
         self.assertTrue((self.out / "totk_xlate.exe").exists())
+
+
+GAME_CFG = (b"# Upscaler\n"
+            b"MLB_DLSS=dlaa\n"
+            b"MLB_RENDER_SCALE=1.0\n"
+            b"# not about the next key\n"
+            b"\n"
+            b"# Road to the Show's Packages without a connection (the setup's option; see packages/README.md)\n"
+            b"MLB_OFFLINE_PACKAGES=1\n")
+OWN_CFG = (b"MLB_DLSS=dlss\n"
+           b"MLB_RENDER_SCALE=0.67\n"
+           b"MLB_PAD_PLAYERS=2\n"
+           b"MLB_CAPTURE_KEY=F8\n"
+           b"MLB_PERF_OVERLAY=1\n")
+PACKAGES_BLOCK = (b"# Road to the Show's Packages without a connection (the setup's option; see packages/README.md)\n"
+                  b"MLB_OFFLINE_PACKAGES=1\n")
+
+
+class CfgMergeTests(unittest.TestCase):
+    """Settings the game folder's mlb.cfg has and the build's copy lacks are added to the
+    build's copy when the runtime is staged; nothing the build's copy has changes."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.game = self.tmp / "MLB The Show 26"
+        self.out = self.tmp / "out"
+        self.game.mkdir()
+        self.out.mkdir()
+        self.settings = dataclasses.replace(config.Settings(), game=self.game,
+                                            build_out=self.out, state=self.tmp / "state")
+        self.games = []
+        p = mock.patch("app.procs.running_games", side_effect=lambda: list(self.games))
+        p.start()
+        self.addCleanup(p.stop)
+        self.game_cfg = self.game / "mlb.cfg"
+        self.own_cfg = self.out / "mlb.cfg"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _stage(self, game=GAME_CFG, own=OWN_CFG):
+        if game is not None:
+            self.game_cfg.write_bytes(game)
+        if own is not None:
+            self.own_cfg.write_bytes(own)
+        logged = []
+        builder.stage_runtime(self.settings, logged.append)
+        return logged
+
+    def _settings_lines(self, logged):
+        return [line for line in logged if line.startswith("Settings:")]
+
+    def test_missing_key_is_added_with_its_comment(self):
+        self._stage()
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG + PACKAGES_BLOCK)
+
+    def test_comment_block_with_several_lines_comes_along(self):
+        game = b"MLB_DLSS=dlaa\n; first\n  # second\nMLB_NEW=7\n"
+        self._stage(game=game, own=b"MLB_DLSS=dlss\n")
+        self.assertEqual(self.own_cfg.read_bytes(), b"MLB_DLSS=dlss\n; first\n  # second\nMLB_NEW=7\n")
+
+    def test_existing_key_with_another_value_is_kept(self):
+        self._stage()
+        text = self.own_cfg.read_bytes()
+        self.assertIn(b"MLB_RENDER_SCALE=0.67\n", text)
+        self.assertNotIn(b"MLB_RENDER_SCALE=1.0", text)
+        self.assertIn(b"MLB_DLSS=dlss\n", text)
+        self.assertNotIn(b"dlaa", text)
+
+    def test_key_set_under_another_spelling_counts_as_set(self):
+        # the runtime reads MLB_X, TOTK_X and X as one setting, in any case (cfg.c norm_key)
+        own = b"OFFLINE_PACKAGES=0\nTOTK_DLSS=dlss\nrender_scale = 0.5\n"
+        self._stage(own=own)
+        self.assertEqual(self.own_cfg.read_bytes(), own)
+
+    def test_commented_out_key_in_the_build_does_not_count(self):
+        own = b"# MLB_OFFLINE_PACKAGES=1\nMLB_DLSS=dlss\nMLB_RENDER_SCALE=0.67\n"
+        self._stage(own=own)
+        self.assertEqual(self.own_cfg.read_bytes(), own + PACKAGES_BLOCK)
+
+    def test_build_only_keys_are_kept(self):
+        self._stage()
+        text = self.own_cfg.read_bytes()
+        for line in (b"MLB_PAD_PLAYERS=2\n", b"MLB_CAPTURE_KEY=F8\n", b"MLB_PERF_OVERLAY=1\n"):
+            self.assertIn(line, text)
+        self.assertTrue(text.startswith(OWN_CFG))
+
+    def test_crlf_build_file_stays_crlf(self):
+        own = OWN_CFG.replace(b"\n", b"\r\n")
+        self._stage(own=own)
+        self.assertEqual(self.own_cfg.read_bytes(), own + PACKAGES_BLOCK.replace(b"\n", b"\r\n"))
+
+    def test_lf_build_file_stays_lf_when_the_game_file_is_crlf(self):
+        self._stage(game=GAME_CFG.replace(b"\n", b"\r\n"))
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG + PACKAGES_BLOCK)
+        self.assertNotIn(b"\r", self.own_cfg.read_bytes())
+
+    def test_file_without_a_final_newline_gets_one_first(self):
+        self._stage(own=OWN_CFG.rstrip(b"\n"))
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG + PACKAGES_BLOCK)
+
+    def test_crlf_file_without_a_final_newline(self):
+        own = OWN_CFG.replace(b"\n", b"\r\n").rstrip(b"\r\n")
+        self._stage(own=own)
+        self.assertEqual(self.own_cfg.read_bytes(),
+                         own + b"\r\n" + PACKAGES_BLOCK.replace(b"\n", b"\r\n"))
+
+    def test_encoding_bytes_are_kept(self):
+        own = b"\xef\xbb\xbf# caf\xc3\xa9 \xe9\r\nMLB_DLSS=dlss\r\nMLB_RENDER_SCALE=0.67\r\n"
+        self._stage(own=own)
+        self.assertEqual(self.own_cfg.read_bytes(), own + PACKAGES_BLOCK.replace(b"\n", b"\r\n"))
+
+    def test_game_file_is_never_changed(self):
+        self._stage()
+        self.assertEqual(self.game_cfg.read_bytes(), GAME_CFG)
+
+    def test_no_game_cfg_changes_nothing(self):
+        logged = self._stage(game=None)
+        self.assertFalse(self.game_cfg.exists())
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG)
+        self.assertEqual(self._settings_lines(logged), [])
+
+    def test_no_build_cfg_is_copied_whole(self):
+        self._stage(own=None)
+        self.assertEqual(self.own_cfg.read_bytes(), GAME_CFG)
+
+    def test_nothing_missing_writes_nothing(self):
+        own = OWN_CFG + PACKAGES_BLOCK
+        self.own_cfg.write_bytes(own)
+        old = 1_600_000_000_000_000_000
+        os.utime(self.own_cfg, ns=(old, old))
+        with mock.patch("app.builder.os.replace") as replace:
+            logged = self._stage(own=None)
+        replace.assert_not_called()
+        self.assertEqual(self.own_cfg.stat().st_mtime_ns, old)
+        self.assertEqual(self.own_cfg.read_bytes(), own)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir() if "cfg" in p.name), ["mlb.cfg"])
+        self.assertEqual(self._settings_lines(logged), [])
+
+    def test_one_log_line_per_key_added(self):
+        game = GAME_CFG + b"MLB_SECOND=on ; trailing note\n"
+        logged = self._stage(game=game)
+        self.assertEqual(self._settings_lines(logged), [
+            "Settings: added MLB_OFFLINE_PACKAGES=1 from the game's mlb.cfg",
+            "Settings: added MLB_SECOND=on from the game's mlb.cfg"])
+        self.assertTrue(self.own_cfg.read_bytes().endswith(b"MLB_SECOND=on ; trailing note\n"))
+
+    def test_no_temp_file_is_left(self):
+        self._stage()
+        self.assertEqual(sorted(p.name for p in self.out.iterdir() if "cfg" in p.name), ["mlb.cfg"])
+
+    def test_second_stage_adds_nothing_more(self):
+        self._stage()
+        logged = self._stage(own=None)
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG + PACKAGES_BLOCK)
+        self.assertEqual(self._settings_lines(logged), [])
+
+    def test_game_running_from_the_build_skips_the_merge(self):
+        self.games = [{"pid": 42, "exe": str(self.out / "mlb.exe")}]
+        logged = self._stage()
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG)
+        skipped = self._settings_lines(logged)
+        self.assertEqual(len(skipped), 1, logged)
+        self.assertIn("running", skipped[0])
+        self.assertIn("42", skipped[0])
+
+    def test_game_with_an_unknown_path_skips_the_merge(self):
+        self.games = [{"pid": 7, "exe": ""}]
+        self._stage()
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG)
+
+    def test_game_running_elsewhere_does_not_stop_the_merge(self):
+        self.games = [{"pid": 9, "exe": str(self.game / "mlb.exe")}]
+        self._stage()
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG + PACKAGES_BLOCK)
+
+    def test_rebuild_while_the_game_runs_from_the_build_leaves_the_cfg(self):
+        # build() refuses up front; a game started during the build is caught at the merge
+        answers = iter([[], [{"pid": 5, "exe": str(self.out / "mlb.exe")}]])
+        self.game_cfg.write_bytes(GAME_CFG)
+        self.own_cfg.write_bytes(OWN_CFG)
+        (self.game / "game" / "exefs").mkdir(parents=True)
+        (self.game / "game" / "exefs" / "main").write_bytes(b"NSO0")
+        (self.game / "game" / "exefs" / "sdk").write_bytes(b"NSO0sdk")
+        self.settings = dataclasses.replace(self.settings, mods=self.tmp / "mods",
+                                            build_wt=self.tmp / "wt", recomp=self.tmp / "recomp",
+                                            setup=self.tmp / "setup")
+        (self.settings.recomp / ".git").mkdir(parents=True)  # a source clone: dev mode
+        self.settings.mods.mkdir()
+
+        def ok_build(argv, cwd, log):
+            (self.out / "mlb.exe").write_bytes(b"NEW EXE")
+            return 0, ""
+
+        logged = []
+        with mock.patch("app.procs.running_games", side_effect=lambda: next(answers, [])), \
+                mock.patch("app.builder._run_gen", FakeGen()), \
+                mock.patch("app.builder.BUILDS", self.tmp), \
+                mock.patch("app.builder.heads",
+                           side_effect=lambda b, s, missing_ok=(): {k: NEW[k] for k in b}), \
+                mock.patch("app.builder._git", FakeGit()), \
+                mock.patch("app.builder._run_build", side_effect=ok_build):
+            builder.build(BRANCHES, self.settings, logged.append)
+        self.assertEqual(self.own_cfg.read_bytes(), OWN_CFG)
+        self.assertTrue(any(line.startswith("Settings:") and "running" in line for line in logged),
+                        logged)
+
+    def test_build_cfg_that_is_a_link_is_left_alone(self):
+        target = self.tmp / "elsewhere.cfg"
+        target.write_bytes(OWN_CFG)
+        self.game_cfg.write_bytes(GAME_CFG)
+        try:
+            os.symlink(target, self.own_cfg)
+        except OSError as err:
+            self.skipTest(f"cannot make a link here: {err}")
+        logged = self._stage(game=None, own=None)
+        self.assertTrue(self.own_cfg.is_symlink())
+        self.assertEqual(target.read_bytes(), OWN_CFG)
+        self.assertTrue(any(line.startswith("Settings:") and "link" in line for line in logged),
+                        logged)
 
 
 if __name__ == "__main__":
