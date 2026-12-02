@@ -70,6 +70,7 @@ def make_tree(tree: Path) -> None:
     put(tree / "runtime" / "mods.patch", PATCH)
     put(tree / "LICENSE", "MIT License\n")
     put(tree / "THIRD_PARTY_NOTICES.md", "# Third-party notices\n")
+    put(tree / "guides" / "README.md", "# Guides\n")
 
 
 def make_runtime(folder: Path, patch: bytes = PATCH) -> None:
@@ -125,7 +126,8 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(index["release"], TAG)
         self.assertEqual(index["fastball"], FASTBALL)
         self.assertEqual([m["id"] for m in index["mods"]], ["a", "b"])
-        for entry in [index["runtime"], *index["mods"]]:
+        self.assertEqual(index["manager"]["file"], f"ShowModManager-{TAG}.zip")   # the manager updates itself from it
+        for entry in [index["runtime"], index["manager"], *index["mods"]]:
             data = (self.out / entry["file"]).read_bytes()
             self.assertEqual(entry["sha256"], sha(data))
             self.assertEqual(entry["size"], len(data))
@@ -167,6 +169,10 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(self.read(manager, "THIRD_PARTY_NOTICES.md"), b"# Third-party notices\n")
         self.assertEqual(self.read(runtime, "THIRD_PARTY_NOTICES.md"), b"# Third-party notices\n")
         self.assertNotIn("LICENSE", self.names(runtime))
+
+    def test_guides_are_in_the_manager_zip(self):
+        self.run_package()
+        self.assertEqual(self.read(f"ShowModManager-{TAG}.zip", "guides/README.md"), b"# Guides\n")   # SETTINGS > GUIDES
 
     def test_refuses_a_tree_without_its_notices(self):
         for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):

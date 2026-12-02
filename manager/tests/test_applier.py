@@ -22,7 +22,7 @@ class ApplierTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name) / "with space"
         self.settings = dataclasses.replace(
-            config.Settings(), mods=self.tmp / "mods", state=self.tmp / "state")
+            config.Settings(), game=self.tmp / "game", mods=self.tmp / "mods", state=self.tmp / "state")
         self.settings.mods.mkdir(parents=True)
         no_game = mock.patch("app.procs.running_games", return_value=[])
         no_game.start()

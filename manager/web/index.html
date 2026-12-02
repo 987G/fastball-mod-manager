@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mod Manager</title>
 <link rel="stylesheet" href="style.css">
+<script src="view3d.js" defer></script><script src="player3d.js" defer></script><script src="batview.js" defer></script>
+<link rel="stylesheet" href="create.css"><script src="create.js" defer></script>
+<link rel="stylesheet" href="stadiums.css"><script src="stadiums.js" defer></script>
+<link rel="stylesheet" href="sounds.css"><script src="sounds.js" defer></script>
+<link rel="stylesheet" href="music.css"><script src="music.js" defer></script>
+<link rel="stylesheet" href="models.css"><script src="models.js" defer></script>
+<link rel="stylesheet" href="scoreboards.css"><script src="scoreboards.js" defer></script>
 </head>
 <body>
 <div class="backdrop" aria-hidden="true"><canvas class="smoke"></canvas></div>
@@ -19,6 +26,9 @@
   </div>
   <nav class="pills" id="nav">
     <a class="pill" href="#home" data-screen="home">HOME</a>
+    <a class="pill" href="#mods" data-screen="mods">MODS</a>
+    <a class="pill" href="#code" data-screen="code">CODE MODS</a>
+    <a class="pill" href="#rosters" data-screen="rosters">ROSTERS</a>
     <a class="pill" href="#builds" data-screen="builds">BUILDS &amp; LOGS</a>
     <a class="pill" href="#settings" data-screen="settings">SETTINGS</a>
     <button class="pill refresh" id="refresh" type="button" title="Reload the page, as F5 does" aria-label="Refresh">
@@ -30,6 +40,8 @@
 <main id="main">
   <!-- HOME: the mod list (left) and the focused mod's card (right) -->
   <section class="screen" id="screen-home">
+    <!-- the game's state (state.game_card): its files, Fastball, play time, the exe Play starts -->
+    <section class="game-card" id="game-card" aria-label="Your game" hidden></section>
     <div class="home-grid">
       <section class="panel mod-panel" aria-labelledby="mods-title">
         <div class="panel-head">
@@ -43,6 +55,10 @@
         <!-- a newer release on GitHub (state.newer_release): one line above the list -->
         <div class="newer" id="newer" hidden>
           <p class="pick-note newer-text" id="newer-text"></p>
+          <button class="btn mint small" type="button" id="newer-update" data-key="newer-update" hidden
+            title="Downloads the new release; then the manager closes, puts it in place and opens again.">UPDATE THE MANAGER</button>
+          <button class="btn mint small" type="button" id="newer-restart" data-key="newer-restart" hidden
+            title="Closes the manager, puts the downloaded release in place and opens it again.">RESTART TO UPDATE</button>
           <button class="btn ghost small" type="button" id="newer-open" data-key="newer-open"
             title="Opens the release's page in your browser, where you download it.">OPEN DOWNLOAD PAGE</button>
         </div>
@@ -50,18 +66,101 @@
         <div class="newer" id="game-problem" hidden>
           <p class="pick-note newer-text" id="game-problem-text"></p>
         </div>
+        <!-- changes waiting for the next Play (state.pending_changes) -->
+        <div class="newer" id="pending-line" hidden>
+          <p class="pick-note newer-text" id="pending-text"></p>
+        </div>
+        <!-- Mod the Show Manager left its marks in the game (state.mtsm) -->
+        <div class="newer wrap" id="mtsm-line" hidden>
+          <p class="pick-note newer-text" id="mtsm-text">Mod the Show Manager has changed this game.</p>
+          <button class="btn ghost small" type="button" id="mtsm-bring" data-key="mtsm-bring">BRING IN ITS MODS</button>
+          <button class="btn ghost small" type="button" id="mtsm-undo" data-key="mtsm-undo">UNDO ITS CHANGES</button>
+        </div>
+        <!-- GET MODS: this release's mods, or mods shared by players -->
+        <div class="pick-tabs" id="pick-tabs" role="tablist" hidden>
+          <button class="pill small" type="button" role="tab" id="tab-release" data-key="tab-release">FROM THIS RELEASE</button>
+          <button class="pill small" type="button" role="tab" id="tab-shared" data-key="tab-shared">SHARED BY PLAYERS</button>
+        </div>
         <div class="state-error" id="mods-error" hidden></div>
         <div class="mod-list" id="mod-list" role="listbox" aria-labelledby="mods-title"></div>
         <!-- the picker (player mode: first run, and GET MODS): download the ticked release mods -->
         <div class="pick-foot" id="pick-foot" hidden>
           <p class="pick-note" id="pick-note"></p>
           <button class="btn mint" type="button" id="download" data-key="download">DOWNLOAD SELECTED</button>
+          <button class="btn ghost" type="button" id="shared-refresh" data-key="shared-refresh" hidden
+            title="Gets both lists of shared mods again.">REFRESH</button>
         </div>
         <div class="panel-hint" id="list-hint">↑ ↓ pick a mod · <b>Space</b> / <b>Enter</b> switch it on or off</div>
         <div class="panel-hint" id="pick-hint" hidden>↑ ↓ pick a mod · <b>Space</b> / <b>Enter</b> select or unselect it</div>
       </section>
       <article class="card detail" id="detail" aria-live="polite"></article>
     </div>
+  </section>
+
+  <!-- MODS: the library, in the order that decides who wins -->
+  <section class="screen" id="screen-mods" hidden>
+    <section class="panel lib-panel" aria-labelledby="lib-title">
+      <div class="panel-head">
+        <h2 class="panel-h" id="lib-title">MODS</h2>
+        <span class="panel-count" id="lib-count"></span>
+      </div>
+      <p class="lib-hint">When two mods change the same file, the one lower in this list is the one you see in the game.</p>
+      <div class="kind-chips" id="kind-chips"></div>
+      <div class="state-error" id="lib-error" hidden></div>
+      <div class="lib-list" id="lib-list"></div>
+      <div class="lib-bar">
+        <button class="btn mint small" type="button" id="lib-add" data-key="lib-add">ADD A MOD FROM A ZIP</button>
+        <button class="btn ghost small" type="button" id="lib-new" data-key="lib-new">NEW MOD</button>
+        <button class="btn ghost small" type="button" id="lib-samples" data-key="lib-samples"
+          title="Ready-made mods built from your own game files.">SAMPLE MODS</button>
+        <button class="btn ghost small" type="button" id="lib-all-on" data-key="lib-all-on">ALL ON</button>
+        <button class="btn ghost small" type="button" id="lib-all-off" data-key="lib-all-off">ALL OFF</button>
+        <button class="btn ghost small" type="button" id="lib-remove-off" data-key="lib-remove-off">REMOVE SWITCHED-OFF MODS</button>
+      </div>
+      <input type="file" id="zip-input" accept=".zip,application/zip" multiple hidden>
+    </section>
+  </section>
+
+  <!-- CODE MODS: every code mod with its own switch, and the Developer box -->
+  <section class="screen" id="screen-code" hidden>
+    <div class="code-layout">
+      <section class="panel code-panel" aria-labelledby="code-title">
+        <div class="panel-head">
+          <h2 class="panel-h" id="code-title">CODE MODS</h2>
+          <span class="panel-count" id="code-count"></span>
+        </div>
+        <p class="lib-hint">Each code mod has its own switch and runs only while its mod is on. Switches count from your next Play, which may first build the game (a few minutes).</p>
+        <input class="code-search" type="search" id="code-search" placeholder="Search code mods" spellcheck="false"
+          aria-label="Search code mods">
+        <div class="state-error" id="code-error" hidden></div>
+        <div class="code-list" id="code-list"></div>
+        <div class="lib-bar">
+          <button class="btn mint small" type="button" id="code-add" data-key="code-add"
+            title="Adds a .patch file to My Code Mods, or a mod from a .zip.">ADD A CODE MOD</button>
+          <button class="btn ghost small" type="button" id="code-start" data-key="code-start"
+            title="Makes a starter file in My Code Mods and opens its folder.">START A CODE MOD OF MY OWN</button>
+        </div>
+        <input type="file" id="code-input" accept=".patch,.zip" multiple hidden>
+      </section>
+      <aside class="side-panel code-dev">
+        <h3 class="panel-title">LAST GAME</h3>
+        <p class="panel-note">In the game, F4 opens the list of code mods: switch them and turn their dials there
+          too. What you change there is kept for your next game.</p>
+        <div id="last-game"></div>
+        <h3 class="panel-title">DEVELOPER</h3>
+        <p class="panel-note">Start-up Switches: the game's own switches, left in by the people who made it. None
+          of them was meant for players, and some may do nothing. Ticked ones go into the game at your next Play.</p>
+        <div id="startup-list"></div>
+        <p class="panel-note" id="equipment-note">Unlock All Equipment: Fastball's setup already gives you every Road
+          to the Show equipment item (its "Road to the Show equipment offline" option, or ADD in its launcher window),
+          so there is no code mod for it.</p>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ROSTERS: teams and players as the game will have them; web/rosters.js draws it -->
+  <section class="screen" id="screen-rosters" hidden>
+    <div id="rosters-root"></div>
   </section>
 
   <!-- BUILDS & LOGS -->
@@ -99,6 +198,7 @@
   <!-- SETTINGS -->
   <section class="screen" id="screen-settings" hidden>
     <div class="settings-layout">
+      <div class="settings-main">
       <form class="settings-form" id="settings-form" autocomplete="off">
         <div class="screen-head"><h2 class="title">SETTINGS</h2></div>
         <div class="fields" id="fields"></div>
@@ -107,6 +207,34 @@
           <button class="btn mint" type="submit" id="save">SAVE</button>
         </div>
       </form>
+      <!-- the game's own display settings, written into its mlb.cfg and the build's -->
+      <form class="set-box" id="display-form" autocomplete="off">
+        <h3 class="card-title">GAME DISPLAY</h3>
+        <p class="panel-note">These go into the game's settings file and the manager's build; the game reads them
+          when it starts. Close the game before you change them.</p>
+        <div class="fields" id="display-fields"></div>
+        <div class="form-foot">
+          <div class="form-msg" id="display-msg"></div>
+          <button class="btn mint" type="submit" id="display-save">SAVE DISPLAY SETTINGS</button>
+        </div>
+      </form>
+      <section class="set-box" aria-labelledby="help-title">
+        <h3 class="card-title" id="help-title">FOLDERS AND HELP</h3>
+        <div class="row-actions">
+          <button class="btn ghost" type="button" data-open="mods">OPEN MODS FOLDER</button>
+          <button class="btn ghost" type="button" data-open="backups"
+            title="The game's original files the manager keeps while mods change them.">OPEN BACKUPS</button>
+          <button class="btn ghost" type="button" data-open="manager-log">OPEN THE MANAGER'S LOG</button>
+          <button class="btn ghost" type="button" data-open="guides"
+            title="Opens the guides to the manager and to making mods in your browser.">GUIDES</button>
+          <button class="btn ghost" type="button" data-open="help"
+            title="Opens the project's page in your browser.">PROJECT PAGE</button>
+          <button class="btn ghost" type="button" data-open="report"
+            title="Opens a new problem report on GitHub in your browser; nothing is sent until you send it.">REPORT A PROBLEM</button>
+          <button class="btn mint" type="button" id="settings-update" hidden>UPDATE THE MANAGER</button>
+        </div>
+      </section>
+      </div>
       <aside class="side-panel">
         <h3 class="panel-title">PROFILE<br> IN USE</h3>
         <div class="panel-path" id="profile-path">…</div>
@@ -115,6 +243,7 @@
         <button class="btn mint wide" type="button" id="backup">BACK UP PROFILE</button>
         <button class="btn navy wide" type="button" data-open="profile">OPEN PROFILE FOLDER</button>
         <div class="form-msg" id="backup-msg"></div>
+        <button class="btn navy wide multi" type="button" id="restore">PUT THE GAME BACK TO HOW IT WAS</button>
         <div class="panel-spacer"></div>
         <button class="btn navy wide danger" type="button" id="quit">QUIT MANAGER</button>
       </aside>
@@ -138,14 +267,17 @@
   </div>
 </footer>
 
+<div class="modal" id="modal" hidden></div>
 <div class="toast" id="toast" hidden></div>
 <div class="gone" id="gone" hidden>
   <div class="gone-box">
-    <h2 class="title">MANAGER CLOSED</h2>
-    <p>You can close this window.</p>
+    <h2 class="title" id="gone-title">MANAGER CLOSED</h2>
+    <p id="gone-text">You can close this window.</p>
   </div>
 </div>
+<script src="codeview.js"></script>
 <script src="app.js"></script>
+<script src="rosters.js"></script>
 <script src="smoke.js"></script>
 </body>
 </html>

@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import config, mods, patchsets, procs, toolkit
+from . import codemods, config, mods, patchsets, procs, toolkit
 from .config import MANAGER, Settings, write_json_atomic
 
 GAME_VERSION = "1.0.20"
@@ -44,10 +44,25 @@ GEN_KEEP = {GEN_KEY, GEN_MARKER, "prompt_icons.h"}
 # build_out says (a sync deletes files, so never in a folder a setting can point elsewhere).
 BUILDS = MANAGER / "builds"
 MISSING = "missing"  # the head of a branch that does not exist (tolerated for switched-off mods)
+# The runtime's code mod list, dials and run counters (Show Mod Manager's own Fastball branch): part of every dev
+# build, merged after the mods' branches like a switched-off mod's (a clone without it, or a merge that conflicts,
+# builds without it). Players get it in the release's runtime (tools/release-config.json runtime_branches).
+CODE_MENU_BRANCH = "mod/code-menu"
 
 
 class BuildFailed(Exception):
     """The combined build failed; the previous exe and build-info.json are kept."""
+
+
+class GenFailed(BuildFailed):
+    """recomp/gen.py stopped: `tail` its last lines, `layout` its layout.json (or None), `reason` its last line."""
+
+    def __init__(self, text: str, tail: str, layout):
+        super().__init__(text)
+        self.tail, self.layout = tail, layout
+        lines = [line.strip() for line in tail.splitlines() if line.strip()]
+        last = lines[-1] if lines else "the generator stopped"
+        self.reason = last.split("Error: ", 1)[-1] if "Error: " in last else last
 
 
 def _identity() -> list[str]:
@@ -211,6 +226,11 @@ def _runtime_branches(settings: Settings) -> list[str]:
             if m.runtime and m.runtime.get("branch")]
 
 
+def _with_code_menu(branches) -> list[str]:
+    """The branches of a dev build: the given ones, then CODE_MENU_BRANCH (once)."""
+    return list(branches) + ([] if CODE_MENU_BRANCH in branches else [CODE_MENU_BRANCH])
+
+
 def _info_path(settings: Settings) -> Path:
     return Path(settings.build_out) / "build-info.json"
 
@@ -264,12 +284,23 @@ def _needed(branches: list[str], all_mods, settings: Settings, missing_ok=(),
     if _player(settings):
         needed = {"runtime": toolkit.runtime_sha256(settings)}
     else:
-        needed = heads(["main"] + list(branches), settings, missing_ok=frozenset(missing_ok))
+        branches = _with_code_menu(branches)
+        needed = heads(["main"] + branches, settings, missing_ok=frozenset(missing_ok) | {CODE_MENU_BRANCH})
     needed["exefs"] = exefs_stamp(settings)
-    text, spans = patchsets.combine(all_mods)
+    drop, only, plan = code_plan(settings, all_mods, builtin)
+    text, spans = patchsets.combine(all_mods, drop=drop, only=only, moves=codemods.moves(plan))
     if spans:
         needed["patches"] = _patch_hash(text)
-    return needed, text, spans, patchsets.collect(all_mods, check=False, builtin=builtin)
+    return needed, text, spans, patchsets.collect(all_mods, check=False, builtin=builtin, drop=drop, only=only)
+
+
+def code_plan(settings: Settings, all_mods, builtin: patchsets.Builtin | None = None):
+    """(drop, only, the plan): codemods.plan with the built-in file's names taken, and what of each patch file
+    goes in the build for the mods switched on now (codemods.build_filter). PatchSetError when one of our own
+    patch files can't be read."""
+    plan = codemods.plan(settings, all_mods, builtin)
+    drop, only = codemods.build_filter(settings, all_mods, plan, codemods.selected_ids(settings, all_mods))
+    return drop, only, plan
 
 
 def state(settings: Settings) -> dict:
@@ -292,8 +323,9 @@ def state(settings: Settings) -> dict:
     all_mods = mods.load_all(settings)
     try:
         branches = [] if player else _runtime_branches(settings)
-        needed, _, _, sets = _needed(branches, all_mods, settings, missing_ok=branches,
-                                     builtin=builtin_patches(settings))
+        builtin = builtin_patches(settings)
+        needed, _, _, sets = _needed(branches, all_mods, settings, missing_ok=branches, builtin=builtin)
+        _, _, plan = code_plan(settings, all_mods, builtin)
     except patchsets.PatchSetError as err:
         raise BuildFailed(str(err)) from err
     try:
@@ -302,7 +334,9 @@ def state(settings: Settings) -> dict:
         last_error = None
     return {"exe": exe, "built_from": built_from, "needed": needed,
             "up_to_date": exe is not None and built_from == needed,
-            "last_error": last_error, "patch_sets": sets, "left_out": left_out}
+            "last_error": last_error, "patch_sets": sets, "left_out": left_out,
+            "code_left_out": {cs.key: codemods.row_text(cs) for cs in plan if cs.problem},
+            "code_cant_run": sorted(codemods.cant_run_mods(plan, all_mods))}
 
 
 def _failed(head: str, output: str) -> str:
@@ -833,11 +867,11 @@ def _generate(text: str, spans, all_mods, settings: Settings, log,
                 layout = json.loads((new / "layout.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 layout = None
-            hint = patchsets.locate("\n".join(output.splitlines()[-TAIL_LINES:]),
-                                    all_mods, spans, layout)
+            tail = "\n".join(output.splitlines()[-TAIL_LINES:])
+            hint = patchsets.locate(tail, all_mods, spans, layout)
             if hint:
                 head += f" [{hint}]"
-            raise BuildFailed(_failed(head, output))
+            raise GenFailed(_failed(head, output), tail, layout)
         (gen / GEN_KEY).unlink(missing_ok=True)  # a sync cut short must not pass as current
         sync_gen(new, gen, log)
         (gen / GEN_KEY).write_text(key, encoding="utf-8")
@@ -1026,13 +1060,19 @@ def build(branches: list[str], settings: Settings, log: Callable[[str], None],
             all_mods = mods.load_all(settings)
             if player:
                 branches, optional = [], frozenset()
+            elif CODE_MENU_BRANCH not in branches:   # every dev build; built without it when missing or conflicting
+                branches, optional = _with_code_menu(branches), frozenset(optional) | {CODE_MENU_BRANCH}
             optional = frozenset(optional)
             try:
-                patchsets.collect(all_mods)  # two mods on one set name or switch: stop here
+                drop, only, plan = code_plan(settings, all_mods, builtin_patches(settings))
+                patchsets.collect(all_mods, drop=drop, only=only)  # two of our mods on one set name or switch: stop
                 built_from, text, spans, sets = _needed(branches, all_mods, settings,
-                                                        missing_ok=branches)
+                                                        missing_ok=branches, builtin=builtin_patches(settings))
             except patchsets.PatchSetError as err:
                 raise BuildFailed(str(err)) from err
+            for cs in plan:
+                if cs.problem:
+                    both(f"Left out the code mod {cs.name} ({cs.mod_name}): {codemods.row_text(cs)}")
             owners = {}  # branch -> its mods, in mod order
             for mod in all_mods:
                 if mod.runtime and mod.runtime.get("branch"):
@@ -1059,19 +1099,54 @@ def build(branches: list[str], settings: Settings, log: Callable[[str], None],
             # every mod on a left-out branch: its patch lines may need that branch's generator
             gone = {mod.id for b in left for mod in owners.get(b, [])}
             for mod in all_mods:
-                if mod.id in gone and mod.patches:
+                if mod.id in gone and patchsets.files_of(mod):
                     both(f"Left out {mod.id}'s code patches with its branch "
                          f"{mod.runtime['branch']}")
             # the release's own patch file, as the merge (or the toolkit) has it, goes first
             builtin = builtin_patches(settings, root)
             if builtin is not None:
                 both(f"Built-in code patches: {builtin.label}")
-            try:
-                sets = patchsets.collect(all_mods, builtin=builtin)  # a mod on a built-in set: stop
-                text, spans = patchsets.combine([m for m in all_mods if m.id not in gone], builtin)
-            except patchsets.PatchSetError as err:
-                raise BuildFailed(str(err)) from err
-            _generate(text, spans, all_mods, settings, both, root if player else None, tools_key)
+            suspects = []   # someone else's sets taken out on an untraced failure: recorded once a build works
+            for again in (False, True):
+                try:
+                    sets = patchsets.collect(all_mods, builtin=builtin, drop=drop, only=only)  # ours on a built-in set: stop
+                    text, spans = patchsets.combine([m for m in all_mods if m.id not in gone], builtin,
+                                                    drop=drop, only=only, moves=codemods.moves(plan))
+                except patchsets.PatchSetError as err:
+                    raise BuildFailed(str(err)) from err
+                try:
+                    _generate(text, spans, all_mods, settings, both, root if player else None, tools_key)
+                    break
+                except GenFailed as err:
+                    if again:
+                        raise
+                    # someone else's code the generator stopped at: left out, recorded, built again once; when the
+                    # failure names no set, every one of theirs in the build is left out for this one more try
+                    cs = codemods.culprit(plan, patchsets.blame(err.tail, text, spans, err.layout),
+                                          codemods.selected_ids(settings, all_mods), codemods.load_state(settings))
+                    if cs is not None:
+                        codemods.record_failure(settings, cs, err.reason)
+                        both(f"Left out the code mod {cs.name} ({cs.mod_name}): it did not build ({err.reason}); "
+                             "building again without it")
+                        drop, only, plan = code_plan(settings, all_mods, builtin_patches(settings))
+                    else:
+                        selected = codemods.selected_ids(settings, all_mods)
+                        state = codemods.load_state(settings)
+                        suspects = [c for c in plan if c.guest and codemods.in_build(c, selected, state)]
+                        if not suspects:
+                            raise
+                        both("The game did not build and the error names no code mod; building again without "
+                             "the code mods from someone else or from a code folder: "
+                             + ", ".join(f"{c.name} ({c.mod_name})" for c in suspects))
+                        only = {k: set() for k in only}
+                    mods_text, mods_spans = patchsets.combine(all_mods, drop=drop, only=only,
+                                                              moves=codemods.moves(plan))
+                    built_from.pop("patches", None)
+                    if mods_spans:
+                        built_from["patches"] = _patch_hash(mods_text)
+            for cs in suspects:   # the build worked without them: they stay out until their file changes
+                codemods.record_failure(settings, cs, codemods.UNTRACED)
+                both(f"Left out the code mod {cs.name} ({cs.mod_name}): {codemods.REASONS['untraced']}")
             if player:
                 command = build_command(settings, root, _player_runtime_lib(settings, root, both))
             else:
@@ -1099,6 +1174,10 @@ def build(branches: list[str], settings: Settings, log: Callable[[str], None],
             backup.unlink(missing_ok=True)
             stage_runtime(settings, both)
             _write_info(settings, built_from, exe, sets, left_out)
+            try:   # our own sites as they fit this game: found again by the code around them after a game update
+                codemods.record_near(settings, plan)
+            except OSError as err:
+                both(f"Could not keep the code mods' signatures ({err})")
             _error_path(settings).unlink(missing_ok=True)
         except OSError as err:
             raise BuildFailed(f"build failed: {err}") from err

@@ -1,12 +1,14 @@
 """File mods: real install status, planning, and journaled install/uninstall runs.
-A file mod changes game files through its "files" scripts, or is a game-file pack (packs.py)."""
+A file mod changes game files through its "files" scripts. Game-file mods (romfs, textures,
+rosters, layouts: no scripts) are not stepped one by one: one "sync" step builds every game
+file from the original plus every switched-on mod (layer.py)."""
 import json
 import re
 import subprocess
 from pathlib import Path
 from typing import Callable
 
-from . import packs, procs
+from . import layer, library, mods, packs, procs
 from .config import Settings, write_json_atomic
 from .mods import Mod, expand
 
@@ -41,33 +43,42 @@ class PackRefused(StepFailed):
 
 
 class PackNote(PackRefused):
-    """A game-file pack's status that is no error: it is part-way between on and off (`kind`
-    "older" or "partly", see packs.PackPending) and the next Play finishes the job."""
+    """A game-file mod's status that is no error: it is part-way between on and off (`kind`
+    "older" or "partly", or "missing": a file it gained is not in the game) and the next Play
+    finishes the job. Kind "stale": it is switched on and a layout recipe of it no longer fits
+    the game (Play refuses until it is switched off)."""
 
     def __init__(self, mod_id: str, message: str, kind: str):
         super().__init__(mod_id, message)
         self.kind = kind
 
 
-def _pack_text(mod: Mod, err: Exception) -> str:
-    if isinstance(err, packs.PackError):
+SYNC = ("sync", "layer")   # the one step that brings every game-file mod in line (layer.py)
+
+
+def layer_text(err: Exception) -> str:
+    if isinstance(err, (layer.LayerError, packs.PackError)):
         return str(err)
-    return f"{mod.name}: cannot read or change its game files: {err}"   # OSError
+    return f"Cannot read or change the game's files: {err}"   # OSError
 
 
-def _pack(mod: Mod, call, *args):
-    """packs.call(mod, ...) with PackError and OSError as PackRefused naming the mod (PackNote for
-    a pack that is part-way)."""
-    try:
-        return call(mod, *args)
-    except packs.PackPending as err:
-        raise PackNote(mod.id, str(err), err.kind) from err
-    except (packs.PackError, OSError) as err:
-        raise PackRefused(mod.id, _pack_text(mod, err)) from err
+def _layer_refused(err: Exception) -> PackRefused:
+    return PackRefused("layer", layer_text(err))
 
 
-def _run_pack(mod: Mod, action: str, settings: Settings, log) -> tuple[int, str]:
-    """A pack's install or uninstall, as _run answers for a script: (0, its log lines)."""
+def missing_text(mod: Mod, rel: str) -> str:
+    return (f"{mod.name} cannot go on: the game has no file {rel}. A game-file mod can only "
+            "replace files the game already has; it cannot add new ones.")
+
+
+def layer_mods(selected: set[str], all_mods: list[Mod], settings: Settings) -> list[Mod]:
+    """The game-file mods that go in the game: selected, usable, in library order (later wins)."""
+    return [m for m in library.ordered(all_mods, settings)
+            if m.id in selected and mods.is_layer_mod(m) and not mods.unavailable_reason(m)]
+
+
+def _run_layer(layer_list: list[Mod], all_mods: list[Mod], settings: Settings, log) -> tuple[int, str]:
+    """The layer sync as _run answers for a script: (0, its log lines)."""
     lines = []
 
     def say(line: str) -> None:
@@ -75,12 +86,11 @@ def _run_pack(mod: Mod, action: str, settings: Settings, log) -> tuple[int, str]
         if log:
             log(line)
 
-    step = packs.install if action == "install" else packs.uninstall
     try:
-        step(mod, settings, say)
-    except (packs.PackError, OSError) as err:
-        text = _pack_text(mod, err)
-        raise PackRefused(mod.id, text, "\n".join(lines + [text])) from err
+        layer.sync(settings, layer_list, say, all_mods)
+    except (layer.LayerError, packs.PackError, OSError) as err:
+        text = layer_text(err)
+        raise PackRefused("layer", text, "\n".join(lines + [text])) from err
     return 0, "\n".join(lines)
 
 
@@ -115,11 +125,58 @@ def _tail(output: str) -> str:
     return "\n".join(output.splitlines()[-TAIL_LINES:])
 
 
+def layer_status(mod: Mod, settings: Settings, selected: set[str], all_mods: list[Mod]) -> bool:
+    """Whether the game-file mod is in the game, built from what is there now. PackNote when it is
+    part-way (kind "older", "partly"; "missing": selected, and it replaces a file the game lacks;
+    "stale": selected, and a layout recipe of it no longer fits the game's layout), PackRefused when
+    something else changed a file it is in or a record cannot be read."""
+    try:
+        if mod.id in selected and not mods.unavailable_reason(mod):
+            rel = next(iter(layer.missing_files(settings, mod)), None)
+            if rel is not None:
+                raise PackNote(mod.id, missing_text(mod, rel), "missing")
+        changed = layer.foreign_files(settings, mod.id)
+        if changed:
+            raise PackRefused(mod.id, layer._foreign_text(changed[0]))
+        if mod.id in selected and mod.layouts is not None and not mods.unavailable_reason(mod):
+            try:
+                layer.check_layout_plan(settings, [mod])
+            except layer.LayerError as err:
+                raise PackNote(mod.id, str(err), "stale") from err
+        wanted = layer_mods(selected, all_mods, settings)
+        state = layer.mod_state(settings, mod, wanted)
+        if state == "older" and not any(m.id == mod.id for m in wanted):
+            return True   # switched off but still in the game: the next Play puts the originals back
+    except (layer.LayerError, packs.PackError, OSError) as err:
+        raise PackRefused(mod.id, layer_text(err)) from err
+    if state == "older":
+        raise PackNote(mod.id, f"An older version of {mod.name} is in the game; the next Play updates "
+                       "it (or takes it out if it is switched off).", "older")
+    if state == "partly":
+        raise PackNote(mod.id, f"Only part of {mod.name} is in the game; the next Play finishes it "
+                       "(or takes it out if it is switched off).", "partly")
+    return state == "on"
+
+
+def in_game(mod: Mod, settings: Settings, all_mods: list[Mod], profile=None) -> bool:
+    """Whether a mod that is switched off still has files in the game (a script mod's status; a
+    game-file mod: recorded by the layer). A mod with no file steps and no game-file parts
+    (runtime-only, or an empty new one) has nothing in the game. StepFailed when that cannot be said."""
+    if not mod.has_files:
+        return False
+    if mods.is_layer_mod(mod):
+        return layer_status(mod, settings, set(), all_mods)
+    return is_installed(mod, settings, profile)
+
+
 def is_installed(mod: Mod, settings: Settings, profile=None) -> bool:
     """The status script's answer for `profile`; StepFailed if it fails (its output is
-    then no answer). A game-file pack answers itself (PackRefused when it cannot say)."""
-    if mod.romfs is not None:
-        return _pack(mod, packs.is_installed, settings)
+    then no answer). A game-file mod answers itself as if it alone were switched on (see
+    layer_status; PackRefused when it cannot say). A mod with no files answers False."""
+    if not mod.has_files:
+        return False
+    if mods.is_layer_mod(mod):
+        return layer_status(mod, settings, {mod.id}, [mod])
     code, output = _run(mod, "status", settings, profile=profile)
     if code != 0:
         raise StepFailed(mod.id, _tail(output), what=f"status check failed (exit {code})")
@@ -129,14 +186,16 @@ def is_installed(mod: Mod, settings: Settings, profile=None) -> bool:
 def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
          profile=None) -> list[tuple[str, str]]:
     """Steps that bring every file mod's real state in line with `selected`.
-    A mod whose last step was interrupted or failed (journal) gets a step toward the
+    A script mod whose last step was interrupted or failed (journal) gets a step toward the
     selection whatever its status says: the status reads one marker, the scripts change
-    several files, so a half-done step can look done. Journal ids that are no file mod
-    are ignored."""
-    redo = {mod_id for _, mod_id in pending_from_journal(settings)}
+    several files, so a half-done step can look done. Journal ids that are no script mod
+    are ignored. Game-file mods get one ("sync", "layer") step when the layer would change
+    (or its last run did not finish)."""
+    pending = pending_from_journal(settings)
+    redo = {mod_id for action, mod_id in pending if (action, mod_id) != SYNC}
     uninstalls, installs = [], []
     for mod in all_mods:
-        if not mod.has_files:
+        if not mod.has_files or mods.is_layer_mod(mod):
             continue
         if mod.id in redo:
             if mod.id in selected:
@@ -144,17 +203,21 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
             else:
                 uninstalls.append(("uninstall", mod.id))
             continue
-        if mod.romfs is not None:
-            if _pack(mod, packs.needs_step, settings, mod.id in selected):
-                (installs if mod.id in selected else uninstalls).append(
-                    ("install" if mod.id in selected else "uninstall", mod.id))
-            continue
         installed = is_installed(mod, settings, profile)
         if mod.id in selected and not installed:
             installs.append(("install", mod.id))
         elif mod.id not in selected and installed:
             uninstalls.append(("uninstall", mod.id))
-    return uninstalls + installs
+    wanted = layer_mods(selected, all_mods, settings)
+    try:
+        for mod in wanted:
+            rel = next(iter(layer.missing_files(settings, mod)), None)
+            if rel is not None:
+                raise PackRefused(mod.id, missing_text(mod, rel))
+        sync = SYNC in pending or layer.needs_sync(settings, wanted)
+    except (layer.LayerError, packs.PackError, OSError) as err:
+        raise _layer_refused(err) from err
+    return uninstalls + installs + ([SYNC] if sync else [])
 
 
 def _journal_path(settings: Settings) -> Path:
@@ -166,8 +229,9 @@ def _write_journal(settings: Settings, entries: list[dict]) -> None:
 
 
 def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
-          log: Callable[[str], None], profile=None) -> None:
+          log: Callable[[str], None], profile=None, selected: set[str] | None = None) -> None:
     """Run each step's script in order ({profile} = `profile`), journaling it before and after.
+    The ("sync", "layer") step builds the game files of the `selected` mods (required with it).
     Refuses (GameRunning) before touching anything while mlb.exe runs and there are
     steps; with no steps it changes nothing (not even the journal) and never refuses.
     Stops at the first failing step (StepFailed). Steps an earlier apply left
@@ -178,21 +242,36 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
     if games:
         raise GameRunning(games)
     by_id = {m.id: m for m in all_mods}
-    carried = [e for e in _pending_entries(settings)
-               if e["step"][1] in by_id and by_id[e["step"][1]].has_files]
+    if SYNC in steps and selected is None:
+        raise ValueError("apply needs `selected` to run the layer sync")
+    for action, mod_id in steps:
+        if (action, mod_id) != SYNC and mod_id in by_id and mods.is_layer_mod(by_id[mod_id]):
+            raise ValueError(f"{mod_id} is a game-file mod: take it out with the layer sync step")
+
+    def carries(e) -> bool:   # an unfinished step of a script mod, or of the layer
+        step = tuple(e["step"])
+        if step == SYNC:
+            return True
+        mod = by_id.get(step[1])
+        return mod is not None and mod.has_files and not mods.is_layer_mod(mod)
+
+    carried = [e for e in _pending_entries(settings) if carries(e)]
     entries = list(carried)
     for action, mod_id in steps:
-        mod = by_id[mod_id]
+        step = (action, mod_id)
         entries = [e for e in entries
-                   if not (e["step"][1] == mod_id and any(e is c for c in carried))]
+                   if not (any(e is c for c in carried)
+                           and (tuple(e["step"]) == SYNC) == (step == SYNC)
+                           and e["step"][1] == mod_id)]
         entry = {"step": [action, mod_id], "status": "running", "output": ""}
         entries.append(entry)
         _write_journal(settings, entries)
         try:
-            if mod.romfs is not None:
-                code, output = _run_pack(mod, action, settings, log)
+            if step == SYNC:
+                code, output = _run_layer(layer_mods(selected, all_mods, settings), all_mods,
+                                          settings, log)
             else:
-                code, output = _run(mod, action, settings, log, profile)
+                code, output = _run(by_id[mod_id], action, settings, log, profile)
         except StepFailed as err:
             entry["output"] = err.tail
             entry["status"] = "failed"

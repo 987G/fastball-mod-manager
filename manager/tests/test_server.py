@@ -100,9 +100,13 @@ class ServerTests(unittest.TestCase):
                                  "status_note": None, "redo": False, "has_files": True,
                                  "has_runtime": True, "branch": "br/alpha",
                                  "has_server": True, "own_profile": True,
-                                 "has_patches": False, "art_url": "/art/ART_A",
+                                 "has_patches": False, "has_code": False, "art_url": "/art/ART_A",
                                  "card_url": None, "card_text": None, "features": None,
-                                 "version": None, "needs": [], "folders": []})
+                                 "version": None, "needs": [], "folders": [],
+                                 "author": "", "jerseys": False, "keep_normals": False,
+                                 "kinds": ["Gameplay"], "preview": False,
+                                 "blocked": None, "always_off": False, "roster_note": None, "position": 0,
+                                 "wins_over": {}, "pending": False, "editable": True, "code_cant_run": False})
         self.assertEqual(beta["needs"], [{"id": "alpha", "name": "Alpha", "on": True}])
         self.assertEqual(beta["folders"], ["faces"])
         self.assertIsNone(beta["installed"])  # no file part: nothing to install
@@ -539,6 +543,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(body["build"]["patch_sets"],
                          [{"mod": "gamma", "name": "ev", "env": "MLB_EV", "default": 1}])
         self.assertIn("patches", body["build"]["needed"])
+        self.assertEqual(body["build"]["code_cant_run"], [])   # gamma's set can run
 
     def test_settings_get_and_post(self):
         code, body, _ = self.request("/api/settings")
@@ -999,7 +1004,7 @@ class ServerTests(unittest.TestCase):
         order = []
         with mock.patch("app.releases.install", side_effect=lambda *a: order.append("install")), \
                 mock.patch("app.applier.apply",
-                           side_effect=lambda steps, *a: order.append(steps)):
+                           side_effect=lambda steps, *a, **kw: order.append(steps)):
             code, _, _ = self.request("/api/get-mods", {"ids": ["delta"]})
             self.assertEqual(code, 202)
             self._wait_idle()
@@ -1087,7 +1092,7 @@ class ServerTests(unittest.TestCase):
         order = []
         with mock.patch("app.releases.remove", side_effect=lambda *a: order.append("remove")), \
                 mock.patch("app.applier.apply",
-                           side_effect=lambda steps, *a: order.append(steps)):
+                           side_effect=lambda steps, *a, **kw: order.append(steps)):
             self.request("/api/remove-mod", {"id": "alpha"})
             self._wait_idle()
             self.assertEqual(order, [[("uninstall", "alpha")], "remove"])
@@ -1286,6 +1291,701 @@ class ServerTests(unittest.TestCase):
                 with self.assertRaises(actions.ActionError):
                     actions.open_page(url)
                 startfile.assert_not_called()
+
+    # ---- library order, changes, zips, restore, MTSM (Task 8) -------------------------------
+    def _layer_mod(self, mod_id, name, data=b"new", rel="CROSS/LIVE/ART_A.WEBP", folder=None, **extra):
+        root = self.settings.mods / (folder or mod_id)
+        (root / "romfs" / Path(rel).parent).mkdir(parents=True, exist_ok=True)
+        (root / "romfs" / rel).write_bytes(data)
+        (root / "mod.json").write_text(json.dumps({"name": name, **extra}), encoding="utf-8")
+
+    def _state_mod(self, mod_id, refresh=True):
+        body = self.request("/api/state" + ("?refresh=1" if refresh else ""))[1]
+        return next(m for m in body["mods"] if m["id"] == mod_id), body
+
+    def test_state_mod_fields_for_the_library(self):
+        self._layer_mod("la", "La", data=b"a", author="Ann")
+        self._layer_mod("lb", "Lb", data=b"b")
+        la, body = self._state_mod("la")
+        lb = next(m for m in body["mods"] if m["id"] == "lb")
+        self.assertEqual((la["author"], la["kinds"], la["preview"], la["blocked"], la["always_off"]),
+                         ("Ann", ["Card Art"], False, None, False))
+        self.assertEqual(lb["wins_over"], {"La": 1})
+        self.assertEqual(la["wins_over"], {})
+        self.assertEqual((la["position"], lb["position"]), (2, 3))
+        self.assertTrue(la["pending"])  # switched on, not in the game yet
+        alpha = next(m for m in body["mods"] if m["id"] == "alpha")
+        self.assertFalse(alpha["pending"])
+        self.assertEqual(body["pending_changes"], 2)
+        self.assertIsNone(body["mtsm"])
+
+    def test_state_blocked_and_always_off(self):
+        folder = self.settings.mods / "_draft"
+        (folder / "layouts").mkdir(parents=True)
+        (folder / "layouts" / "s.json").write_text(json.dumps(   # a restyle only MTSM's layout engine does
+            [{"file": "NSW/UI/GAME/THEME1.NSW", "asset": "Scorebar", "pieces": [{"texture": "esl"}]}]))
+        (folder / "mod.json").write_text(json.dumps({"name": "Draft"}), encoding="utf-8")
+        draft, _ = self._state_mod("_draft")
+        self.assertTrue(draft["always_off"])
+        self.assertIn("screen layouts", draft["blocked"])
+
+    def test_state_blocked_and_always_off_mods_are_not_on_without_a_selection_file(self):
+        self._layer_mod("_draft", "Draft", data=b"d")   # game files, but a "_" folder
+        self._layer_mod("skin", "Skin", data=b"s")
+        (self.settings.mods / "skin" / "layouts").mkdir()   # game files plus a part this version cannot use
+        (self.settings.mods / "skin" / "layouts" / "s.json").write_text("{not json")
+        self.assertFalse((Path(self.settings.state) / "selection.json").exists())
+        body = self.request("/api/state?refresh=1")[1]
+        on = {m["id"]: m["on"] for m in body["mods"]}
+        self.assertFalse(on["_draft"])
+        self.assertFalse(on["skin"])
+        self.assertTrue(on["alpha"])
+        pending = {m["id"]: m["pending"] for m in body["mods"]}
+        self.assertFalse(pending["_draft"])
+        self.assertFalse(pending["skin"])
+        self.assertEqual(body["pending_changes"], sum(pending.values()))
+
+    def test_state_editable_mirrors_mod_info(self):
+        self._layer_mod("la", "La")
+        self._layer_mod("lb", "Lb")
+        (Path(self.settings.state)).mkdir(parents=True, exist_ok=True)
+        (Path(self.settings.state) / "installed.json").write_text(json.dumps({"lb": "1.0"}), encoding="utf-8")
+        la, body = self._state_mod("la")
+        lb = next(m for m in body["mods"] if m["id"] == "lb")
+        self.assertTrue(la["editable"])
+        self.assertFalse(lb["editable"])
+        self.assertEqual(self.request("/api/mods/info", {"id": "lb", "name": "Lb", "author": "",
+                                                         "version": "1", "description": ""})[0], 409)
+
+    def test_mod_info_sets_keep_normals(self):
+        root = self.settings.mods / "kits"
+        uni = root / "textures" / "NSW" / "UNIFORMS" / "AL" / "TOR" / "HOME" / "UNIFORM.TEX"
+        uni.mkdir(parents=True)
+        (uni / "jersey-color.png").write_bytes(b"png")
+        (root / "mod.json").write_text(json.dumps({"name": "Kits"}), encoding="utf-8")
+        bats = self.settings.mods / "bats" / "textures" / "NSW" / "OBJECTS" / "BATSKINS.TEX"   # textures, no jersey
+        bats.mkdir(parents=True)
+        (bats / "skin-color.png").write_bytes(b"png")
+        (self.settings.mods / "bats" / "mod.json").write_text(json.dumps({"name": "Bats"}), encoding="utf-8")
+        deep = self.settings.mods / "deep" / "textures" / "NSW" / "UNIFORMS" / "NL" / "LAD" / "HOME" / "UNIFORM.TEX"
+        (deep / "variant").mkdir(parents=True)                   # a picture in a subfolder of the pack, as Play takes it
+        (deep / "variant" / "jersey-color.png").write_bytes(b"png")
+        (self.settings.mods / "deep" / "mod.json").write_text(json.dumps({"name": "Deep"}), encoding="utf-8")
+        self._layer_mod("la", "La")
+        self.assertTrue(self._state_mod("deep")[0]["jerseys"])
+        kits, _ = self._state_mod("kits", refresh=False)
+        la, _ = self._state_mod("la", refresh=False)
+        bat, _ = self._state_mod("bats", refresh=False)
+        self.assertEqual((kits["jerseys"], kits["keep_normals"], la["jerseys"], bat["jerseys"]),
+                         (True, False, False, False))
+        self.assertEqual(self.request("/api/mods/info", {"id": "bats", "name": "Bats", "author": "", "version": "1",
+                                                         "description": "", "keep_normals": True})[0], 400)
+        info = {"id": "kits", "name": "Kits", "author": "", "version": "1", "description": ""}
+        self.assertEqual(self.request("/api/mods/info", dict(info, keep_normals=True))[0], 200)
+        self.assertIs(json.loads((root / "mod.json").read_text(encoding="utf-8"))["keep_normals"], True)
+        self.assertTrue(self._state_mod("kits")[0]["keep_normals"])
+        self.assertEqual(self.request("/api/mods/info", dict(info, keep_normals=False))[0], 200)
+        self.assertNotIn("keep_normals", json.loads((root / "mod.json").read_text(encoding="utf-8")))
+        self.assertEqual(self.request("/api/mods/info", dict(info, keep_normals="yes"))[0], 400)
+        before = (self.settings.mods / "la" / "mod.json").read_bytes()
+        code, body, _ = self.request("/api/mods/info", {"id": "la", "name": "La", "author": "", "version": "1",
+                                                        "description": "", "keep_normals": True})
+        self.assertEqual(code, 400)
+        self.assertEqual((self.settings.mods / "la" / "mod.json").read_bytes(), before)
+
+    def test_state_reports_what_mod_the_show_manager_left(self):
+        (self.game / "mod-backup").mkdir()
+        (self.game / "mod-backup" / "a.bin").write_bytes(b"x")
+        _, body = self._state_mod("alpha")
+        self.assertEqual(body["mtsm"], {"backups": 1, "exe_swapped": False, "startup_file": False, "mods": 0})
+
+    def test_pending_follows_the_selection_without_a_refresh(self):
+        self.request("/api/state?refresh=1")
+        self.request("/api/select", {"id": "alpha", "on": False})  # still installed: Play takes it out
+        alpha, body = self._state_mod("alpha", refresh=False)
+        self.assertTrue(alpha["pending"])
+        self.assertEqual(body["pending_changes"], 1)
+
+    def test_changes_say_who_wins_each_file(self):
+        self._layer_mod("la", "La", data=b"a")
+        self._layer_mod("lb", "Lb", data=b"b")
+        code, body, _ = self.request("/api/mods/changes?id=la")
+        self.assertEqual((code, body["files"]), (200, [
+            {"path": "CROSS/LIVE/ART_A.WEBP", "kind": "Card Art", "wins_over": [],
+             "loses_to": ["Lb"], "merged": False}]))
+        self.assertEqual([(l["text"], l["title"], l["warn"]) for l in body["lines"]],
+                         [("Card Art: 1 file replaced", "CROSS/LIVE/ART_A.WEBP", True)])
+        self.assertIsNone(body["note"])
+        self.assertEqual(self.request("/api/mods/changes?id=lb")[1]["files"][0]["wins_over"], ["La"])
+        alpha = self.request("/api/mods/changes?id=alpha")[1]   # its own installer: never "changes no game files"
+        self.assertEqual((alpha["files"], alpha["lines"]), ([], []))
+        self.assertEqual(alpha["note"], "Its own installer changes game files when you Play. "
+                                        "It also changes the game's code.")
+        self.assertEqual(self.request("/api/mods/changes?id=beta")[1]["note"],
+                         "This mod changes the game's code, not its files.")
+        self.assertEqual(self.request("/api/mods/changes?id=nope")[0], 404)
+
+    def test_preview_serves_the_picture(self):
+        self._layer_mod("la", "La")
+        (self.settings.mods / "la" / "preview.png").write_bytes(b"\x89PNGdata")
+        code, data, headers = self.request("/api/mods/preview?id=la", raw=True)
+        self.assertEqual((code, data, headers["Content-Type"]), (200, b"\x89PNGdata", "image/png"))
+        self.assertEqual(self.request("/api/mods/preview?id=alpha")[0], 404)
+        self.assertEqual(self.request("/api/mods/preview?id=nope")[0], 404)
+        self.assertTrue(self._state_mod("la")[0]["preview"])
+
+    def test_library_move(self):
+        self._layer_mod("la", "La")
+        self._layer_mod("lb", "Lb")
+        code, body, _ = self.request("/api/library/move", {"id": "lb", "to": "top"})
+        self.assertEqual((code, body["order"]), (200, ["lb", "alpha", "beta", "la"]))
+        self.assertEqual(self._state_mod("lb", refresh=False)[0]["position"], 0)
+        self.assertEqual(self.request("/api/library/move", {"id": "lb", "to": "sideways"})[0], 400)
+        self.assertEqual(self.request("/api/library/move", {"id": "nope", "to": "up"})[0], 400)
+        self.assertEqual(self.request("/api/library/move", {"id": 5, "to": "up"})[0], 400)
+
+    def test_library_all_skips_blocked_and_always_off(self):
+        self._layer_mod("la", "La", folder="_hidden")
+        tex = self.settings.mods / "tex"
+        (tex / "layouts").mkdir(parents=True)
+        (tex / "layouts" / "s.json").write_text("{not json")   # a part this version cannot use
+        (tex / "mod.json").write_text(json.dumps({"name": "Tex"}), encoding="utf-8")
+        self.assertEqual(self.request("/api/library/all", {"on": False})[1]["selected"], [])
+        code, body, _ = self.request("/api/library/all", {"on": True})
+        self.assertEqual((code, body["selected"]), (200, ["alpha", "beta"]))
+        self.assertEqual(self.request("/api/library/all", {"on": "yes"})[0], 400)
+
+    def test_new_mod_makes_an_empty_folder(self):
+        code, body, _ = self.request("/api/mods/new", {"name": 'My <Cool>: "Mod"?'})
+        self.assertEqual((code, body), (200, {"id": "My Cool Mod"}))
+        manifest = json.loads((self.settings.mods / "My Cool Mod" / "mod.json").read_text("utf-8"))
+        self.assertEqual(manifest, {"name": 'My <Cool>: "Mod"?', "author": "", "version": "1"})
+        self.assertEqual(self.request("/api/mods/new", {"name": "My Cool Mod"})[1], {"id": "My Cool Mod (2)"})
+        for bad in ("", "   ", "x" * 61, "a\nb", "<>", 7, None):
+            with self.subTest(bad):
+                self.assertEqual(self.request("/api/mods/new", {"name": bad})[0], 400)
+
+    def test_info_edits_the_manifest(self):
+        code, body, _ = self.request("/api/mods/info", {
+            "id": "beta", "name": "Beta 2", "author": "Bo", "version": "2", "description": "new"})
+        self.assertEqual(code, 200)
+        manifest = json.loads((self.settings.mods / "beta" / "mod.json").read_text("utf-8"))
+        self.assertEqual((manifest["name"], manifest["author"], manifest["version"],
+                          manifest["description"], manifest["needs"]),
+                         ("Beta 2", "Bo", "2", "new", ["alpha"]))
+        bad = {"id": "beta", "name": "", "author": "", "version": "2", "description": ""}
+        self.assertEqual(self.request("/api/mods/info", bad)[0], 400)
+        self.assertEqual(self.request("/api/mods/info", dict(bad, name="N", version="x" * 40))[0], 400)
+        self.assertEqual(self.request("/api/mods/info", dict(bad, id="nope", name="N"))[0], 400)
+
+    def test_info_refused_for_release_mod(self):
+        config.write_json_atomic(self.state / "installed.json", {"beta": "r1"})
+        code, body, _ = self.request("/api/mods/info", {
+            "id": "beta", "name": "X", "author": "", "version": "1", "description": ""})
+        self.assertEqual(code, 409)
+        self.assertEqual(json.loads((self.settings.mods / "beta" / "mod.json").read_text("utf-8"))["name"],
+                         "Beta")
+
+    def test_info_refused_for_runtime_mod_in_dev_mode_only(self):
+        body = {"id": "alpha", "name": "A2", "author": "", "version": "1", "description": ""}
+        self.assertEqual(self.request("/api/mods/info", body)[0], 200)  # player mode
+        self._dev_mode()
+        self.assertEqual(self.request("/api/mods/info", body)[0], 409)
+
+    # uploads, import, export
+    def _upload(self, data, headers=None, length=None):
+        port = self.httpd.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(conn.close)
+        sent = {"Content-Type": "application/zip", "X-File-Name": "My%20Pack.zip"}
+        sent.update(headers or {})
+        conn.putrequest("POST", "/api/upload", skip_accept_encoding=True)
+        for key, value in sent.items():
+            if value is not None:
+                conn.putheader(key, value)
+        if length is not False:
+            conn.putheader("Content-Length", str(len(data) if length is None else length))
+        conn.endheaders(data if length is None else b"")
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read() or b"null")
+
+    def _zip_bytes(self, members):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, data in members.items():
+                zf.writestr(name, data)
+        return buf.getvalue()
+
+    def _uploads(self):
+        folder = self.state / "uploads"
+        return list(folder.iterdir()) if folder.exists() else []
+
+    def test_upload_saves_the_body(self):
+        code, body = self._upload(b"PK-bytes")
+        self.assertEqual(code, 200)
+        self.assertRegex(body["upload"], r"^[0-9a-f]{32}$")
+        self.assertEqual((self.state / "uploads" / f"{body['upload']}.zip").read_bytes(), b"PK-bytes")
+
+    def test_upload_refuses_wrong_origin(self):
+        code, _ = self._upload(b"x", {"Origin": "http://evil.example"})
+        self.assertEqual(code, 403)
+        self.assertEqual(self._uploads(), [])
+
+    def test_upload_refuses_too_big(self):
+        code, _ = self._upload(b"", length=(1 << 30) + 1)  # the body is never sent, nor read
+        self.assertEqual(code, 413)
+        self.assertEqual(self._uploads(), [])
+
+    def test_upload_refuses_no_length_and_other_types(self):
+        self.assertEqual(self._upload(b"x", length=False)[0], 413)
+        self.assertEqual(self._upload(b"x", {"Content-Type": "application/json"})[0], 415)
+        self.assertEqual(self._uploads(), [])
+
+    def test_old_uploads_are_removed_on_start(self):
+        import os
+        old, new = self.state / "uploads" / ("a" * 32 + ".zip"), self.state / "uploads" / ("b" * 32 + ".zip")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"1")
+        new.write_bytes(b"2")
+        stamp = time.time() - 2 * 86400
+        os.utime(old, (stamp, stamp))
+        server.App(self.settings, self.settings_path, web=self.web)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_import_unpacks_an_upload_and_deletes_it(self):
+        data = self._zip_bytes({"mod.json": json.dumps({"name": "Pack"}), "x.txt": "x"})
+        upload = self._upload(data)[1]["upload"]
+        code, body, _ = self.request("/api/mods/import", {"upload": upload})
+        self.assertEqual((code, body), (200, {"id": "My Pack"}))
+        self.assertTrue((self.settings.mods / "My Pack" / "x.txt").is_file())
+        self.assertEqual(self._uploads(), [])
+        self.assertEqual(self.request("/api/mods/import", {"upload": upload})[0], 404)
+
+    def test_import_of_a_bad_zip_is_plain_and_deletes_the_upload(self):
+        upload = self._upload(b"not a zip")[1]["upload"]
+        code, body, _ = self.request("/api/mods/import", {"upload": upload})
+        self.assertEqual(code, 400)
+        self.assertTrue(body["error"])
+        self.assertEqual(self._uploads(), [])
+
+    def test_import_takes_only_an_upload_id(self):
+        for bad in ("../x", "A" * 32, "a" * 31, 5, None):
+            with self.subTest(bad):
+                self.assertEqual(self.request("/api/mods/import", {"upload": bad})[0], 400)
+        self.assertEqual(self.request("/api/mods/import", {"upload": "c" * 32})[0], 404)
+
+    def test_export_streams_the_zip(self):
+        import io
+        import zipfile
+        code, data, headers = self.request("/api/mods/export?id=beta", raw=True)
+        self.assertEqual((code, headers["Content-Type"]), (200, "application/zip"))
+        self.assertEqual(headers["Content-Disposition"].split(";")[0], "attachment")
+        self.assertIn('filename="beta.zip"', headers["Content-Disposition"])
+        self.assertEqual(zipfile.ZipFile(io.BytesIO(data)).namelist(), ["beta/mod.json"])
+        self.assertEqual(self.request("/api/mods/export?id=nope")[0], 404)
+
+    def test_save_zip_saves_through_the_manager_not_the_browser(self):
+        import zipfile
+        with mock.patch.object(server.actions, "show_file") as show:
+            code, body, headers = self.request("/api/mods/save-zip", {"id": "beta"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("Content-Disposition", headers)   # nothing for the browser to download
+        target = Path(self.settings.state).parent / "Saved mods" / "beta.zip"
+        self.assertEqual(Path(body["path"]), target)
+        self.assertEqual(zipfile.ZipFile(target).namelist(), ["beta/mod.json"])
+        show.assert_called_once_with(target)
+        self.assertFalse(body["replaced"])
+        with mock.patch.object(server.actions, "show_file") as show:   # again: replaced in place
+            code, body, _ = self.request("/api/mods/save-zip", {"id": "beta"})
+        self.assertEqual((code, body["replaced"]), (200, True))
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["beta.zip"])
+        self.assertEqual(self.request("/api/mods/save-zip", {"id": "nope"})[0], 404)
+        self.assertEqual(self.request("/api/mods/save-zip", {"id": 3})[0], 400)
+
+    def test_save_zip_double_click_gives_one_good_zip(self):
+        import zipfile
+        results = []
+        with mock.patch.object(server.actions, "show_file"):
+            threads = [threading.Thread(target=lambda: results.append(
+                self.request("/api/mods/save-zip", {"id": "beta"})[0])) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(results, [200] * 4)
+        folder = Path(self.settings.state).parent / "Saved mods"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["beta.zip"])   # no temp file left
+        self.assertIsNone(zipfile.ZipFile(folder / "beta.zip").testzip())
+
+    def test_export_filename_is_ascii_safe(self):
+        self._layer_mod("caf", "Cafe", folder="Café (x)")
+        code, _, headers = self.request("/api/mods/export?id=" + urllib.request.quote("Café (x)"),
+                                        raw=True)
+        self.assertEqual(code, 200)
+        disposition = headers["Content-Disposition"]
+        self.assertIn('filename="Caf_ (x).zip"', disposition)
+        disposition.encode("ascii")
+
+    # remove
+    def _no_files_in_game(self):
+        server.applier.is_installed.return_value = False
+
+    def test_remove_sends_an_off_mod_to_the_recycle_bin(self):
+        self._no_files_in_game()
+        self.request("/api/select", {"id": "beta", "on": False})
+        with mock.patch("app.transfer.to_recycle_bin") as bin_:
+            code, body, _ = self.request("/api/mods/remove", {"id": "beta"})
+        self.assertEqual((code, body), (200, {"removed": ["beta"]}))
+        bin_.assert_called_once_with(self.settings.mods / "beta")
+
+    def test_remove_refuses_a_mod_that_is_on(self):
+        self._no_files_in_game()
+        with mock.patch("app.transfer.to_recycle_bin") as bin_:
+            code, body, _ = self.request("/api/mods/remove", {"id": "beta"})
+        self.assertEqual(code, 409)
+        self.assertIn("switched on", body["error"])
+        bin_.assert_not_called()
+        self.assertEqual(self.request("/api/mods/remove", {"id": 5})[0], 400)
+
+    def test_remove_off_keeps_what_cannot_go(self):
+        folder = self.settings.mods / "_draft"
+        folder.mkdir()
+        (folder / "mod.json").write_text(json.dumps({"name": "Draft"}), encoding="utf-8")
+        gamma = self.settings.mods / "gamma"
+        gamma.mkdir()
+        (gamma / "mod.json").write_text(json.dumps({"name": "Gamma", "files": ALPHA["files"]}),
+                                        encoding="utf-8")   # a script mod, so its status is asked
+        server.applier.is_installed.side_effect = lambda mod, *a, **k: mod.id == "gamma"
+        config.write_json_atomic(self.state / "selection.json", ["alpha"])
+        with mock.patch("app.transfer.to_recycle_bin") as bin_:
+            code, body, _ = self.request("/api/mods/remove-off", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["removed"], ["beta"])
+        self.assertEqual(sorted(k["id"] for k in body["kept"]), ["_draft", "gamma"])
+        self.assertTrue(all(k["why"] for k in body["kept"]))
+        bin_.assert_called_once_with(self.settings.mods / "beta")
+
+    def test_remove_off_keeps_a_mod_whose_record_cannot_be_read(self):
+        from app import releases
+        gamma = self.settings.mods / "gamma"
+        gamma.mkdir()
+        (gamma / "mod.json").write_text(json.dumps({"name": "Gamma"}), encoding="utf-8")
+        self._no_files_in_game()
+        config.write_json_atomic(self.state / "selection.json", ["alpha"])
+        real = server.transfer.remove_mod
+
+        def remove(mod_id, settings):
+            if mod_id == "gamma":
+                raise releases.ReleaseError("The list of downloaded mods is damaged.")
+            return real(mod_id, settings)
+        with mock.patch("app.transfer.to_recycle_bin") as bin_,                 mock.patch("app.transfer.remove_mod", side_effect=remove):
+            code, body, _ = self.request("/api/mods/remove-off", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["removed"], ["beta"])
+        self.assertEqual([k["id"] for k in body["kept"]], ["gamma"])
+        self.assertIn("damaged", body["kept"][0]["why"])
+        self.assertEqual(self.app.session.status, "idle")
+
+    def test_removal_is_refused_while_play_holds_the_session(self):
+        self._no_files_in_game()
+        config.write_json_atomic(self.state / "selection.json", ["alpha"])
+        self.assertTrue(self.app.session.claim())
+        with mock.patch("app.transfer.to_recycle_bin") as bin_:
+            self.assertEqual(self.request("/api/mods/remove-off", {})[0], 409)
+            self.assertEqual(self.request("/api/mods/remove", {"id": "beta"})[0], 409)
+        bin_.assert_not_called()
+
+    def test_import_refuses_an_id_with_a_trailing_newline(self):
+        self.assertEqual(self.request("/api/mods/import", {"upload": "a" * 32 + chr(10)})[0], 400)
+
+    def test_upload_name_is_never_a_device_name(self):
+        self.assertEqual(server.App._zip_name("NUL.zip"), "mod.zip")
+        self.assertEqual(server.App._zip_name("My%20Pack.zip"), "My Pack.zip")
+
+    def test_changes_error_is_plain(self):
+        self._layer_mod("la", "La")
+        with mock.patch("app.layer.targets", side_effect=server.layer.LayerError("broken")):
+            code, body, _ = self.request("/api/mods/changes?id=la")
+        self.assertEqual(code, 409)
+        self.assertNotIn("LayerError", body["error"])
+
+    # restore and MTSM, in the session thread
+    def test_restore_switches_file_mods_off_then_puts_originals_back(self):
+        calls = []
+        with mock.patch("app.launcher.apply_only",
+                        side_effect=lambda sel, *a, **k: calls.append(("apply", set(sel)))), \
+                mock.patch("app.layer.restore_all",
+                           side_effect=lambda *a, **k: calls.append(("restore", len(a)))):
+            code, _, _ = self.request("/api/restore", {})
+            self.assertEqual(code, 202)
+            self._wait_idle()
+        self.assertEqual(calls, [("apply", {"beta"}), ("restore", 3)])
+        self.assertEqual(self.request("/api/state")[1]["selected"], ["beta"])
+        self.assertEqual(self.app.session.status, "idle")
+
+    def test_restore_reports_a_stop_plainly(self):
+        with mock.patch("app.launcher.apply_only",
+                        side_effect=launcher.PlayStopped("Close the game first.")), \
+                mock.patch("app.layer.restore_all") as restore:
+            self.assertEqual(self.request("/api/restore", {})[0], 202)
+            self._wait_idle()
+        restore.assert_not_called()
+        self.assertEqual((self.app.session.status, self.app.session.message),
+                         ("error", "Close the game first."))
+
+    def test_restore_and_mtsm_are_refused_while_busy(self):
+        self.assertTrue(self.app.session.claim())
+        for path in ("/api/restore", "/api/mtsm/bring-in", "/api/mtsm/undo"):
+            with self.subTest(path), mock.patch("app.launcher.apply_only") as apply_:
+                self.assertEqual(self.request(path, {})[0], 409)
+                apply_.assert_not_called()
+
+    def test_mtsm_bring_in_and_undo(self):
+        with mock.patch("app.mtsm.bring_in", return_value=["x", "y"]) as bring:
+            self.assertEqual(self.request("/api/mtsm/bring-in", {})[0], 202)
+            self._wait_idle()
+        bring.assert_called_once()
+        self.assertEqual(self.app.session.status, "idle")
+        self.assertIn("2", self.app.session.message)
+        with mock.patch("app.mtsm.undo") as undo:
+            self.assertEqual(self.request("/api/mtsm/undo", {})[0], 202)
+            self._wait_idle()
+        undo.assert_called_once()
+        self.assertEqual(self.app.session.status, "idle")
+
+    def test_mtsm_error_is_plain(self):
+        from app import mtsm
+        with mock.patch("app.mtsm.undo", side_effect=mtsm.MtsmError("The game is running.")):
+            self.request("/api/mtsm/undo", {})
+            self._wait_idle()
+        self.assertEqual((self.app.session.status, self.app.session.message),
+                         ("error", "The game is running."))
+
+    # CODE MODS -------------------------------------------------------------------------------
+    def _coded(self):
+        dials = mock.patch("app.codemods.dials_supported", return_value=True)   # a mods runtime with dial words
+        dials.start()
+        self.addCleanup(dials.stop)
+        folder = self.settings.mods / "coded"
+        (folder / "code").mkdir(parents=True)
+        (folder / "mod.json").write_text(json.dumps({"name": "Coded", "order": 30}), encoding="utf-8")
+        (folder / "code" / "a.patch").write_text(
+            "#group Hitting\n#: hard: Balls fly further.\n#tag hard: Experimental\nset hard MLB_HARD 0\n"
+            "#dial dial 1 0 2 0.5 Power\nset dial MLB_DIAL 0\nsite dial main 0 1 $dial:s1 1\n"
+            "set alien MLB_ALIEN 0\nsite alien main 4 1 $nowhere:s1 1\n", encoding="utf-8")
+
+    def test_code_lists_sets(self):
+        self._coded()
+        code, body, _ = self.request("/api/code")
+        self.assertEqual(code, 200, body)
+        rows = {r["name"]: r for r in body["sets"]}
+        hard = rows["hard"]
+        self.assertEqual((hard["mod"], hard["mod_name"], hard["group"], hard["description"], hard["tags"]),
+                         ("coded", "Coded", "Hitting", "Balls fly further.", ["Experimental"]))
+        self.assertEqual((hard["switch"], hard["on"], hard["problem"]), (False, False, None))
+        self.assertEqual(rows["dial"]["problem"], None)   # a declared dial: the runtime reads it (2b)
+        self.assertEqual((rows["dial"]["dials"][0]["label"], rows["dial"]["dials"][0]["value"]), ("Power", 1.0))
+        self.assertEqual(rows["alien"]["problem"], "mtsm")
+        self.assertIn("Mod the Show Manager's own code", rows["alien"]["reason"])
+        self.assertIsNone(rows["hard"]["runs"])
+        self.assertEqual(body["last_game"], {"values": None, "when": None, "runs": False, "in_progress": False})
+        names = [s["name"] for s in body["startup"]["switches"]]
+        self.assertIn("NoTips", names)
+        self.assertFalse(body["startup"]["pending"])
+
+    def test_code_rows_fall_back_to_the_mod_name(self):
+        self._coded()
+        manifest = self.settings.mods / "coded" / "mod.json"
+        manifest.write_text(json.dumps({"name": "Coded", "order": 30, "description": "Hits fly. They fly far."}),
+                            encoding="utf-8")
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertEqual(rows["hard"]["description"], "Balls fly further.")
+        self.assertEqual(rows["dial"]["description"], "")   # no "Part of Coded.": the row says "in Coded" already
+
+    def test_code_rows_readable_and_without_filler(self):
+        self._coded()
+        folder = self.settings.mods / "plain"
+        folder.mkdir()
+        (folder / "mod.json").write_text(json.dumps({"name": "Plain", "patches": "patches.txt"}), encoding="utf-8")
+        (folder / "patches.txt").write_text("set PITCH_JITTER MLB_JITTER 1\n#: auto_pci: Snaps on.\n"
+                                            "set auto_pci MLB_PCI 1\nset numbers MLB_NUMBERS 1\n"
+                                            "data numbers main 20 fnv64:0011223344556677 0102\n", encoding="utf-8")
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        jitter = rows["PITCH_JITTER"]
+        self.assertEqual((jitter["label"], jitter["description"], jitter["group"], jitter["by_mod"]),
+                         ("Pitch jitter", "", "Plain", False))   # under its mod's own heading: no "in Plain"
+        self.assertEqual(rows["auto_pci"]["label"], "Auto PCI")
+        self.assertEqual(rows["auto_pci"]["description"], "Snaps on.")   # the set's own #: line stays
+        self.assertEqual((rows["hard"]["group"], rows["hard"]["by_mod"]), ("Hitting", True))   # another heading
+        self.assertIsNone(rows["numbers"]["reason"])   # nothing wrong: no "Changes numbers the game reads" line
+        self.assertIn("Mod the Show Manager's own code", rows["alien"]["reason"])
+
+    def test_state_marks_mods_whose_code_mods_cant_run(self):
+        with mock.patch("app.builder.state", return_value=dict(BUILD_STATE, code_cant_run=["beta"])):
+            mods_ = {m["id"]: m for m in self.request("/api/state")[1]["mods"]}
+        self.assertEqual((mods_["alpha"]["code_cant_run"], mods_["beta"]["code_cant_run"]), (False, True))
+
+    def test_code_switch_stores_and_refuses_left_out(self):
+        self._coded()
+        code, body, _ = self.request("/api/code/switch", {"mod": "coded", "name": "hard", "on": True})
+        self.assertEqual(code, 200, body)
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertEqual((rows["hard"]["switch"], rows["hard"]["on"]), (True, True))  # no selection file: all on
+        code, body, _ = self.request("/api/code/switch", {"mod": "coded", "name": "alien", "on": True})
+        self.assertEqual(code, 400)
+        self.assertIn("can't run here", body["error"])
+        code, body, _ = self.request("/api/code/switch", {"mod": "coded", "name": "nope", "on": True})
+        self.assertEqual(code, 404)
+
+    def test_code_dial_set(self):
+        self._coded()
+        code, body, _ = self.request("/api/code/dial", {"mod": "coded", "name": "dial", "value": 1.5})
+        self.assertEqual((code, body), (200, {"name": "dial", "value": 1.5}))
+        code, body, _ = self.request("/api/code/dial", {"mod": "coded", "name": "dial", "value": 7})
+        self.assertEqual(body["value"], 2.0)   # kept in its range
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertEqual(rows["dial"]["dials"][0]["value"], 2.0)
+
+    def test_code_dial_nothing_reads(self):
+        self._coded()
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertFalse(rows["dial"]["dials"][0]["read"])   # its set is someone else's and off: not built
+        self.request("/api/code/switch", {"mod": "coded", "name": "dial", "on": True})
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertTrue(rows["dial"]["dials"][0]["read"])
+
+    def test_code_dial_unknown_refused(self):
+        self._coded()
+        code, body, _ = self.request("/api/code/dial", {"mod": "coded", "name": "nope", "value": 1})
+        self.assertEqual(code, 400)
+        self.assertIn("no dial", body["error"])
+        code, _, _ = self.request("/api/code/dial", {"mod": "coded", "name": "dial", "value": "1"})
+        self.assertEqual(code, 400)
+        code, _, _ = self.request("/api/code/dial", {"mod": "coded", "name": "dial", "value": True})
+        self.assertEqual(code, 400)
+
+    def test_code_screen_runs_and_last_game(self):
+        self._coded()
+        out = Path(self.settings.build_out)
+        (out / "logs").mkdir(parents=True)
+        (out / "codemods-runs.txt").write_text("hard=7\non.hard=1\ndial=0\non.dial=0\nwalkup_light=3\n",
+                                               encoding="utf-8")
+        (out / "logs" / "mlb.log").write_text("[lm 0] Hit Type: LINE_DRIVE\nAutoHit::m_fPowerMPH\t\t= 99.5f;\n"
+                                              "AutoHit::m_fAirDensity\t= 0.075f;\n", encoding="utf-8")
+        body = self.request("/api/code")[1]
+        rows = {r["name"]: r for r in body["sets"]}
+        self.assertEqual((rows["hard"]["runs"], rows["dial"]["runs"], rows["alien"]["runs"]), (7, 0, None))
+        self.assertEqual((rows["hard"]["ran_on"], rows["dial"]["ran_on"], rows["alien"]["ran_on"]), (True, False, None))
+        self.assertEqual(body["last_game"]["values"]["hardest_hit"], 99.5)
+        self.assertTrue(body["last_game"]["runs"])
+        self.assertIsInstance(body["last_game"]["when"], int)
+        self.assertFalse(body["last_game"]["in_progress"])
+        (out / "logs" / "mlb.log").write_text("nothing yet\n", encoding="utf-8")
+        self.app.session.set("running", "The game is running (PID 1).")
+        body = self.request("/api/code")[1]
+        self.assertTrue(body["last_game"]["in_progress"])
+        self.assertEqual(body["last_game"]["values"]["hardest_hit"], 99.5)   # the log is not read during a game
+
+    def test_code_sets_sharing_a_word_with_one_that_ran(self):
+        # the build runs the first switched-on set of a word: the others on it count nothing, which is no fault
+        dials = mock.patch("app.codemods.dials_supported", return_value=True)
+        dials.start()
+        self.addCleanup(dials.stop)
+        folder = self.settings.mods / "fx"
+        (folder / "code").mkdir(parents=True)
+        (folder / "mod.json").write_text(json.dumps({"name": "Fx", "order": 30}), encoding="utf-8")
+        (folder / "code" / "a.patch").write_text(
+            "set one MLB_ONE 0\nsite one main 8 1 2\nset two MLB_TWO 0\nsite two main 8 1 2\n"
+            "set lone MLB_LONE 0\nsite lone main 12 1 2\n", encoding="utf-8")
+        out = Path(self.settings.build_out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "codemods-runs.txt").write_text("one=5\non.one=1\ntwo=0\non.two=1\nlone=0\non.lone=1\n",
+                                               encoding="utf-8")
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertEqual((rows["one"]["shared_ran"], rows["two"]["shared_ran"], rows["lone"]["shared_ran"]),
+                         (False, True, False))
+
+    def test_code_writes_refused_while_busy(self):
+        self._coded()
+        self.app.session.set("building", "Building ...")
+        for path, body in (("/api/code/switch", {"mod": "coded", "name": "hard", "on": True}),
+                           ("/api/code/add", {"name": "t.patch", "text": "set t MLB_T 1\n"}),
+                           ("/api/code/start", {})):
+            with self.subTest(path=path):
+                code, reply, _ = self.request(path, body)
+                self.assertEqual(code, 409, reply)
+        self.assertFalse((self.settings.mods / "My Code Mods").exists())
+
+    def test_code_startup_tick_and_unknown_refused(self):
+        code, body, _ = self.request("/api/code/startup", {"name": "NoTips", "on": True})
+        self.assertEqual(code, 200, body)
+        startup = self.request("/api/code")[1]["startup"]
+        self.assertTrue(next(s for s in startup["switches"] if s["name"] == "NoTips")["on"])
+        self.assertTrue(startup["pending"])
+        code, body, _ = self.request("/api/code/startup", {"name": "Format_C", "on": True})
+        self.assertEqual(code, 400)
+
+    def test_code_add_patch(self):
+        code, body, _ = self.request("/api/code/add", {"name": "theirs.patch", "text": "set t MLB_T 1\n"})
+        self.assertEqual(code, 200, body)
+        rows = {r["name"]: r for r in self.request("/api/code")[1]["sets"]}
+        self.assertEqual(rows["t"]["mod"], "My Code Mods")
+        self.assertEqual(rows["t"]["foreign"], "Added from a file. This changes the game's code.")
+        code, body, _ = self.request("/api/code/add", {"name": "x.exe", "text": "set t MLB_T 1\n"})
+        self.assertEqual(code, 400)
+
+    def test_code_start_own(self):
+        with mock.patch("app.actions.open_folder") as opened:
+            code, body, _ = self.request("/api/code/start", {})
+        self.assertEqual(code, 200, body)
+        path = Path(body["path"])
+        self.assertTrue(path.is_file())
+        opened.assert_called_once_with(path.parent)
+
+    # a mod whose code mods can't run here has no switch: never blocks Play, not in ALL ON, not removed as "off"
+
+    def _cant_run(self, mod_id="oldpack", needs=()):
+        folder = self.settings.mods / mod_id
+        (folder / "code").mkdir(parents=True)
+        (folder / "mod.json").write_text(json.dumps({"name": "Old Pack", "needs": list(needs)}), encoding="utf-8")
+        (folder / "code" / "a.patch").write_text("set fly MLB_FLY 0\nsite fly main 0 1 @page:x1\n", encoding="utf-8")
+
+    def test_all_on_leaves_a_cant_run_mod_off(self):
+        self._cant_run()
+        selected = self.request("/api/library/all", {"on": True})[1]["selected"]
+        self.assertNotIn("oldpack", selected)
+        self.assertIn("alpha", selected)
+
+    def test_cant_run_mod_needing_an_off_mod_does_not_block_play(self):
+        self._cant_run(needs=["alpha"])
+        config.write_json_atomic(self.state / "selection.json", ["oldpack"])   # an "on" from before
+        with mock.patch("app.builder.state", return_value=dict(BUILD_STATE, code_cant_run=["oldpack"])):
+            body = self.request("/api/state")[1]
+        self.assertNotIn("Old Pack", body["play_block"] or "")
+
+    def test_mod_needing_a_cant_run_mod_does_not_block_play(self):
+        self._cant_run()
+        gamma = self.settings.mods / "gamma"
+        gamma.mkdir()
+        (gamma / "mod.json").write_text(json.dumps({"name": "Gamma", "needs": ["oldpack"]}), encoding="utf-8")
+        config.write_json_atomic(self.state / "selection.json", ["gamma"])
+        with mock.patch("app.builder.state", return_value=dict(BUILD_STATE, code_cant_run=["oldpack"])):
+            body = self.request("/api/state")[1]
+        self.assertNotIn("Old Pack", body["play_block"] or "")
+
+    def test_remove_off_leaves_a_cant_run_mod_alone(self):
+        self._cant_run()
+        config.write_json_atomic(self.state / "selection.json", ["alpha", "beta"])
+        with mock.patch("app.transfer.to_recycle_bin") as bin_:
+            code, body, _ = self.request("/api/mods/remove-off", {})
+        self.assertEqual(code, 200, body)
+        self.assertNotIn("oldpack", body["removed"])
+        kept = {k["id"]: k["why"] for k in body["kept"]}
+        self.assertIn("has no switch", kept["oldpack"])
+        bin_.assert_not_called()
 
 
 class StartupTests(unittest.TestCase):

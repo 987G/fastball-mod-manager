@@ -1,15 +1,28 @@
 "use strict";
-/* Mod Manager page: one state poll, three screens (home, builds, settings), and an
+/* Mod Manager page: one state poll, five screens (home, mods, code mods, builds, settings), and an
  * action bar with the status line and Play on every screen. */
 
 // ---- core ---------------------------------------------------------------------------
 const BUSY = new Set(["applying", "building", "starting", "running", "downloading", "removing"]);
-const SCREENS = ["home", "builds", "settings"];
+const SCREENS = ["home", "mods", "code", "builds", "settings"];
 let state = null;          // last GET /api/state
 let pollTimer = null;
 let screen = "home";
 
 const $ = (id) => document.getElementById(id);
+
+// ---- looks: text size and animations (SETTINGS; kept in settings.json) ------------------
+const TEXT_ZOOM = { small: 0.9, normal: 1, large: 1.15, xlarge: 1.3 };
+/** The page's zoom: sizes read from the layout (getBoundingClientRect) are in zoomed pixels. */
+const zoomNow = () => parseFloat(document.documentElement.style.zoom) || 1;
+/** Text size zooms the whole page (every size stays in proportion); animations off stops them and the smoke. */
+function applyLooks(s) {
+  if (!s) return;
+  document.documentElement.style.zoom = String(TEXT_ZOOM[s.text_size] || 1);
+  document.documentElement.classList.toggle("still", s.animations === false);
+  document.documentElement.classList.toggle("plain", s.plain_background === true);
+  window.dispatchEvent(new Event("motionchange"));
+}
 
 /** fetch helper: every POST is JSON (the server refuses anything else). */
 async function api(path, body) {
@@ -49,7 +62,7 @@ function h(tag, attrs, ...children) {
 function replaceKeyed(container, nodes) {
   const key = document.activeElement && container.contains(document.activeElement)
     ? document.activeElement.dataset.key : null;
-  container.replaceChildren(...nodes);
+  container.replaceChildren(...nodes.filter((n) => n !== null && n !== undefined));   // a left-out part is null
   if (key) {
     const again = container.querySelector(`[data-key="${CSS.escape(key)}"]`);
     if (again) again.focus();
@@ -63,7 +76,8 @@ function toast(text, bad) {
   el.className = "toast" + (bad ? " bad" : "");
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, bad ? 7000 : 3500);
+  // a refusal that explains itself stays long enough to read (about 25 characters a second), up to 20 s
+  toastTimer = setTimeout(() => { el.hidden = true; }, bad ? Math.min(20000, Math.max(7000, String(text).length * 40)) : 3500);
 }
 
 // A mod's picture: the server's art_url (its own image file, /modart/<id>, or game art, /art/<NAME>);
@@ -127,6 +141,8 @@ function render() {
   renderHome();
   renderPlay();
   renderStatus();
+  if (screen === "mods") renderLibrary();
+  if (screen === "code") { renderCode(); loadCode(); }
   if (screen === "builds") renderBuilds();
   if (screen === "settings") renderSettingsSide();
   $("hero-profile").textContent = state.profile ? "PROFILE · " + baseName(state.profile) : "";
@@ -185,7 +201,11 @@ function moveFocus(dir) {
 }
 
 document.addEventListener("keydown", (ev) => {
-  const typing = ev.target.matches("input[type=text], input[type=number]");
+  if (modalClose) {   // a dialog is open: Escape closes it, and the keys do not move focus behind it
+    if (ev.key === "Escape") { ev.preventDefault(); modalClose(); }
+    return;
+  }
+  const typing = ev.target.matches("input[type=text], input[type=number], input[type=search], textarea");
   if (ev.key === "Escape") {
     if (typing) ev.target.blur();   // first Escape leaves the field (keeps unsaved edits)
     else location.hash = "#home";
@@ -231,6 +251,7 @@ function setFocus(id, moveDom) {
 }
 
 async function toggleMod(mod) {
+  if (mod.code_cant_run) { toast(CodeView.CANT_RUN_MOD, true); return; }   // no switch: it would do nothing
   if (isBusy()) { toast("Wait for the current Play to finish before changing mods.", true); return; }
   const res = await api("/api/select", { id: mod.id, on: !mod.on });
   if (!res.ok) toast(res.data.error || "Could not change the selection.", true);
@@ -258,6 +279,16 @@ function packNote(mod) {
   return [note[0], note[1] + " — " + (mod.on ? note[2] : "the next Play takes it out")];
 }
 
+/** The install tag of a mod with game files, by whether it is on and whether its files are in the game: a mod that
+ *  is on but not in the game yet waits for the next Play (it is not broken); an off mod whose files are still in
+ *  comes out at the next Play; an off mod that is out needs no tag. [text, kind, why] or null. */
+function installBadge(on, installed) {
+  if (on && installed) return ["INSTALLED ✓", "ok", "Its game files are in the game."];
+  if (on) return ["ADDED AT NEXT PLAY", "", "Its game files go into the game when you press PLAY."];
+  if (installed) return ["REMOVED AT NEXT PLAY", "warn", "It is off: the next Play puts the game's own files back."];
+  return null;
+}
+
 /** Small state badges for a list row: [[text, kind, why]]. */
 function badgesOf(mod) {
   const out = [];
@@ -265,9 +296,9 @@ function badgesOf(mod) {
     if (mod.redo) out.push(["INTERRUPTED", "warn", "The last Play stopped half-way: the next Play redoes it."]);
     else if (packNote(mod)) out.push([packNote(mod)[0], "warn", packNote(mod)[1]]);
     else if (mod.status_error) out.push(["STATUS CHECK FAILED", "warn", mod.status_error]);
-    else if (mod.installed === true) out.push(["INSTALLED ✓", "ok", "Its game files are installed."]);
-    else if (mod.installed === false) {
-      out.push(["NOT INSTALLED", "", mod.on ? "The next Play installs it." : "The game has its original files."]);
+    else if (mod.installed !== null && mod.installed !== undefined) {
+      const tag = installBadge(mod.on, mod.installed);
+      if (tag) out.push(tag);
     }
   }
   const lo = leftOutOf(mod.id);
@@ -291,7 +322,7 @@ function rowFor(mod, focused) {
     onclick: (ev) => { ev.stopPropagation(); toggleMod(mod); },
   }, h("span", { class: "switch-text" }, mod.on ? "ON" : "OFF"), h("span", { class: "switch-knob" }));
   return h("div", {
-    class: "mod-row" + (mod.on ? " on" : "") + (focused ? " focused" : ""),
+    class: "mod-row" + (mod.on && !mod.code_cant_run ? " on" : "") + (focused ? " focused" : ""),
     role: "option", "aria-selected": focused ? "true" : "false", tabindex: focused ? "0" : "-1",
     "data-key": "row:" + mod.id,
     onclick: () => setFocus(mod.id, true),
@@ -300,11 +331,12 @@ function rowFor(mod, focused) {
   thumbFor(mod),
   h("div", { class: "row-main" },
     h("div", { class: "row-name" }, mod.name),
-    h("div", { class: "row-desc", title: mod.description || null }, mod.description || ""),
+    mod.code_cant_run ? h("div", { class: "row-desc" }, CodeView.CANT_RUN_MOD)
+      : h("div", { class: "row-desc", title: mod.description || null }, mod.description || ""),
     h("div", { class: "row-parts" },
       badgesOf(mod).map(([text, kind, why]) => h("span", { class: "badge-s " + kind, title: why || null }, text)),
       partsOf(mod).map((p) => h("span", { class: "part" }, p)))),
-  sw);
+  mod.code_cant_run ? null : sw);
 }
 
 /** Up/Down (Home/End) move between rows; Space/Enter switch the focused row on or off. */
@@ -366,10 +398,11 @@ function patchLine(mod) {
   ""];
 }
 
+/** Where an own-profile mod's saves go, in plain words; the folder itself is on hover. */
 function profileText(mod) {
-  if (mod.own_profile) return mod.on && state.profile ? state.profile : "its own copy (profile-" + mod.id + ")";
-  return (state.profile || "—") + (mod.on ? "" : " (when selected)");
+  return "Plays on its own copy of your profile, so your normal saves stay untouched.";
 }
+const profileFolder = (mod) => (mod.on && state.profile ? state.profile : "profile-" + mod.id);
 
 /** "What it changes": one line per part, with its real state. */
 function changeLines(mod) {
@@ -382,9 +415,10 @@ function changeLines(mod) {
   }
   if (mod.has_runtime) { const [c, k] = codeLine(mod); add("Code", c, k); }
   if (mod.has_patches) { const [c, k] = patchLine(mod); add("Code patches", c, k); }
+  if (mod.has_code) add("Code mods", "changes the game's code; switch each of its code mods on or off in CODE MODS");
   if (mod.has_server) add("Server", "starts its own local server for each Play, stopped when the game closes");
-  add("Profile", profileText(mod), "", mod.own_profile
-    ? "Plays on a copy of your normal profile, so your normal saves stay untouched." : "");
+  // a mod on the shared profile changes nothing there: no line (it only repeated the profile folder)
+  if (mod.own_profile) add("Saves", profileText(mod), "", "Its profile folder: " + profileFolder(mod));
   return lines;
 }
 
@@ -610,16 +644,20 @@ function detailFor(mod) {
     h("div", { class: "detail-body" },
       h("div", { class: "detail-head" },
         detailTitle(mod.name, mod.version),
-        h("div", { class: "detail-actions" },
-          h("span", { class: "detail-flag" + (mod.on ? " on" : "") }, mod.on ? "ON" : "OFF"),
-          h("button", { class: "btn " + (mod.on ? "ghost" : "mint"), type: "button", "data-key": "toggle:" + mod.id,
-            onclick: () => toggleMod(mod) }, mod.on ? "TURN OFF" : "TURN ON"))),
+        mod.code_cant_run ? h("div", { class: "detail-actions" }, h("span", { class: "lib-reason" }, CodeView.CANT_RUN_MOD))
+          : h("div", { class: "detail-actions" },
+            h("span", { class: "detail-flag" + (mod.on ? " on" : "") }, mod.on ? "ON" : "OFF"),
+            h("button", { class: "btn " + (mod.on ? "ghost" : "mint"), type: "button", "data-key": "toggle:" + mod.id,
+              onclick: () => toggleMod(mod) }, mod.on ? "TURN OFF" : "TURN ON"))),
       h("p", { class: "detail-desc" }, mod.description || "No description."),
       needsNote(mod),
+      mod.roster_note ? h("p", { class: "mod-note" }, mod.roster_note) : null,
       leftOutNote(mod),
       featureList(mod),
-      h("div", { class: "sub-head" }, "What it changes"),
-      h("dl", { class: "kv changes" }, changeLines(mod)),
+      ...(() => {   // the heading only over something to show
+        const lines = changeLines(mod);
+        return lines.length ? [h("div", { class: "sub-head" }, "What it changes"), h("dl", { class: "kv changes" }, lines)] : [];
+      })(),
       h("div", { class: "row-actions" },
         h("button", { class: "btn ghost", type: "button", "data-key": "open:" + mod.id,
           onclick: () => openFolder("mod:" + mod.id) }, "OPEN FOLDER"),
@@ -633,16 +671,56 @@ let lastListKey = "", lastDetailKey = "";
 let homePicking = null;    // whether Home showed the picker at the last render
 /** The line above the mod list when GitHub has a newer release (state.newer_release; drawn as text). */
 function renderNewer() {
-  const n = state.newer_release;
-  $("newer").hidden = !n;
+  const n = state.newer_release, u = state.update || {};
+  const ready = u.ready || null;
+  $("newer").hidden = !n && !ready;
+  const canUpdate = !!n && !u.cannot && !ready;
+  $("newer-update").hidden = !canUpdate;
+  $("newer-restart").hidden = !ready;
+  $("newer-open").hidden = !n || !!ready;
+  const sb = $("settings-update");
+  sb.hidden = !canUpdate && !ready;
+  sb.textContent = ready ? "RESTART TO UPDATE" : "UPDATE THE MANAGER";
+  for (const id of ["newer-update", "newer-restart", "settings-update"]) $(id).disabled = isBusy();
+  if (ready) {
+    $("newer-text").textContent = `Release ${ready} of the manager is downloaded.`;
+    $("newer-text").title = "Restarting puts it in place; your mods, settings and saves stay as they are.";
+    return;
+  }
   if (!n) return;
   // Fastball as players know it ("0.3.0", not the build "0.3.0+1a2b3c4"); the server compared the full strings
   const fastball = String(n.fastball).split("+")[0];
   const text = `Release ${n.release} is out` + (n.fastball_changed ? ` and needs Fastball ${fastball}.` : ".");
   $("newer-text").textContent = text;
-  $("newer-text").title = "A newer release of the manager: download its zip and unzip it over this folder.";
+  $("newer-text").title = u.cannot || "A newer release of the manager: UPDATE THE MANAGER downloads it and puts it in place.";
 }
 $("newer-open").addEventListener("click", () => openFolder("release-page"));
+
+/** UPDATE THE MANAGER: download the newer release (a job with the status line), then RESTART TO UPDATE. */
+async function updateManager() {
+  const n = state.newer_release;
+  if (!n) return;
+  const ok = await confirmDialog(`Download release ${n.release} of the manager? When it is downloaded, RESTART TO UPDATE `
+    + "closes the manager, puts the new release in place and opens it again. Your mods, settings and saves stay as they are.",
+  "UPDATE THE MANAGER");
+  if (!ok) return;
+  const res = await api("/api/update/download", {});
+  if (!res.ok) toast(res.data.error || "Cannot update the manager now.", true);
+  poll();
+}
+async function restartToUpdate() {
+  const res = await api("/api/update/apply", {});
+  if (!res.ok) { toast(res.data.error || "Cannot update the manager now.", true); return; }
+  clearTimeout(pollTimer);
+  stopLog();
+  $("gone-title").textContent = "UPDATING";
+  $("gone-text").textContent = "The manager is closing to put the new release in place; it opens again in a moment.";
+  $("gone").hidden = false;
+  setTimeout(() => window.close(), 1500);
+}
+$("newer-update").addEventListener("click", updateManager);
+$("newer-restart").addEventListener("click", restartToUpdate);
+$("settings-update").addEventListener("click", () => ((state.update || {}).ready ? restartToUpdate() : updateManager()));
 
 /** The line above the mod list when the Game folder holds no game (state.game_problem; drawn as text). */
 function renderGameProblem() {
@@ -651,17 +729,90 @@ function renderGameProblem() {
   $("game-problem-text").textContent = p || "";
 }
 
+/** The lines above the mod list: changes waiting for the next Play, and Mod the Show Manager's marks. */
+function renderHomeLines() {
+  const n = state.pending_changes || 0;
+  $("pending-line").hidden = !(n > 0);
+  $("pending-text").textContent = n === 1 ? "1 mod changes the game at the next Play."
+    : `${n} mods change the game at the next Play.`;
+  $("mtsm-line").hidden = !state.mtsm;
+  const m = state.mtsm;
+  const changed = !!m && (m.backups > 0 || m.exe_swapped || m.startup_file);
+  $("mtsm-text").textContent = changed || !m ? "Mod the Show Manager has changed this game."
+    : "You have mods from Mod the Show Manager.";
+  $("mtsm-undo").hidden = !!m && !changed;
+  for (const id of ["mtsm-bring", "mtsm-undo"]) $(id).disabled = isBusy();
+}
+
+/** HOME's game card: the game's files, Fastball, play time and the exe Play starts (state.game_card). */
+const playTimeText = (sec) => {
+  if (sec === null || sec === undefined) return "Not recorded yet";
+  const hours = Math.floor(sec / 3600), mins = Math.floor((sec % 3600) / 60);
+  return hours ? `${hours} h ${mins} min` : `${mins} min`;
+};
+const dayText = (day) => new Date(day + "T00:00:00Z").toLocaleDateString("en-GB",
+  { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+let lastGameKey = "";
+function renderGameCard() {
+  const c = state.game_card;
+  const shown = !!c && c.files !== "none";
+  $("game-card").hidden = !shown;
+  if (!shown) return;
+  const key = JSON.stringify(c);
+  if (key === lastGameKey) return;
+  lastGameKey = key;
+  const fastball = c.fastball ? String(c.fastball).split("+")[0] : null;
+  const modded = c.files === "modded";
+  const cells = [
+    ["GAME FILES", modded ? (c.modded.length === 1 ? `Changed by ${c.modded[0]}` : `Changed by ${c.modded.length} mods`)
+      : "The game's own", modded ? "Mods whose files are in the game now: " + c.modded.join(", ")
+      : "No mod has changed the game's files."],
+    ["FASTBALL", fastball ? fastball + (c.built ? `, built ${dayText(c.built)}` : "") : "Not recorded",
+      fastball ? `Fastball ${c.fastball} made this game` + (c.built ? ` on ${dayText(c.built)}.` : ".")
+        : "The game folder has no record of the Fastball setup that installed it."],
+    ["PLAY TIME", playTimeText(c.play_seconds), "Time played in the profile Play uses: " + c.profile],
+    ["PLAY STARTS", c.combined ? "The manager's build" : "The game's own mlb.exe", c.exe],
+  ];
+  $("game-card").replaceChildren(...cells.map(([label, value, title]) => h("div", { class: "gc-cell", title },
+    h("div", { class: "gc-k" }, label), h("div", { class: "gc-v" }, value))));
+}
+
+/** What you do on each screen: the hover hint of its tab in the top bar. */
+const SCREEN_HINTS = {
+  mods: "Switch mods on and off, put them in order, add one from a zip or make a sample mod.",
+  code: "Switch each code mod on or off and turn its dials.",
+  rosters: "Change teams and players, and give every player a bat, a head size or new ratings.",
+  textures: "Look at the game's pictures and put your own in their place.",
+  files: "Look through every game file and put your own copy in a mod.",
+  stadiums: "Fly round a ballpark in 3D and change the sign you click.",
+  sounds: "Play the game's sounds and swap in your own.",
+  music: "Choose the songs players walk up to and relievers come in to, and where each song starts.",
+  models: "Look at the game's 3D models and swap or reshape them.",
+  scoreboards: "Move, repaint or design the scorebug and the ballpark boards.",
+  builds: "See the game the manager built and read the logs.",
+  settings: "Folders, the game's display, text size, guides and help.",
+};
+function renderTabHints() {
+  for (const p of document.querySelectorAll("#nav a.pill")) {
+    const hint = SCREEN_HINTS[p.dataset.screen];
+    if (hint && !p.title) p.title = hint;
+  }
+}
+
 function renderHome() {
+  renderGameCard();
+  renderTabHints();
   renderNewer();
   renderGameProblem();
+  renderHomeLines();
   const picking = pickerShown();
   const have = (state.mods || []).length > 0;
   const get = $("get-mods");
-  get.hidden = !isPlayer() || (picking && !have);   // the picker with no mods yet has nothing to go back to
+  get.hidden = picking && !have;   // the picker with no mods yet has nothing to go back to
   get.textContent = picking ? "MY MODS" : "GET MODS";
-  get.title = picking ? "Shows the mods you have." : "Shows this release's mods, so you can download more.";
+  get.title = picking ? "Shows the mods you have." : "Shows mods you can add: this release's, and mods other players shared.";
   $("mods-title").textContent = picking ? "GET MODS" : "MODS";
-  $("pick-foot").hidden = $("pick-hint").hidden = !picking;
+  $("pick-foot").hidden = $("pick-hint").hidden = $("pick-tabs").hidden = !picking;
   $("list-hint").hidden = picking;
   if (picking !== homePicking) {   // the list and the card are drawn afresh when the picker opens or closes
     homePicking = picking;
@@ -670,8 +821,9 @@ function renderHome() {
   if (picking) { renderPicker(); return; }
   const mods = state.mods || [];
   if (mods.length && !mods.some((m) => m.id === focusId)) focusId = mods[0].id;
-  const on = mods.filter((m) => m.on).length;
-  $("mods-count").textContent = mods.length ? `${on} OF ${mods.length} ON` : "";
+  const counted = mods.filter((m) => !m.code_cant_run);   // a mod whose code mods can't run here has no switch
+  const on = counted.filter((m) => m.on).length;
+  $("mods-count").textContent = counted.length ? `${on} OF ${counted.length} ON` : "";
   $("mod-list").classList.toggle("busy", isBusy());   // switches wait for the Play to end
   $("mods-error").hidden = !state.error;
   $("mods-error").textContent = state.error || "";
@@ -710,13 +862,14 @@ const pick = {
   loading: false,
   ticked: new Set(),    // ids to download
   focus: null,          // the mod shown in the detail card
+  tab: "release",       // "release": this release's mods; "shared": mods shared by players
 };
 let statusNote = null;  // a refusal or a failed list: shown in the status line while the picker is open, until
                         // the next action, a Play, download or removal starting or ending, or a settings save
 let lastSession = null; // the session status at the last render, to see a download or removal end
 
 const isPlayer = () => !!state && state.mode === "player";
-const pickerShown = () => isPlayer() && (pick.open || !(state.mods || []).length);
+const pickerShown = () => !!state && (pick.open || (isPlayer() && !(state.mods || []).length));
 const pickMods = () => (pick.catalog && pick.catalog.mods) || [];
 const sizeText = (bytes) => (bytes < 1e5 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`);
 
@@ -912,11 +1065,20 @@ function fitSizeColumn() {
   const list = $("mod-list");
   list.style.removeProperty("--pick-size-w");   // natural widths first
   const widest = Math.max(0, ...[...list.querySelectorAll(".pick-size")].map((el) => el.getBoundingClientRect().width));
-  if (widest > 0) list.style.setProperty("--pick-size-w", widest + "px");
+  if (widest > 0) list.style.setProperty("--pick-size-w", widest / zoomNow() + "px");
 }
 
 let lastPickKey = "", lastPickDetailKey = "";
 function renderPicker() {
+  for (const [id, tab] of [["tab-release", "release"], ["tab-shared", "shared"]]) {
+    $(id).classList.toggle("active", pick.tab === tab);
+    $(id).setAttribute("aria-selected", pick.tab === tab ? "true" : "false");
+  }
+  $("download").hidden = pick.tab !== "release";
+  $("shared-refresh").hidden = pick.tab !== "shared";
+  $("pick-hint").replaceChildren("↑ ↓ pick a mod · ", h("b", {}, pick.tab === "shared" ? "Enter" : "Space"),
+    pick.tab === "shared" ? " add it" : " / ", ...(pick.tab === "shared" ? [] : [h("b", {}, "Enter"), " select or unselect it"]));
+  if (pick.tab === "shared") { renderShared(); return; }
   if (!pick.catalog && !pick.loading && !statusNote) loadCatalog();
   const list = pickMods();
   if (list.length && !list.some((m) => m.id === pick.focus)) pick.focus = list[0].id;
@@ -950,10 +1112,181 @@ function renderPicker() {
 $("get-mods").addEventListener("click", () => {
   pick.open = !pickerShown();
   statusNote = null;
-  if (pick.open) pick.catalog = null;   // a fresh list each time it opens
+  if (pick.open) {   // fresh lists each time it opens
+    pick.catalog = null;
+    shared.data = null;
+    pick.tab = isPlayer() ? "release" : "shared";   // a developer copy has no release to download from
+  }
   renderHome();
   renderStatus();
 });
+function showTab(tab) {
+  if (pick.tab === tab) return;
+  pick.tab = tab;
+  statusNote = null;
+  lastPickKey = lastPickDetailKey = "";
+  renderHome();
+  renderStatus();
+}
+$("tab-release").addEventListener("click", () => showTab("release"));
+$("tab-shared").addEventListener("click", () => showTab("shared"));
+$("shared-refresh").addEventListener("click", () => loadShared(true));
+
+// ---- GET MODS, second tab: mods shared by players (our list and Mod the Show Manager's) ----
+const shared = {
+  data: null,       // last GET /api/shared: {lists: [{key, name, ok, error, mods: [...]}]}
+  loading: false,
+  focus: null,      // "<list>:<id>" of the mod shown in the detail card
+  adding: null,     // the one being added
+};
+const sharedKey = (m) => m.list + ":" + m.id;
+const sharedMods = () => (shared.data ? shared.data.lists.flatMap((l) => l.mods) : []);
+const listName = (key) => ((shared.data && shared.data.lists.find((l) => l.key === key)) || {}).name || key;
+
+async function loadShared(refresh) {
+  if (shared.loading) return;
+  shared.loading = true;
+  if (state) renderHome();
+  const res = await api("/api/shared" + (refresh ? "?refresh=1" : ""));
+  shared.loading = false;
+  if (res.ok) { shared.data = res.data; statusNote = null; }
+  else { shared.data = null; statusNote = res.data.error || "Cannot get the lists of shared mods."; }
+  if (state) render();
+}
+
+async function addShared(m) {
+  if (m.in_mods || shared.adding) return;
+  shared.adding = sharedKey(m);
+  renderHome();
+  toast(`Adding ${m.name} …`);
+  const res = await api("/api/shared/add", { list: m.list, id: m.id });
+  shared.adding = null;
+  if (res.ok) toast(`Added ${m.name} to your mods, switched off. Switch it on in HOME or MODS.`);
+  else refused(res, "Cannot add it now.");
+  await loadShared(false);
+  poll();
+}
+
+function setSharedFocus(key, moveDom) {
+  shared.focus = key;
+  if (state) renderHome();
+  if (moveDom) {
+    const row = $("mod-list").querySelector(`[data-key="${CSS.escape("shared:" + key)}"]`);
+    if (row) { row.focus(); row.scrollIntoView({ block: "nearest" }); }
+  }
+}
+
+/** Up/Down (Home/End) move between rows; Space/Enter add the focused one. */
+function sharedKeyDown(ev, m) {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); if (!ev.repeat) addShared(m); return; }
+  const keys = sharedMods().map(sharedKey);
+  const at = keys.indexOf(sharedKey(m));
+  const to = { ArrowUp: at - 1, ArrowDown: at + 1, Home: 0, End: keys.length - 1 }[ev.key];
+  if (to === undefined) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (to >= 0 && to < keys.length && to !== at) setSharedFocus(keys[to], true);
+}
+
+/** Who made it and which list it is on, in one line. */
+const madeBy = (m) => (m.author ? `By ${m.author}` : "Maker not named") + ` · from ${listName(m.list)}'s list`;
+
+function sharedRowFor(m, focused) {
+  const key = sharedKey(m);
+  const quiet = (ev) => ev.preventDefault();
+  const right = m.in_mods
+    ? h("span", { class: "badge-s ok row-have", title: `It is in your mods as ${m.in_mods}.` }, "IN YOUR MODS")
+    : h("button", { class: "btn mint small row-remove", type: "button", tabindex: "-1", onmousedown: quiet,
+      disabled: !!shared.adding, title: "Downloads it and adds it to your mods, switched off.",
+      onclick: (ev) => { ev.stopPropagation(); addShared(m); } }, shared.adding === key ? "ADDING …" : "ADD");
+  return h("div", {
+    class: "mod-row pick-row" + (m.in_mods ? " on" : "") + (focused ? " focused" : ""),
+    role: "option", "aria-selected": focused ? "true" : "false", tabindex: focused ? "0" : "-1",
+    "data-key": "shared:" + key, onclick: () => setSharedFocus(key, true), onkeydown: (ev) => sharedKeyDown(ev, m),
+  },
+  thumbFor({ name: m.name }),
+  h("div", { class: "row-main" },
+    h("div", { class: "row-name" }, m.name),
+    h("div", { class: "row-desc", title: madeBy(m) }, madeBy(m)),
+    h("div", { class: "row-parts" }, m.kinds.map((k) => h("span", { class: "part" }, k.toUpperCase())))),
+  h("span", { class: "pick-size", title: "Version" }, m.version ? versionText(m.version) : ""),
+  right);
+}
+
+function sharedDetailFor(m) {
+  if (!m) {
+    return [h("div", { class: "detail-body" },
+      h("h2", { class: "detail-name" }, "SHARED BY PLAYERS"),
+      h("p", { class: "detail-desc" }, "Mods other players made, from this manager's list and Mod the Show Manager's. "
+        + "ADD puts one in your mods switched off, so your game only changes once you switch it on."))];
+  }
+  let host = "";
+  try { host = new URL(m.url).hostname; } catch (err) { host = ""; }
+  const kv = [h("dt", {}, "Made by"), h("dd", {}, m.author || "Not named"),
+    h("dt", {}, "Version"), h("dd", {}, m.version ? versionText(m.version) : "—"),
+    h("dt", {}, "Changes"), h("dd", {}, m.kinds.join(", ") || "—"),
+    h("dt", {}, "From"), h("dd", {}, `${listName(m.list)}'s list`),
+    h("dt", {}, "Download"), h("dd", {}, host)];
+  if (m.in_mods) kv.push(h("dt", {}, "You have"), h("dd", { class: "ok" }, m.in_mods));
+  return [h("div", { class: "detail-body" },
+    h("div", { class: "detail-head" },
+      detailTitle(m.name, m.version),
+      h("div", { class: "detail-actions" },
+        m.in_mods ? h("span", { class: "detail-flag on" }, "IN YOUR MODS")
+          : h("button", { class: "btn mint", type: "button", "data-key": "add:" + sharedKey(m),
+            disabled: !!shared.adding, onclick: () => addShared(m) },
+          shared.adding === sharedKey(m) ? "ADDING …" : "ADD"))),
+    h("p", { class: "detail-desc" }, m.description || "No description."),
+    h("p", { class: "mod-note" }, "It comes in switched off. Code in it is marked as someone else's and stays off "
+      + "until you switch it on."),
+    h("div", { class: "sub-head" }, "About it"),
+    h("dl", { class: "kv changes" }, kv))];
+}
+
+function renderShared() {
+  if (!shared.data && !shared.loading && !statusNote) loadShared(false);
+  const list = sharedMods();
+  if (list.length && !list.some((m) => sharedKey(m) === shared.focus)) shared.focus = sharedKey(list[0]);
+  $("mods-count").textContent = shared.data ? `${list.length} MOD${list.length === 1 ? "" : "S"}` : "";
+  $("mod-list").classList.remove("busy");
+  $("mods-error").hidden = true;
+  $("pick-note").textContent = "Mods other players made. ADD puts one in your mods, switched off.";
+  $("pick-note").title = "";
+  $("shared-refresh").disabled = shared.loading;
+  const listKey = JSON.stringify(["shared", shared.data, shared.focus, shared.loading, shared.adding, statusNote]);
+  if (listKey !== lastPickKey) {
+    lastPickKey = listKey;
+    let rows;
+    if (!shared.data) {
+      rows = [shared.loading || !statusNote ? h("div", { class: "list-empty" }, "GETTING THE LISTS OF SHARED MODS …")
+        : h("div", { class: "list-empty pick-error" }, h("p", {}, statusNote))];
+    } else {
+      const notes = shared.data.lists.filter((l) => !l.ok).map((l) => h("p", { class: "list-note" },
+        `${l.name}'s list: ${l.error}`));
+      rows = [...notes, ...list.map((m) => sharedRowFor(m, sharedKey(m) === shared.focus))];
+      if (!list.length) rows.push(h("div", { class: "list-empty" }, "NO SHARED MODS TO SHOW"));
+    }
+    replaceKeyed($("mod-list"), rows);
+  }
+  fitSizeColumn();
+  const mod = list.find((m) => sharedKey(m) === shared.focus) || null;
+  const detailKey = JSON.stringify(["shared", mod, shared.adding, shared.data && shared.data.lists.map((l) => l.name)]);
+  if (detailKey !== lastPickDetailKey) {
+    lastPickDetailKey = detailKey;
+    replaceKeyed($("detail"), sharedDetailFor(mod));
+  }
+}
+/** A box whose text scrolls inside it: "more-below" while there is more under its bottom edge (the CSS fades it). */
+function watchMoreBelow(el) {
+  const update = () => el.classList.toggle("more-below", el.scrollHeight - el.scrollTop - el.clientHeight > 4);
+  el.addEventListener("scroll", update, { passive: true });
+  el.addEventListener("load", update, true);   // a card picture changes the height once it loads
+  new ResizeObserver(update).observe(el);
+  new MutationObserver(update).observe(el, { childList: true, subtree: true });
+}
+watchMoreBelow($("detail"));
+watchMoreBelow($("mod-list"));
 $("download").addEventListener("click", getMods);
 
 // ---- action bar: status line + Play (on every screen) ----------------------------------
@@ -1015,7 +1348,7 @@ function statusInfo() {
     kind = "error";
   } else if (!text) {
     // the count fits the bar; which mods is the list above, and the line's tooltip
-    const on = state.mods.filter((m) => m.on).map((m) => m.name);
+    const on = state.mods.filter((m) => m.on && !m.code_cant_run).map((m) => m.name);
     text = on.length ? `Ready — ${on.length} mod${on.length === 1 ? "" : "s"} on`
       : "Ready — no mods: plays the normal game";
     if (on.length) title = "Plays with " + on.join(", ");
@@ -1183,6 +1516,11 @@ const FIELDS = [
   ["profile_override", "Profile override", "optional",
     "Leave empty to let the switched-on mods choose the profile."],
   ["always_combined_exe", "Always use the combined exe", "bool"],
+  ["text_size", "Text size", "choice", "How big the manager's words and buttons are.",
+    [["small", "Small"], ["normal", "Normal"], ["large", "Large"], ["xlarge", "Extra large"]]],
+  ["animations", "Animations and moving smoke", "bool",
+    "Untick it to stop everything on the page that moves, the smoke behind it too."],
+  ["plain_background", "Plain background", "bool", "Shows a plain dark background instead of the smoke and dots."],
 ];
 /** Fields only a developer with a Fastball source clone uses (state.mode "dev"). */
 const DEV_FIELDS = new Set(["theshow", "recomp", "build_wt"]);
@@ -1196,33 +1534,85 @@ async function loadSettings() {
   const res = await api("/api/settings");
   if (!res.ok) { $("settings-msg").textContent = res.data.error || "Cannot load settings."; return; }
   loadedSettings = res.data;
-  $("fields").replaceChildren(...FIELDS.map(([key, label, kind, hint]) => {
-    const value = loadedSettings[key];
-    const id = "f-" + key;
-    if (kind === "bool") {
-      return h("div", { class: "field check", "data-field": key },
-        h("input", { type: "checkbox", id, checked: !!value }), h("label", { for: id }, label));
-    }
-    return h("div", { class: "field", "data-field": key, hidden: DEV_FIELDS.has(key) && !devFieldShown(key) },
-      h("label", { for: id }, label),
-      h("input", { type: kind === "port" ? "number" : "text", id, spellcheck: "false",
-        "aria-describedby": hint ? id + "-hint" : null,
-        value: value === null || value === undefined ? "" : String(value) }),
-      hint ? h("p", { class: "field-hint", id: id + "-hint" }, hint) : null);
-  }));
+  applyLooks(loadedSettings);
+  $("fields").replaceChildren(...FIELDS.map(([key, label, kind, hint, options]) =>
+    fieldFor("f-", key, label, kind, hint, options, loadedSettings[key], DEV_FIELDS.has(key) && !devFieldShown(key))));
   setMsg("settings-msg", "", "");
   renderSettingsSide();
+  loadDisplay();
 }
+
+/** One settings field: a tick box ("bool"), a list ("choice": [[value, label]]), a number or a text box. */
+function fieldFor(prefix, key, label, kind, hint, options, value, hidden) {
+  const id = prefix + key;
+  if (kind === "bool") {
+    const box = h("div", { class: "field check", "data-field": hint ? null : key },
+      h("input", { type: "checkbox", id, checked: !!value, "aria-describedby": hint ? id + "-hint" : null }),
+      h("label", { for: id }, label));
+    return hint ? h("div", { class: "field check-wrap", "data-field": key }, box,
+      h("p", { class: "field-hint", id: id + "-hint" }, hint)) : box;
+  }
+  const described = hint ? id + "-hint" : null;
+  const input = kind === "choice"
+    ? h("select", { id, "aria-describedby": described }, options.map(([v, text]) =>
+      h("option", { value: v, selected: String(value) === v }, text)))
+    : h("input", { type: kind === "port" || kind === "number" ? "number" : "text", id, spellcheck: "false",
+      "aria-describedby": described, value: value === null || value === undefined ? "" : String(value) });
+  return h("div", { class: "field", "data-field": key, hidden: !!hidden },
+    h("label", { for: id }, label), input,
+    hint ? h("p", { class: "field-hint", id: described }, hint) : null);
+}
+
+/** A field's value as the server takes it. */
+function fieldValue(prefix, key, kind) {
+  const input = $(prefix + key);
+  if (kind === "bool") return input.checked;
+  if (kind === "choice") return input.value;
+  if (kind === "port") return input.value.trim() === "" ? null : Number(input.value);
+  if (kind === "number") return input.value.trim() === "" ? null : Number(input.value);
+  if (kind === "optional") return input.value.trim() === "" ? null : input.value.trim();
+  return input.value.trim();
+}
+
+// ---- SETTINGS > GAME DISPLAY: the game's own display settings (its mlb.cfg and the build's) ----------------
+const DISPLAY_FIELDS = [
+  ["fullscreen", "Full screen", "bool"],
+  ["fps", "Frame rate counter", "choice", "Shows the frame rate in a corner of the game.",
+    [["off", "Off"], ["fps", "Frame rate"], ["full", "Frame rate and timings"]]],
+  ["render_scale", "Render scale", "choice", "How sharp the 3D picture is drawn; higher costs frame rate.",
+    [["game", "The game's own"], ["100", "100%"], ["125", "125%"], ["150", "150%"]]],
+  ["sharpness", "Sharpness", "number", "From 0 to 100; the game's own is 80."],
+];
+let loadedDisplay = null;
+async function loadDisplay() {
+  const res = await api("/api/display");
+  if (!res.ok) { setMsg("display-msg", res.data.error || "Cannot read the game's display settings.", "bad"); return; }
+  loadedDisplay = res.data;
+  $("display-fields").replaceChildren(...DISPLAY_FIELDS.map(([key, label, kind, hint, options]) =>
+    fieldFor("d-", key, label, kind, hint, options, loadedDisplay[key])));
+  setMsg("display-msg", "", "");
+  $("display-msg").title = "Read from " + loadedDisplay.file;
+}
+$("display-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!loadedDisplay) return;
+  const changes = {};
+  for (const [key, , kind] of DISPLAY_FIELDS) {
+    const value = fieldValue("d-", key, kind);
+    if (value !== loadedDisplay[key]) changes[key] = value;
+  }
+  if (!Object.keys(changes).length) { setMsg("display-msg", "Nothing changed.", ""); return; }
+  const res = await api("/api/display", changes);
+  if (!res.ok) { setMsg("display-msg", res.data.error || "Could not save.", "bad"); return; }
+  await loadDisplay();
+  const n = res.data.written.length;
+  setMsg("display-msg", n === 1 ? "Saved in the game's settings file." : "Saved in the game's settings file and the build's.", "ok");
+});
 
 function settingsChanges() {
   const out = {};
   for (const [key, , kind] of FIELDS) {
-    const input = $("f-" + key);
-    let value;
-    if (kind === "bool") value = input.checked;
-    else if (kind === "port") value = input.value.trim() === "" ? null : Number(input.value);
-    else if (kind === "optional") value = input.value.trim() === "" ? null : input.value.trim();
-    else value = input.value.trim();
+    const value = fieldValue("f-", key, kind);
     if (value !== loadedSettings[key]) out[key] = value;
   }
   return out;
@@ -1266,6 +1656,7 @@ function renderSettingsSide() {
   $("backup").title = games.length ? "Close the running game first — " + gamesText(games)
     : busy ? "Wait for the current Play to finish." : "";
   $("quit").disabled = busy;
+  $("restore").disabled = busy;
 }
 
 $("backup").addEventListener("click", async () => {
@@ -1286,6 +1677,682 @@ $("quit").addEventListener("click", async () => {
   setTimeout(() => window.close(), 400);
 });
 
+// ---- dialogs ---------------------------------------------------------------------------
+let modalClose = null;   // closes the open dialog, as Escape does (null: none open)
+let modalReturn = null;  // what had focus before it opened
+
+/** A dialog over the page: a title, a body, and buttons [{label, kind, submit, onclick(close)}]. `onSubmit` runs on
+ *  Enter or a submit button; `onDismiss` runs when Escape closes it. */
+function dialog(title, body, buttons, onSubmit, onDismiss) {
+  if (modalClose) modalClose();
+  modalReturn = document.activeElement;
+  const el = $("modal");
+  function close() {
+    el.hidden = true;
+    el.replaceChildren();
+    modalClose = null;
+    if (modalReturn && document.contains(modalReturn)) modalReturn.focus();
+    modalReturn = null;
+  }
+  const box = h("form", { class: "modal-box card", autocomplete: "off", novalidate: true,
+    onsubmit: (ev) => { ev.preventDefault(); if (onSubmit) onSubmit(); } },
+  h("h3", { class: "card-title" }, title), ...body,
+  h("div", { class: "row-actions modal-actions" }, buttons.map((b) => h("button", {
+    class: "btn " + (b.kind || "ghost"), type: b.submit ? "submit" : "button", "data-key": "modal:" + b.label,
+    onclick: b.submit ? null : () => b.onclick(close) }, b.label))));
+  el.replaceChildren(box);
+  el.hidden = false;
+  modalClose = () => { close(); if (onDismiss) onDismiss(); };
+  (box.querySelector("input, textarea") || box.querySelector(".btn.mint") || box.querySelector("button")).focus();
+}
+
+/** A yes/no question: resolves true on the action button, false on CANCEL or Escape. */
+function confirmDialog(text, label) {
+  return new Promise((resolve) => {
+    dialog(label, [h("p", { class: "modal-text" }, text)], [
+      { label, kind: "mint", onclick: (close) => { close(); resolve(true); } },
+      { label: "CANCEL", onclick: (close) => { close(); resolve(false); } }],
+    null, () => resolve(false));
+  });
+}
+
+/** A message with an OK button. */
+function noticeDialog(title, lines) {
+  dialog(title, lines.map((t) => h("p", { class: "modal-text" }, t)),
+    [{ label: "OK", kind: "mint", onclick: (close) => close() }]);
+}
+
+/** A labelled text field for a dialog (a text area when `multi`). */
+function dialogField(id, label, value, multi) {
+  return h("div", { class: "field" }, h("label", { for: id }, label),
+    multi ? h("textarea", { id, rows: "5", spellcheck: "false" }, value)
+      : h("input", { type: "text", id, spellcheck: "false", value }));
+}
+
+// ---- MODS: the library, in the order that decides who wins -------------------------------
+const KIND_ORDER = ["Gameplay", "Code", "Rosters", "Uniforms", "Stadiums", "Scoreboards", "Bats & Gear",
+  "Sounds", "Fonts", "Menus", "Card Art", "Other"];
+const MAX_ZIP = 1024 * 1024 * 1024;   // the server refuses a bigger upload (1 GB)
+let kindFilter = "ALL";
+const openChanges = new Set();   // ids whose SHOW CHANGES panel is open
+const changesOf = {};            // id -> {loading} | {files} | {error}
+let lastOrderKey = "", lastLibKey = "";
+let dragId = null;               // the mod being dragged to a new place
+
+/** The mods in library order (the order that decides who wins), not the folder order of state.mods. */
+const libMods = () => [...(state.mods || [])].sort((a, b) => a.position - b.position);
+/** Why a mod cannot be switched on (a "_" folder, or parts this version cannot put in the game), else null. */
+const libReason = (mod) => (mod.always_off ? "Folders starting with _ are always off." : mod.blocked || null);
+
+/** A mod's picture here: its own preview picture, else what the HOME list shows. */
+function libPicture(mod) {
+  if (mod.preview) {
+    return h("div", { class: "row-thumb", style: { backgroundImage: `url('/api/mods/preview?id=${encodeURIComponent(mod.id)}')` } });
+  }
+  return thumbFor(mod);
+}
+
+/** Send one request, show its refusal, and read the state again; returns the reply. */
+async function libCall(path, body, fallback) {
+  const res = await api(path, body);
+  if (!res.ok) toast(res.data.error || fallback, true);
+  await poll();
+  return res;
+}
+
+const moveMod = (mod, to) => libCall("/api/library/move", { id: mod.id, to }, "Cannot move it now.");
+
+/** A row dropped on `target` (its lower half when `lower`): the same one-step moves as the buttons, one after another. */
+async function dropMod(from, target, lower) {
+  const ins = target.position + (lower ? 1 : 0);
+  const final = ins > from.position ? ins - 1 : ins;
+  const steps = final - from.position;
+  for (let i = 0; i < Math.abs(steps); i++) {
+    const res = await api("/api/library/move", { id: from.id, to: steps > 0 ? "down" : "up" });
+    if (!res.ok) { toast(res.data.error || "Cannot move it now.", true); break; }
+  }
+  await poll();
+}
+
+function toggleChanges(mod) {
+  if (openChanges.has(mod.id)) { openChanges.delete(mod.id); renderLibrary(); return; }
+  openChanges.add(mod.id);
+  changesOf[mod.id] = { loading: true };
+  renderLibrary();
+  loadChanges(mod.id);
+}
+
+/** Ask for a mod's changes; the open panel keeps what it shows until the answer comes. */
+async function loadChanges(id) {
+  const res = await api("/api/mods/changes?id=" + encodeURIComponent(id));
+  changesOf[id] = res.ok ? { lines: res.data.lines || [], note: res.data.note || null }
+    : { error: res.data.error || "Cannot work out the changes." };
+  renderLibrary();
+}
+
+/** SHOW CHANGES: the server's plain lines ("Scorebug, all 4 styles: new colours"), each with its raw game paths and
+ *  details on hover, who else changes the same thing, a roster's teams, and the warnings; then the sentence on what
+ *  the mod changes beyond them (its code, files its own installer writes, or nothing). */
+function changesPanel(mod) {
+  const c = changesOf[mod.id] || { loading: true };
+  let inner;
+  if (c.loading) inner = h("p", { class: "mod-note" }, "Working out the changes …");
+  else if (c.error) inner = h("p", { class: "mod-note warn" }, c.error);
+  else {
+    inner = [
+      c.lines.length ? h("ul", { class: "change-files" }, c.lines.map((l) => h("li", {},
+        // hover shows the game files behind a line; a click (or a tap, with no hover) shows them under it
+        h("span", { class: "change-what", title: l.title || null,
+          onclick: (ev) => { const p = ev.currentTarget.parentNode.querySelector(".change-paths"); if (p) p.hidden = !p.hidden; } },
+        l.text),
+        l.title ? h("pre", { class: "change-paths", hidden: true }, l.title) : null,
+        l.contest ? h("span", { class: "change-how" + (l.warn ? " warn" : "") }, l.contest) : null,
+        l.sub.length ? h("ul", { class: "change-textures" }, l.sub.map((s) => h("li", {}, s))) : null,
+        l.notes.length ? h("ul", { class: "change-textures change-notes" }, l.notes.map((n) => h("li", {},
+          h("span", { class: "change-how warn" }, n)))) : null))) : null,
+      c.note ? h("p", { class: "mod-note" }, c.note) : null];
+  }
+  return h("div", { class: "lib-changes" }, inner);
+}
+
+function libRow(mod, last, busy) {
+  const reason = libReason(mod), isOn = mod.on;
+  const wins = Object.entries(mod.wins_over || {});
+  const sw = h("button", {
+    class: "switch" + (isOn ? " on" : ""), type: "button", role: "switch", disabled: !!reason,
+    "aria-checked": isOn ? "true" : "false", "aria-label": (isOn ? "Switch off " : "Switch on ") + mod.name,
+    title: reason || (isOn ? "On: click to switch it off" : "Off: click to switch it on"),
+    "data-key": "lib:switch:" + mod.id, onclick: () => toggleMod(mod),
+  }, h("span", { class: "switch-text" }, isOn ? "ON" : "OFF"), h("span", { class: "switch-knob" }));
+  const button = (label, action, onclick, disabled, title) => h("button", { class: "btn ghost small", type: "button",
+    "data-key": `lib:${action}:${mod.id}`, disabled: !!disabled, title: title || null, onclick }, label);
+  const row = h("div", {
+    class: "lib-row" + (isOn && !mod.code_cant_run ? " on" : "") + (reason || mod.code_cant_run ? " off-limits" : ""),
+    draggable: "true",
+    ondragstart: (ev) => {
+      dragId = mod.id;
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", mod.id);
+      row.classList.add("dragging");
+    },
+    ondragend: () => { dragId = null; row.classList.remove("dragging"); clearDropMarks(); },
+    ondragover: (ev) => {
+      if (!dragId || dragId === mod.id) return;
+      ev.preventDefault();
+      const lower = ev.offsetY > row.clientHeight / 2;
+      clearDropMarks();
+      row.classList.add(lower ? "drop-after" : "drop-before");
+    },
+    ondrop: (ev) => {
+      if (!dragId) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const from = (state.mods || []).find((m) => m.id === dragId);
+      const lower = row.classList.contains("drop-after");
+      clearDropMarks();
+      dragId = null;
+      if (from && from.id !== mod.id && !isBusy()) dropMod(from, mod, lower);
+    },
+  },
+  h("div", { class: "lib-pic" }, libPicture(mod)),
+  h("div", { class: "lib-info" },
+    h("div", { class: "lib-title-line" },
+      h("span", { class: "row-name" }, mod.name),
+      mod.version ? h("span", { class: "part", title: "Version " + mod.version }, versionText(mod.version)) : null,
+      mod.author ? h("span", { class: "lib-by" }, "by " + mod.author) : null),
+    h("div", { class: "lib-tags" },
+      (mod.kinds || []).map((k) => h("span", { class: "part" }, k.toUpperCase())),
+      wins.length ? h("span", { class: "lib-wins",
+        title: wins.map(([n, c]) => `${n}: ${c} file${c === 1 ? "" : "s"}`).join("\n") },
+      "Wins over " + wins.map(([n]) => n).join(", ")) : null),
+    mod.roster_note ? h("p", { class: "lib-roster" }, mod.roster_note) : null),
+  mod.code_cant_run ? h("div", { class: "lib-sw" }, h("div", { class: "lib-reason" }, CodeView.CANT_RUN_MOD))
+    : h("div", { class: "lib-sw" }, sw, reason ? h("div", { class: "lib-reason" }, reason) : null),
+  h("div", { class: "lib-actions" },
+    button("MOVE UP", "up", () => moveMod(mod, "up"), mod.position === 0 || busy),
+    button("MOVE DOWN", "down", () => moveMod(mod, "down"), last || busy),
+    button("SHOW CHANGES", "changes", () => toggleChanges(mod)),
+    button("SAVE AS ZIP", "zip", () => saveZip(mod), false,
+      "Saves the mod as a zip in the Saved mods folder next to the manager, and opens that folder."),
+    button("SHARE", "share", () => shareMod(mod), busy,
+      "Saves a zip other players can add, and opens the form to send it in."),
+    mod.editable ? button("EDIT INFO", "info", () => editInfo(mod), busy) : null,
+    button("REMOVE", "remove", () => removeOne(mod), busy)),
+  openChanges.has(mod.id) ? changesPanel(mod) : null);
+  return row;
+}
+
+/** SHARE: the server packs the share zip, shows its folder and opens the share form; this says what it did. */
+async function shareMod(mod) {
+  const res = await api("/api/mods/share", { id: mod.id });
+  if (!res.ok) { toast(res.data.error || "Cannot share it now.", true); return; }
+  const d = res.data;
+  const lines = [`Saved ${baseName(d.path)} (${d.files} file${d.files === 1 ? "" : "s"}) in the Shared mods folder `
+    + "next to the manager, and opened that folder."];
+  if (d.left_out.length) {
+    lines.push("Left out, because a share zip only carries pictures, rosters, layouts, code patches, a readme and "
+      + "a licence: " + d.left_out.map((g) => (g.path.endsWith("/") ? `${g.path} (${g.files} file${g.files === 1 ? "" : "s"})`
+        : g.path)).join(", ") + ".");
+  }
+  if (d.settings_left_out.length) lines.push("Left out of its mod.json: " + d.settings_left_out.join(", ") + ".");
+  lines.push("The share form is open in your browser: attach the zip there and send it. Nothing is sent until you do.");
+  noticeDialog("SHARED", lines);
+}
+
+function clearDropMarks() {
+  for (const el of $("lib-list").querySelectorAll(".drop-before, .drop-after")) el.classList.remove("drop-before", "drop-after");
+}
+
+/** ALL, then each kind some mod has, with how many mods have it. */
+function kindChips(all) {
+  const counts = new Map();
+  for (const m of all) for (const k of m.kinds || []) counts.set(k, (counts.get(k) || 0) + 1);
+  const rank = (k) => { const i = KIND_ORDER.indexOf(k); return i < 0 ? KIND_ORDER.length : i; };
+  const kinds = [...counts.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  if (kindFilter !== "ALL" && !counts.has(kindFilter)) kindFilter = "ALL";
+  const chip = (name, n) => h("button", { class: "chip kchip" + (kindFilter === name ? " lit" : ""), type: "button",
+    "data-key": "kind:" + name, "aria-pressed": kindFilter === name ? "true" : "false",
+    onclick: () => { kindFilter = name; renderLibrary(); } }, name.toUpperCase(), h("span", { class: "kchip-n" }, n));
+  return [chip("ALL", all.length), ...kinds.map((k) => chip(k, counts.get(k)))];
+}
+
+function renderLibrary() {
+  if (!state) return;
+  const all = libMods();
+  const counted = all.filter((m) => !m.code_cant_run);   // a mod whose code mods can't run here has no switch
+  const on = counted.filter((m) => m.on).length;
+  const busy = isBusy();
+  $("lib-count").textContent = counted.length ? `${on} OF ${counted.length} ON` : "";
+  $("lib-error").hidden = !state.error;
+  $("lib-error").textContent = state.error || "";
+  for (const id of ["lib-add", "lib-new", "lib-samples", "lib-all-on", "lib-all-off", "lib-remove-off"]) $(id).disabled = busy;
+  // what SHOW CHANGES says depends on the order and on what is on: ask again when either moves
+  const orderKey = JSON.stringify(all.map((m) => [m.id, m.position, m.on]));
+  if (orderKey !== lastOrderKey) {
+    const first = lastOrderKey === "";
+    lastOrderKey = orderKey;
+    if (!first) for (const id of openChanges) if (all.some((m) => m.id === id)) loadChanges(id);
+  }
+  for (const id of [...openChanges]) if (!all.some((m) => m.id === id)) openChanges.delete(id);
+  const key = JSON.stringify([all, kindFilter, busy, [...openChanges], changesOf]);
+  if (key === lastLibKey) return;
+  lastLibKey = key;
+  replaceKeyed($("kind-chips"), kindChips(all));
+  const shown = all.filter((m) => kindFilter === "ALL" || (m.kinds || []).includes(kindFilter));
+  replaceKeyed($("lib-list"), shown.length ? shown.map((m) => libRow(m, m.position === all.length - 1, busy))
+    : [h("div", { class: "list-empty" }, "NO MODS FOUND")]);
+}
+
+/** SAVE AS ZIP: the manager saves the zip in its "Saved mods" folder and shows it in Explorer (no browser download). */
+async function saveZip(mod) {
+  const res = await api("/api/mods/save-zip", { id: mod.id });
+  if (!res.ok) { toast(res.data.error || "Cannot save it as a zip now.", true); return; }
+  toast(`Saved ${baseName(res.data.path)} in the Saved mods folder`
+    + (res.data.replaced ? ", in place of the earlier one," : "") + " and opened it.");
+}
+
+async function removeOne(mod) {
+  if (!(await confirmDialog(`Delete ${mod.name}? It goes to the Recycle Bin.`, "REMOVE"))) return;
+  await libCall("/api/mods/remove", { id: mod.id }, "Cannot remove it now.");
+}
+
+function editInfo(mod) {
+  const msg = h("div", { class: "form-msg bad" });
+  // a mod with textures: whether a jersey logo its pictures paint out also loses its stitching (the normal map)
+  const stitch = mod.jerseys ? h("div", { class: "field check" },
+    h("input", { type: "checkbox", id: "ei-stitch", checked: !mod.keep_normals }),
+    h("label", { for: "ei-stitch", title: "When a picture paints a jersey's logo out, the logo's stitching goes too." },
+      "Take a removed logo's stitching out of the jersey")) : null;
+  dialog("EDIT INFO", [
+    dialogField("ei-name", "Name", mod.name), dialogField("ei-author", "Author", mod.author || ""),
+    dialogField("ei-version", "Version", mod.version || ""),
+    dialogField("ei-desc", "Description", mod.description || "", true), stitch, msg],
+  [{ label: "SAVE", kind: "mint", submit: true }, { label: "CANCEL", onclick: (close) => close() }],
+  async () => {
+    const res = await api("/api/mods/info", { id: mod.id, name: $("ei-name").value, author: $("ei-author").value,
+      version: $("ei-version").value, description: $("ei-desc").value,
+      ...(mod.jerseys ? { keep_normals: !$("ei-stitch").checked } : {}) });
+    if (!res.ok) { msg.textContent = res.data.error || "Could not save."; return; }
+    modalClose();
+    poll();
+  });
+}
+
+function newMod() {
+  const msg = h("div", { class: "form-msg bad" });
+  dialog("NEW MOD", [dialogField("nm-name", "Name", ""), msg],
+    [{ label: "CREATE", kind: "mint", submit: true }, { label: "CANCEL", onclick: (close) => close() }],
+    async () => {
+      const res = await api("/api/mods/new", { name: $("nm-name").value });
+      if (!res.ok) { msg.textContent = res.data.error || "Could not make it."; return; }
+      modalClose();
+      toast(`Made the mod ${res.data.id}.`);
+      poll();
+    });
+}
+
+async function removeSwitchedOff() {
+  if (!(await confirmDialog("Delete every mod that is switched off? They go to the Recycle Bin.",
+    "REMOVE SWITCHED-OFF MODS"))) return;
+  const res = await libCall("/api/mods/remove-off", {}, "Cannot remove them now.");
+  if (!res.ok) return;
+  const kept = res.data.kept || [];
+  const n = (res.data.removed || []).length;
+  const removed = `Removed ${n} mod${n === 1 ? "" : "s"}.`;
+  if (kept.length) noticeDialog("KEPT", [removed, ...kept.map((k) => String(k.why || k.id).split("\n")[0])]);
+  else toast(removed);
+}
+
+/** Send one zip to the manager and add it as a mod. */
+async function addZip(file) {
+  if (file.size > MAX_ZIP) { toast("This zip is too big to add (over 1 GB).", true); return; }
+  toast(`Adding ${file.name} …`);
+  let up;
+  try {
+    const resp = await fetch("/api/upload", { method: "POST", body: file,
+      headers: { "Content-Type": "application/zip", "X-File-Name": encodeURIComponent(file.name) } });
+    up = { ok: resp.ok, data: await resp.json().catch(() => ({})) };
+  } catch (err) {
+    up = { ok: false, data: { error: "The manager is not answering." } };
+  }
+  if (!up.ok) { toast(up.data.error || "Could not send the zip.", true); return; }
+  const res = await api("/api/mods/import", { upload: up.data.upload });
+  if (!res.ok) { toast(res.data.error || "Could not add the zip.", true); return; }
+  toast(`Added ${res.data.id}.`);
+  await poll();
+}
+
+async function addZips(files) {
+  for (const file of files) await addZip(file);
+}
+
+$("lib-add").addEventListener("click", () => $("zip-input").click());
+$("zip-input").addEventListener("change", (ev) => {
+  const files = [...ev.target.files];
+  ev.target.value = "";
+  addZips(files);
+});
+$("lib-new").addEventListener("click", newMod);
+$("lib-all-on").addEventListener("click", () => libCall("/api/library/all", { on: true }, "Cannot change the mods now."));
+$("lib-all-off").addEventListener("click", () => libCall("/api/library/all", { on: false }, "Cannot change the mods now."));
+$("lib-remove-off").addEventListener("click", removeSwitchedOff);
+$("lib-samples").addEventListener("click", sampleMods);
+
+// ---- SAMPLE MODS: ready-made mods built from your own game files (app/samples.py) -----------------------------
+/** The SAMPLE MODS dialog: a row per sample with MAKE, or why it can't be made, or that you have it already. */
+async function sampleMods() {
+  const res = await api("/api/samples");
+  if (!res.ok) { toast(res.data.error || "Cannot list the sample mods now.", true); return; }
+  const rows = res.data.samples.map((s) => {
+    const club = s.clubs ? h("select", { class: "sample-club", "aria-label": "Club" },
+      s.clubs.map((c) => h("option", { value: c.id }, c.name))) : null;
+    const make = async (ev) => {
+      ev.target.disabled = true;
+      ev.target.textContent = "MAKING …";
+      const r = await api("/api/samples/make", { id: s.id, club: club ? club.value : undefined });
+      if (!r.ok) { toast(r.data.error || "Cannot make it now.", true); ev.target.disabled = false; ev.target.textContent = "MAKE"; return; }
+      toast(`Made ${r.data.id}; switch it on in the list to use it.`);
+      ev.target.replaceWith(h("span", { class: "sample-made" }, "IN YOUR MODS"));
+      if (club) club.disabled = true;
+      poll();
+    };
+    const action = s.made ? h("span", { class: "sample-made" }, "IN YOUR MODS")
+      : s.why ? null
+        : h("button", { class: "btn mint small", type: "button", "data-key": "sample:" + s.id, onclick: make,
+          title: "Makes this mod in your mods folder, switched off." }, "MAKE");
+    return h("div", { class: "sample-row" },
+      h("div", { class: "sample-text" },
+        h("div", { class: "sample-name" }, s.name),
+        h("p", { class: "sample-what" }, s.text + (s.note ? " " + s.note : "")),
+        s.why && !s.made ? h("p", { class: "sample-why" }, s.why) : null),
+      h("div", { class: "sample-act" }, s.made ? null : club, action));
+  });
+  dialog("SAMPLE MODS", [
+    h("p", { class: "modal-text" }, "Each one is made from your own game's files as a normal mod, switched off at the bottom of your list. Switch it on, change it or remove it like any other."),
+    h("div", { class: "sample-list" }, rows)],
+  [{ label: "CLOSE", kind: "ghost", onclick: (close) => close() }]);
+}
+
+// a zip dropped anywhere on the screen is added; a row being dragged is not a file
+const hasFiles = (ev) => !!ev.dataTransfer && [...ev.dataTransfer.types].includes("Files");
+const modsScreen = $("screen-mods");
+modsScreen.addEventListener("dragover", (ev) => {
+  if (hasFiles(ev)) { ev.preventDefault(); modsScreen.classList.add("dropping"); }
+});
+modsScreen.addEventListener("dragleave", (ev) => {
+  if (!modsScreen.contains(ev.relatedTarget)) modsScreen.classList.remove("dropping");
+});
+modsScreen.addEventListener("drop", (ev) => {
+  modsScreen.classList.remove("dropping");
+  if (!hasFiles(ev)) return;
+  ev.preventDefault();
+  addZips([...ev.dataTransfer.files]);
+});
+
+// ---- CODE MODS: every code mod with its own switch, and the Developer box ---------------------
+const MAX_PATCH = 1024 * 1024;   // the server refuses a bigger .patch file (1 MB)
+let codeData = null;             // last GET /api/code
+let codeQuery = "";
+let lastCodeKey = "";
+let codeLoading = false;
+
+async function loadCode() {
+  if (codeLoading) return;
+  codeLoading = true;
+  try {
+    const res = await api("/api/code");
+    codeData = res.ok ? res.data
+      : { error: res.data.error || "Cannot read the code mods.", sets: [], startup: { switches: [], pending: false } };
+  } finally {
+    codeLoading = false;
+  }
+  renderCode();
+}
+
+async function codeCall(path, body, fallback) {
+  const res = await api(path, body);
+  if (!res.ok) toast(res.data.error || fallback, true);
+  await loadCode();
+  return res;
+}
+
+const codeKey = (s) => `${s.mod}:${s.name}`;
+
+/** The sentence a switch or dial held by a preset mod (one with "code_settings") answers a click with. */
+const heldText = (by) => `${by} sets this while it is on; switch ${by} off to change it.`;
+
+/** A code mod's title line: its readable name (the raw one on hover), its tags, and "in <mod>" when needed. */
+function codeTitle(s, w) {
+  return h("div", { class: "lib-title-line" },
+    h("span", { class: "row-name", title: w.name !== s.name ? s.name : null }, w.name),
+    (s.tags || []).map((t) => h("span", { class: "part" }, t.toUpperCase())),
+    w.by ? h("span", { class: "lib-by" }, w.by) : null);
+}
+
+/** A row under CAN'T RUN HERE: its words and its plain reason, no switch (it would do nothing). */
+function cantRow(s) {
+  const w = CodeView.rowWords(s, true);
+  return h("div", { class: "code-row off-limits", "data-key": "code:" + codeKey(s) },
+    h("div", { class: "code-info" },
+      codeTitle(s, w),
+      w.desc ? h("p", { class: "code-desc" }, w.desc) : null,
+      w.reason ? h("p", { class: "code-line warn" }, w.reason.text) : null));
+}
+
+function codeRow(s, busy) {
+  const blocked = !!s.problem;
+  const w = CodeView.rowWords(s, false);
+  if (s.set_by && !blocked) {   // a preset mod that is on holds this switch: shown on and locked, a click says why
+    const sw = h("button", { class: "switch locked" + (s.switch ? " on" : ""), type: "button", role: "switch",
+      "aria-checked": s.switch ? "true" : "false", "aria-disabled": "true", title: heldText(s.set_by),
+      "data-key": "code:switch:" + codeKey(s), onclick: () => toast(heldText(s.set_by)) },
+    h("span", { class: "switch-text" }, s.switch ? "ON" : "OFF"), h("span", { class: "switch-knob" }));
+    return h("div", { class: "code-row held" + (s.on ? " on" : ""), "data-key": "code:" + codeKey(s) },
+      h("div", { class: "code-info" },
+        codeTitle(s, w),
+        w.desc ? h("p", { class: "code-desc" }, w.desc) : null,
+        h("p", { class: "code-line" }, `Set by ${s.set_by}.`),
+        (s.dials || []).map((d) => codeDial(s, d, busy))),
+      h("div", { class: "lib-sw" }, sw));
+  }
+  const sw = h("button", {
+    class: "switch" + (s.switch && !blocked ? " on" : ""), type: "button", role: "switch", disabled: blocked || busy,
+    "aria-checked": s.switch && !blocked ? "true" : "false",
+    "aria-label": (s.switch ? "Switch off " : "Switch on ") + w.name,
+    title: blocked ? s.reason : s.switch ? "On: click to switch it off" : "Off: click to switch it on",
+    "data-key": "code:switch:" + codeKey(s),
+    onclick: () => codeCall("/api/code/switch", { mod: s.mod, name: s.name, on: !s.switch }, "Cannot switch it now."),
+  }, h("span", { class: "switch-text" }, s.switch && !blocked ? "ON" : "OFF"), h("span", { class: "switch-knob" }));
+  const modOff = !blocked && s.switch && !s.mod_on;
+  return h("div", { class: "code-row" + (s.on ? " on" : "") + (blocked ? " off-limits" : ""), "data-key": "code:" + codeKey(s) },
+    h("div", { class: "code-info" },
+      codeTitle(s, w),
+      w.desc ? h("p", { class: "code-desc" }, w.desc) : null,
+      s.foreign ? h("p", { class: "code-line warn" }, s.foreign) : null,
+      w.reason ? h("p", { class: "code-line" + (w.reason.warn ? " warn" : "") }, w.reason.text) : null,
+      modOff ? h("p", { class: "code-line warn" }, `Its mod, ${s.mod_name}, is off; switch it on under MODS to use this.`) : null,
+      s.runs !== null && s.runs !== undefined
+        ? h("p", { class: "code-line" + (s.ran_on && s.runs === 0 && !s.shared_ran ? " warn" : "") },   // on in that game, never ran (a set sharing its spot with one that ran: no fault)
+          `Ran ${Number(s.runs).toLocaleString()} time${s.runs === 1 ? "" : "s"} ` +
+          (codeData && codeData.last_game && codeData.last_game.in_progress ? "since the game started." : "in your last game.")) : null,
+      (s.dials || []).map((d) => codeDial(s, d, busy || blocked))),
+    h("div", { class: "lib-sw" }, sw));
+}
+
+/** Digits a dial's number is shown with: as many as its step has (0.25 -> 2). */
+function dialDigits(step) {
+  const text = String(step || "");
+  return text.includes(".") ? Math.min(text.split(".")[1].length, 4) : 0;
+}
+
+/** A dial's slider: the number beside it follows the slider, and letting go saves it for the next game. */
+function codeDial(s, d, disabled) {
+  if (d.value === undefined) {   // a #turns dial with no #dial line in its file: nothing to turn
+    return h("div", { class: "code-dial off" }, h("span", { class: "code-dial-name" }, d.label || d.name),
+      h("span", { class: "code-dial-note" }, "This dial has no range in its file, so it can't be turned."));
+  }
+  if (!d.read) {   // no site of a code mod in the game loads it
+    return h("div", { class: "code-dial off" }, h("span", { class: "code-dial-name" }, d.label || d.name),
+      h("span", { class: "code-dial-note" }, "Nothing in this game reads this dial yet."));
+  }
+  const digits = dialDigits(d.step);
+  const shown = h("span", { class: "code-dial-value" }, Number(d.value).toFixed(digits));
+  if (d.set_by) {   // held by a preset mod: its number, read-only; a click says why
+    return h("div", { class: "code-dial held", title: heldText(d.set_by), onclick: () => toast(heldText(d.set_by)) },
+      h("span", { class: "code-dial-name" }, d.label || d.name),
+      h("input", { type: "range", min: d.low, max: d.high, step: d.step, value: d.value, tabindex: "-1",
+        "aria-label": `${d.label || d.name}, set by ${d.set_by}`, "aria-readonly": "true", style: { pointerEvents: "none" } }),
+      shown);
+  }
+  const input = h("input", {
+    type: "range", min: d.low, max: d.high, step: d.step, value: d.value, disabled,
+    "aria-label": d.label || d.name, "data-key": "dial:" + codeKey(s) + ":" + d.name,
+    oninput: (ev) => { shown.textContent = Number(ev.target.value).toFixed(digits); },
+    onchange: (ev) => codeCall("/api/code/dial", { mod: s.mod, name: d.name, value: Number(ev.target.value) },
+      "Cannot turn it now."),
+  });
+  return h("div", { class: "code-dial" }, h("span", { class: "code-dial-name" }, d.label || d.name), input, shown);
+}
+
+/** The LAST GAME box: what the game's own log recorded in the last game played with the mods' game exe. */
+function lastGameBox() {
+  const last = (codeData && codeData.last_game) || {};
+  const v = last.values;
+  const playing = last.in_progress
+    ? h("p", { class: "code-line warn" }, v ? "Game in progress. These numbers are from the game before it." : "Game in progress.")
+    : null;
+  if (!v) return [playing || h("p", { class: "panel-note" }, "After a game, what it recorded shows here.")];
+  const rows = [];
+  const add = (label, text) => rows.push(h("div", { class: "last-row" }, h("span", {}, label), h("b", {}, text)));
+  if (v.hardest_hit !== null) add("Hardest hit", `${v.hardest_hit.toFixed(1)} mph`);
+  if (v.hardest_bunt !== null) add("Hardest bunt", `${v.hardest_bunt.toFixed(1)} mph`);
+  if (v.air_density !== null) add("Air density", v.air_density.toFixed(4));
+  if (v.pitch_break !== null) add("Pitch break", `${v.pitch_break.toFixed(2)} ft on average (${v.pitches} pitches)`);
+  if (v.pci_error !== null) add("PCI off by", `${v.pci_error.toFixed(2)} on the last swing`);
+  const when = last.when ? new Date(last.when * 1000).toLocaleString() : "";
+  return [
+    playing,
+    rows.length ? h("div", { class: "last-list" }, rows) : h("p", { class: "panel-note" }, "The last game recorded no hits, pitches or swings."),
+    when ? h("p", { class: "code-line" }, `From the game that ended ${when}.`) : null,
+  ];
+}
+
+function codeGroups(sets) {
+  const groups = new Map();
+  for (const s of sets) {
+    if (!groups.has(s.group)) groups.set(s.group, []);
+    groups.get(s.group).push(s);
+  }
+  return groups;
+}
+
+function startupBox(busy) {
+  const st = (codeData && codeData.startup) || { switches: [], pending: false };
+  return [
+    st.pending ? h("p", { class: "code-line warn" }, "Your changes here go into the game at your next Play.") : null,
+    h("div", { class: "startup-list" }, st.switches.map((sw) => h("label", { class: "startup-item" },
+      h("input", { type: "checkbox", checked: sw.on, disabled: busy, "data-key": "startup:" + sw.name,
+        onchange: (ev) => codeCall("/api/code/startup", { name: sw.name, on: ev.target.checked }, "Cannot change it now.") }),
+      h("span", { class: "startup-text" }, h("b", {}, sw.name), h("span", {}, sw.text))))),
+  ];
+}
+
+/** CAN'T RUN HERE starts closed; opening it is remembered in this browser. */
+const CANT_KEY = "codeCantRunOpen";
+let cantOpen = (() => { try { return localStorage.getItem(CANT_KEY) === "open"; } catch (err) { return false; } })();
+function toggleCant() {
+  cantOpen = !cantOpen;
+  try { localStorage.setItem(CANT_KEY, cantOpen ? "open" : "closed"); } catch (err) { /* storage blocked: memory only */ }
+  renderCode();
+}
+
+function renderCode() {
+  if (!state || screen !== "code") return;
+  const busy = isBusy();
+  const data = codeData || { sets: [], startup: { switches: [], pending: false } };
+  const sets = data.sets || [];
+  const q = codeQuery.trim().toLowerCase();
+  const { main, cant } = CodeView.split(q ? sets.filter((s) => CodeView.matches(s, q)) : sets);
+  const key = JSON.stringify([data, q, busy, cantOpen]);
+  if (key === lastCodeKey) return;
+  lastCodeKey = key;
+  $("code-count").textContent = CodeView.countText(sets);
+  $("code-error").hidden = !data.error;
+  $("code-error").textContent = data.error || "";
+  for (const id of ["code-add", "code-start"]) $(id).disabled = busy;
+  const nodes = [];
+  for (const [group, rows] of codeGroups(main)) {
+    nodes.push(h("div", { class: "code-group", "data-key": "group:" + group },
+      h("h3", { class: "code-group-h" }, String(group).toUpperCase()),
+      rows.map((s) => codeRow(s, busy))));
+  }
+  if (cant.length) {   // code mods the manager can't build: out of the way, closed unless opened before
+    nodes.push(h("div", { class: "code-group code-cant" + (cantOpen ? " open" : ""), "data-key": "group:cant" },
+      h("button", { class: "code-cant-h", type: "button", "aria-expanded": cantOpen ? "true" : "false",
+        title: cantOpen ? "Hides the code mods that can't run here." : "Shows the code mods that can't run here.",
+        "data-key": "code-cant-toggle", onclick: toggleCant },
+      h("span", { class: "code-cant-arrow", "aria-hidden": "true" }), CodeView.cantTitle(cant.length)),
+      cantOpen ? cant.map(cantRow) : null));
+  }
+  replaceKeyed($("code-list"), nodes.length ? nodes : [h("div", { class: "list-empty" },
+    codeData === null ? "READING THE CODE MODS …" : sets.length ? "NO CODE MOD MATCHES" : "NO CODE MODS YET")]);
+  replaceKeyed($("startup-list"), startupBox(busy));
+  replaceKeyed($("last-game"), lastGameBox());
+}
+
+/** ADD A CODE MOD: a .patch goes into My Code Mods, a .zip is added as a mod (as on MODS). */
+async function addCodeFiles(files) {
+  for (const file of files) {
+    if (/\.zip$/i.test(file.name)) {
+      await addZip(file);
+      continue;
+    }
+    if (!/\.patch$/i.test(file.name)) { toast(`${file.name} is not a .patch or .zip file.`, true); continue; }
+    if (file.size > MAX_PATCH) { toast(`${file.name} is too big to be a code mod (over 1 MB).`, true); continue; }
+    const res = await api("/api/code/add", { name: file.name, text: await file.text() });
+    if (!res.ok) { toast(res.data.error || "Could not add it.", true); continue; }
+    toast(`Added ${res.data.name} to My Code Mods. Switch its code mods on here; the next Play then builds the game, which takes a few minutes.`);
+  }
+  await poll();
+  await loadCode();
+}
+
+$("code-add").addEventListener("click", () => $("code-input").click());
+$("code-input").addEventListener("change", (ev) => {
+  const files = [...ev.target.files];
+  ev.target.value = "";
+  addCodeFiles(files);
+});
+$("code-start").addEventListener("click", async () => {
+  const res = await api("/api/code/start", {});
+  if (!res.ok) { toast(res.data.error || "Could not start one.", true); return; }
+  toast(`Made ${baseName(res.data.path)} in My Code Mods and opened its folder. Once one of its code mods is switched on, the next Play builds the game, which takes a few minutes.`);
+  await poll();
+  await loadCode();
+});
+$("code-search").addEventListener("input", (ev) => { codeQuery = ev.target.value; renderCode(); });
+
+// ---- Mod the Show Manager, and putting the game back -------------------------------------
+async function askThenPost(text, label, path, fallback) {
+  if (!(await confirmDialog(text, label))) return;
+  const res = await api(path, {});
+  if (!res.ok) toast(res.data.error || fallback, true);
+  poll();
+}
+
+$("mtsm-bring").addEventListener("click", () => askThenPost(
+  "Copy Mod the Show Manager's mods into this manager? Its own folders stay as they are.",
+  "BRING IN ITS MODS", "/api/mtsm/bring-in", "Cannot bring them in now."));
+$("mtsm-undo").addEventListener("click", () => askThenPost(
+  (state.mtsm && state.mtsm.exe_swapped)
+    ? "Put back the game files Mod the Show Manager replaced, and its saved mlb.exe? Close the game first."
+    : "Put back the game files Mod the Show Manager replaced? Close the game first.",
+  "UNDO ITS CHANGES", "/api/mtsm/undo", "Cannot undo its changes now."));
+$("restore").addEventListener("click", () => askThenPost(
+  "Switch off every mod that changes game files and put every original file back? Your mods stay downloaded, so you can switch them on again later.",
+  "PUT THE GAME BACK TO HOW IT WAS", "/api/restore", "Cannot put the game back now."));
+
 // ---- start ---------------------------------------------------------------------------
+api("/api/settings").then((res) => { if (res.ok) applyLooks(res.data); });
 route();
 poll();

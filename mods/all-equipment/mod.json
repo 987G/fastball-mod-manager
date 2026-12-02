@@ -1,0 +1,45 @@
+{
+ "name": "All Equipment",
+ "version": "1",
+ "order": 61,
+ "art": "BOX_EQUIPMENT_DIAMOND_CONTAINS1",
+ "description": "Every Road to the Show equipment item is yours: bats, gloves, cleats, guards, sleeves, rituals and the rest show as owned on the Equipment screen. Switching it off puts the equipment back as Fastball's setup left it.",
+ "files": {
+  "cwd": "{mod}/tools",
+  "install": [
+   "python",
+   "-E",
+   "-s",
+   "all_equipment.py",
+   "install",
+   "--game",
+   "{game}",
+   "--state",
+   "{state}"
+  ],
+  "uninstall": [
+   "python",
+   "-E",
+   "-s",
+   "all_equipment.py",
+   "uninstall",
+   "--game",
+   "{game}",
+   "--state",
+   "{state}"
+  ],
+  "status": [
+   "python",
+   "-E",
+   "-s",
+   "all_equipment.py",
+   "status",
+   "--game",
+   "{game}",
+   "--state",
+   "{state}"
+  ],
+  "installed_when": "all equipment: owned"
+ },
+ "card": "release/card.json"
+}

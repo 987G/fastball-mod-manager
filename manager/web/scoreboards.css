@@ -1,0 +1,50 @@
+/* SCOREBOARDS screen (scoreboards.js): the GAME FILES / TEXTURES look (create.css) plus the sandbox canvas. */
+.sb-layout { grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); }
+.sb-stage { display: flex; flex-direction: column; gap: 8px; }
+.sb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sb-field { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; letter-spacing: 0.06em; color: var(--text-dim); }
+.sb-field select, .sb-field input, .sb-props input, .sb-props select, .sb-anim select, .sb-scene select {
+  height: 30px; background: rgba(0, 0, 0, 0.45); color: var(--text); border: 1px solid rgba(255, 255, 255, 0.16);
+  font-family: var(--body); font-size: 14px;
+}
+.sb-field input[type="color"], .sb-props input[type="color"] { width: 36px; padding: 1px; }
+.sb-num { width: 52px; }
+.sb-canvas-wrap { padding: 0 12px; }
+.sb-canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #1f3b2a; cursor: crosshair;
+  border: 1px solid rgba(255, 255, 255, 0.12); }
+.sb-canvas:focus-visible { outline: 2px solid var(--mint); }
+.sb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 12px; }
+.sb-row-h { font-family: var(--head); font-weight: 700; font-style: italic; letter-spacing: 0.08em; color: var(--mint); min-width: 92px; }
+.sb-check { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--text-dim); }
+.sb-grow { flex: 1 1 260px; }
+.sb-switch { max-width: 360px; }
+.sb-slider { flex: 1 1 200px; }
+.sb-frame { font-size: 13px; color: var(--text-dim); min-width: 70px; }
+.sb-note { padding: 0 12px; min-height: 1.2em; }
+.sb-props { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.sb-prop { display: flex; flex-direction: column; gap: 3px; font-size: 12px; letter-spacing: 0.06em; color: var(--text-dim); }
+.sb-prop input[type="number"], .sb-prop select { width: 100%; }
+.sb-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sb-chip { width: 28px; height: 28px; border: 1px solid rgba(255, 255, 255, 0.4); cursor: pointer; position: relative; }
+.sb-chip-in { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+.sb-rules { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.sb-rule { display: flex; align-items: center; gap: 6px; }
+.sb-dot { display: inline-block; width: 16px; height: 16px; border: 1px solid rgba(255, 255, 255, 0.4); }
+.sb-texlist { max-height: 260px; padding: 0; }
+@media (max-width: 1100px) { .sb-layout { grid-template-columns: minmax(0, 1fr); } }
+/* phase 7b: designs, graph view, boards */
+.sb-styles { max-width: 220px; }
+.sb-q { flex: 1 1 160px; min-width: 0; height: 28px; background: rgba(0, 0, 0, 0.45); color: var(--text); border: 1px solid rgba(255, 255, 255, 0.16); }
+.sb-rule select { height: 28px; background: rgba(0, 0, 0, 0.45); color: var(--text); border: 1px solid rgba(255, 255, 255, 0.16); }
+.sb-graph { padding: 0 12px; }
+.sb-graph-svg { display: block; width: 100%; height: auto; background: #14231a; border: 1px solid rgba(255, 255, 255, 0.12); user-select: none; }
+.sb-node rect { fill: rgba(0, 0, 0, 0.55); stroke: rgba(255, 255, 255, 0.35); }
+.sb-node text { fill: var(--text); font-family: var(--body); font-size: 13px; pointer-events: none; }
+.sb-node.data rect { stroke: var(--mint); cursor: grab; }
+.sb-node.rule rect { stroke: #ffc83d; cursor: pointer; }
+.sb-node.piece rect { cursor: pointer; }
+.sb-node.piece.on rect { stroke: var(--mint); stroke-width: 2; }
+.sb-wire { fill: none; stroke: rgba(255, 255, 255, 0.35); stroke-width: 1.5; }
+.sb-wire.show { stroke: var(--mint); }
+.sb-wire.team { stroke: #6fa8ff; }
+.sb-wire.drag { stroke: #ffc83d; stroke-dasharray: 6 4; }

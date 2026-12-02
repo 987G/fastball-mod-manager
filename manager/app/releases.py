@@ -347,7 +347,7 @@ def _fetch(src: str, name: str, dest: Path, sha256: str, size: int, log: Log) ->
                            "itself is damaged.")
 
 
-def _member_problem(info: zipfile.ZipInfo, root: Path, seen: set) -> str | None:
+def member_problem(info: zipfile.ZipInfo, root: Path, seen: set) -> str | None:
     """Why zip member `info` must not be unpacked into `root`; None when it is safe."""
     name = info.filename
     if "\\" in name:
@@ -385,7 +385,7 @@ def _unpack(zip_path: Path, dest: Path, name: str) -> None:
             members = zf.infolist()
             root, seen = dest.resolve(), set()
             for info in members:
-                why = _member_problem(info, root, seen)
+                why = member_problem(info, root, seen)
                 if why:
                     raise ReleaseError(f"{name} holds an unsafe entry {info.filename!r} ({why}), "
                                        "so nothing was installed; the release is damaged or "
@@ -704,20 +704,29 @@ def remove(mod_id: str, settings: Settings, log: Log) -> None:
         name = mod.name if mod else mod_id
         if _is_on(mod_id, settings):
             raise ReleaseError(f"{name} is switched on; turn it off first, then remove it.")
-        if mod_id in {i for _action, i in applier.pending_from_journal(settings)}:
+        if (mod is None or not mods.is_layer_mod(mod)) and mod_id in {
+                i for _action, i in applier.pending_from_journal(settings)}:
             raise ReleaseError(f"{name} is off, but its last install or uninstall step did not "
                                "finish, so some of its files may still be in the game; press Play "
                                "once so they are taken out, then remove it.")
         if mod and mod.has_files:
             try:
-                in_game = applier.is_installed(mod, settings)
+                in_game = (applier.in_game(mod, settings, mods.load_all(settings))
+                           if mods.is_layer_mod(mod) else applier.is_installed(mod, settings))
             except applier.StepFailed as err:
                 raise ReleaseError(f"Cannot tell whether {name}'s files are still in the game "
                                    f"({err}); fix that first, then remove it.") from None
             if in_game:
                 raise ReleaseError(f"{name} is off, but its files are still in the game; press "
                                    "Play once so they are taken out, then remove it.")
-        swaps = [(folder, None, Path(settings.mods) / OUTGOING / mod_id)] if folder.exists() else []
         after = {k: v for k, v in records.items() if k != mod_id}
-        _commit(settings, swaps, records, after, log)
+        _commit(settings, [], records, after, log)
+        if folder.exists():
+            from . import transfer  # lazily: transfer imports this module
+            try:
+                transfer.to_recycle_bin(folder)
+            except transfer.TransferError as err:
+                raise ReleaseError(f"{name} is no longer listed as downloaded, but its folder "
+                                   f"{folder} could not be moved to the Recycle Bin ({err}); "
+                                   "delete it yourself.") from None
         log(f"Removed {name} ({folder}).")

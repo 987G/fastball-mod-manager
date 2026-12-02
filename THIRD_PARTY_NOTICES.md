@@ -57,6 +57,7 @@ From Fastball 0.2.1's own `THIRD_PARTY_NOTICES.md`, the parts compiled into `lib
 |---|---|---|
 | `python/`: Python 3.14.9 Windows embeddable package, unchanged except `python314._pth` | https://www.python.org/downloads/release/python-3149/ | PSF License Version 2; the licences of what it includes (OpenSSL, libffi, SQLite, Tcl/Tk parts and others) are in `python/LICENSE.txt` |
 | `Show Mod Manager.exe`: built with llvm-mingw 20261020, which links the mingw-w64 runtime into it | https://github.com/mstorsjo/llvm-mingw/releases/tag/20261020 | mingw-w64 runtime: its overall notice below (the full list is llvm-mingw's `x86_64-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt`); LLVM parts: Apache-2.0 with LLVM exceptions |
+| `app/tex/pixels.py`: the BC7 encoder (modes 4, 5 and 6: endpoint fit, endpoint precision and p-bits, anchor rule, block bit packing), changed | Fastball 0.2.1's `tools/make_prompts.py` (tag `v0.2.1`, commit `74d3f93e85533fa7952847088bbfd5910820fde7`), https://github.com/sam110411/fastball, Copyright (c) 2026 samuel | MIT (the text under Fastball above) |
 
 ## Licence texts
 

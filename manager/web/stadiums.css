@@ -1,0 +1,13 @@
+/* 3D STADIUMS screen (stadiums.js) and ON A PLAYER (player3d.js): the 3D MODELS look (models.css) plus these. */
+.std-keys {
+  position: absolute; inset: 0 0 auto 0; margin: 0; padding: 10px 14px; font-size: 14px; color: #fff;
+  background: rgba(0, 0, 0, 0.45); pointer-events: none;
+}
+.std-keys[hidden] { display: none; }
+.mdl-canvas:focus { outline: none; }
+.ply-fields { display: flex; flex-wrap: wrap; gap: 12px; padding: 0 12px; }
+.ply-fields .field { display: flex; flex-direction: column; gap: 4px; margin: 0; }
+.ply-fields .field > span { font-size: 13px; color: var(--text-dim); }
+.ply-in { width: 200px; }
+.ply-num { width: 80px; }
+.ply-stage { min-height: 460px; }

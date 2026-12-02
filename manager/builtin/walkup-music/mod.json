@@ -1,0 +1,21 @@
+{
+ "art": "ICON_MUSIC_NOTES_LG",
+ "card": "release/card.json",
+ "features": "release/features.md",
+ "name": "Music+",
+ "version": "0.1",
+ "order": 80,
+ "description": "Home batters walk up to their real songs and home relievers come in to theirs, played from the MP3 files you put in the Music+ songs folder and started at the part the crowd knows. Pick songs by hand, make playlists and set start points on the MUSIC+ screen. Which song each player uses comes from walkupdb.com. It does nothing until you give it songs.",
+ "runtime": {
+  "branch": "mod/walkup-music",
+  "env_on": {
+   "MLB_WALKUP_MUSIC": "1",
+   "MLB_WALKUP_LOOKUP": "{state}/music/lookup.tsv",
+   "MLB_WALKUP_EXPORT": "{state}/music/roster-export.tsv",
+   "MLB_WALKUP_PLAYED": "{state}/music/played.tsv"
+  },
+  "env_off": {
+   "MLB_WALKUP_MUSIC": "0"
+  }
+ }
+}

@@ -27,6 +27,9 @@ class NoRealDialogs(unittest.TestCase):
         p = mock.patch.object(app_main.subprocess, "Popen")
         self.popen = p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(app_main, "default_browser", return_value=None)   # unreadable unless a test says
+        self.default = p.start()
+        self.addCleanup(p.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
@@ -49,7 +52,8 @@ class OpenWindowTests(NoRealDialogs):
         self.assertIs(proc, self.popen.return_value)
         self.popen.assert_called_once_with(
             [str(edge), f"--app={self.URL}",
-             "--user-data-dir=" + str(self.tmp / "state" / "edge"), "--window-size=1600,900"])
+             "--user-data-dir=" + str(self.tmp / "state" / "edge"), "--window-size=1600,900",
+             *app_main.FRESH_PROFILE_FLAGS])
         self.browser.assert_not_called()
         self.message_box.assert_not_called()
         self.assertIn("Edge", self.log())
@@ -86,6 +90,107 @@ class OpenWindowTests(NoRealDialogs):
         with mock.patch.object(app_main, "EDGE", self.tmp / "missing.exe"):
             self.assertIsNone(app_main.open_window(self.settings, self.URL))
         self.assertIn(self.URL, self.message_box.call_args.args[0])
+
+
+class DefaultBrowserTests(NoRealDialogs):
+    """The manager opens in the system's default browser: an app window when it is built on Chromium, a normal tab
+    otherwise; Edge's window when the default can't be read."""
+    URL = "http://127.0.0.1:8645/"
+
+    def _exe(self, *parts):
+        path = self.tmp.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+        return path
+
+    def test_default_chrome_gets_an_app_window_with_its_own_profile(self):
+        chrome = self._exe("Google", "Chrome", "Application", "chrome.exe")
+        self.default.return_value = chrome
+        with mock.patch.object(app_main, "EDGE", self._exe("msedge.exe")):
+            proc = app_main.open_window(self.settings, self.URL)
+        self.assertIs(proc, self.popen.return_value)
+        self.popen.assert_called_once_with(
+            [str(chrome), f"--app={self.URL}",
+             "--user-data-dir=" + str(self.tmp / "state" / "chrome"), "--window-size=1600,900",
+             *app_main.FRESH_PROFILE_FLAGS])
+        self.browser.assert_not_called()
+        self.assertIn("Chrome window", self.log())
+
+    def test_default_edge_keeps_its_old_profile_folder(self):
+        edge = self._exe("Edge", "msedge.exe")
+        self.default.return_value = edge
+        app_main.open_window(self.settings, self.URL)
+        self.assertEqual(self.popen.call_args.args[0][2], "--user-data-dir=" + str(self.tmp / "state" / "edge"))
+
+    def test_default_firefox_opens_a_normal_tab(self):
+        self.default.return_value = self._exe("Mozilla Firefox", "firefox.exe")
+        with mock.patch.object(app_main, "EDGE", self._exe("msedge.exe")):   # Edge there, but not the default
+            proc = app_main.open_window(self.settings, self.URL)
+        self.assertIsNone(proc)   # serving until QUIT MANAGER
+        self.popen.assert_not_called()
+        self.browser.assert_called_once_with(self.URL)
+
+    def test_unreadable_default_uses_edge_then_a_tab(self):
+        edge = self._exe("msedge.exe")
+        with mock.patch.object(app_main, "EDGE", edge):
+            app_main.open_window(self.settings, self.URL)
+        self.assertEqual(self.popen.call_args.args[0][0], str(edge))
+        self.popen.reset_mock()
+        with mock.patch.object(app_main, "EDGE", self.tmp / "missing.exe"):
+            self.assertIsNone(app_main.open_window(self.settings, self.URL))
+        self.popen.assert_not_called()
+        self.browser.assert_called_with(self.URL)
+
+    def test_a_chromium_default_that_will_not_start_falls_back_to_a_tab(self):
+        self.default.return_value = self._exe("Brave", "brave.exe")
+        self.popen.side_effect = OSError("bad exe")
+        self.assertIsNone(app_main.open_window(self.settings, self.URL))
+        self.browser.assert_called_once_with(self.URL)
+        self.assertIn("Cannot start Brave", self.log())
+
+    def test_a_fresh_profile_skips_the_welcome_screens(self):
+        self.default.return_value = self._exe("Google", "Chrome", "Application", "chrome.exe")
+        app_main.open_window(self.settings, self.URL)
+        argv = self.popen.call_args.args[0]
+        for flag in ("--no-first-run", "--no-default-browser-check"):
+            self.assertIn(flag, argv)
+
+    def test_open_command_with_environment_variables(self):
+        with mock.patch.dict(app_main.os.environ, {"LOCALAPPDATA": str(self.tmp / "local")}):
+            exe = app_main._exe_of('"%LOCALAPPDATA%\\Vivaldi\\Application\\vivaldi.exe" -- "%1"')
+        self.assertEqual(exe, self.tmp / "local" / "Vivaldi" / "Application" / "vivaldi.exe")
+
+    def test_opera_waits_on_opera_exe_not_its_launcher(self):
+        launcher = self._exe("Opera", "launcher.exe")
+        self._exe("Opera", "99.0.1", "opera.exe")
+        newest = self._exe("Opera", "105.0.2", "opera.exe")
+        self.default.return_value = launcher
+        app_main.open_window(self.settings, self.URL)
+        argv = self.popen.call_args.args[0]
+        self.assertEqual(argv[0], str(newest))
+        self.assertIn("--user-data-dir=" + str(self.tmp / "state" / "opera"), argv)
+
+    def test_each_channel_has_its_own_profile(self):
+        P = Path
+        self.assertEqual(app_main.profile_folder(P(r"C:\P\Microsoft\Edge\Application\msedge.exe"), "Edge"), "edge")
+        self.assertEqual(app_main.profile_folder(P(r"C:\P\Microsoft\Edge Beta\Application\msedge.exe"), "Edge"),
+                         "edge-beta")
+        self.assertEqual(app_main.profile_folder(P(r"C:\U\Google\Chrome SxS\Application\chrome.exe"), "Chrome"),
+                         "chrome-sxs")
+        self.assertEqual(app_main.profile_folder(P(r"C:\Apps\brave.exe"), "Brave"), "brave")
+
+    def test_chromium_names_and_open_commands(self):
+        P = Path
+        self.assertEqual(app_main.chromium_name(P(r"C:\x\chrome.exe")), "Chrome")
+        self.assertEqual(app_main.chromium_name(P(r"C:\x\Vivaldi.EXE")), "Vivaldi")
+        self.assertEqual(app_main.chromium_name(P(r"D:\Apps\Programs\Opera\launcher.exe")), "Opera")
+        self.assertIsNone(app_main.chromium_name(P(r"C:\x\launcher.exe")))
+        self.assertIsNone(app_main.chromium_name(P(r"C:\x\firefox.exe")))
+        self.assertEqual(app_main._exe_of('"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" '
+                                          '--single-argument %1'),
+                         P(r"C:\Program Files\Google\Chrome\Application\chrome.exe"))
+        self.assertEqual(app_main._exe_of(r"C:\Apps\brave.exe -- %1"), P(r"C:\Apps\brave.exe"))
+        self.assertIsNone(app_main._exe_of("rundll32 something"))
 
 
 class _Foreign(http.server.BaseHTTPRequestHandler):

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from app import __main__ as app_main
-from app import applier, builder, config, launcher, mods
+from app import applier, builder, codemods, config, launcher, mods
 
 FAKE_GAME = [sys.executable, "-c", "import time; time.sleep(1)"]
 FAKE_SERVER = ["python", "-c",  # the packages server: it listens on the Packages port ({port})
@@ -72,7 +72,8 @@ class PatchSwitchTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name)
         self.settings = dataclasses.replace(config.Settings(), mods=root / "mods",
-                                            build_out=root / "build")
+                                            build_out=root / "build", state=root / "state",
+                                            game=root / "game")
         folder = root / "mods" / "patchy"
         folder.mkdir(parents=True)
         (folder / "patches.txt").write_text(
@@ -93,6 +94,38 @@ class PatchSwitchTests(unittest.TestCase):
         on, off = self._env({"patchy"}), self._env(set())
         self.assertEqual((on["MLB_FAST"], on["MLB_SLOW"]), ("1", "1"))
         self.assertEqual((off["MLB_FAST"], off["MLB_SLOW"]), ("0", "0"))
+
+    def test_launch_env_patch_sets_follow_mod_by_default(self):
+        on, off = self._env({"patchy"}), self._env(set())
+        self.assertEqual((on["MLB_FAST"], off["MLB_FAST"]), ("1", "0"))
+
+    def test_launch_env_per_set(self):
+        from app import codemods
+        codemods.set_switch(self.settings, "patchy", "slow", False)
+        on, off = self._env({"patchy"}), self._env(set())
+        self.assertEqual((on["MLB_FAST"], on["MLB_SLOW"]), ("1", "0"))
+        self.assertEqual((off["MLB_FAST"], off["MLB_SLOW"]), ("0", "0"))
+        code = self.patchy.folder / "code"
+        code.mkdir()
+        (code / "extra.patch").write_text("set extra MLB_EXTRA 1\n", encoding="utf-8")
+        self.patchy.code = code
+        self.assertEqual(self._env({"patchy"})["MLB_EXTRA"], "0")   # a code folder's set: off until switched on
+        codemods.set_switch(self.settings, "patchy", "extra", True)
+        self.assertEqual(self._env({"patchy"})["MLB_EXTRA"], "1")
+        self.assertEqual(self._env(set())["MLB_EXTRA"], "0")
+
+    def test_code_folder_mod_uses_combined_exe_only_with_a_set_on(self):
+        from app import codemods
+        code = self.plain.folder / "code"
+        code.mkdir(parents=True)
+        (code / "a.patch").write_text("# nothing yet\n", encoding="utf-8")
+        self.plain.files, self.plain.code = None, code
+        self.assertFalse(launcher.uses_combined_exe({"plain"}, [self.plain], self.settings))   # an empty starter
+        (code / "a.patch").write_text("set a MLB_PA 0\n", encoding="utf-8")
+        self.assertFalse(launcher.uses_combined_exe({"plain"}, [self.plain], self.settings))   # its set is off
+        codemods.set_switch(self.settings, "plain", "a", True)
+        self.assertTrue(launcher.uses_combined_exe({"plain"}, [self.plain], self.settings))
+        self.assertFalse(launcher.uses_combined_exe(set(), [self.plain], self.settings))
 
     def test_manifest_env_wins(self):
         self.patchy.runtime = {"branch": "b", "env_on": {"MLB_SLOW": "0"},
@@ -261,6 +294,32 @@ class PlayTests(unittest.TestCase):
             art="", files=None, server=None, profile=None, order=30, needs=["rtts-bundle"],
             runtime={"branch": "mod/face-scan-net", "env_on": {"MLB_FACESCAN": "{mod}"}, "env_off": {}})
 
+    def _music(self):
+        return mods.Mod(
+            id="walkup-music", name="Music+", description="", folder=self.bundle.folder.parent / "walkup-music",
+            art="", files=None, server=None, profile=None, order=80,
+            runtime={"branch": "mod/walkup-music", "env_on": {"MLB_WALKUP_MUSIC": "1"}, "env_off": {}})
+
+    def test_play_writes_music_lookup_when_selected(self):
+        music = self._music()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, music]), \
+                mock.patch("app.music.lookup.write") as write:
+            launcher.play({"pitch-types"}, self.settings, self.session)
+            write.assert_not_called()
+            launcher.play({"walkup-music"}, self.settings, self.session)
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[1], {"walkup-music"})
+        self.assertEqual(self.session.status, "idle", self.session.message)
+
+    def test_play_starts_when_music_lookup_fails(self):
+        music = self._music()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, music]), \
+                mock.patch("app.music.lookup.write", side_effect=ValueError("no view")):
+            launcher.play({"walkup-music"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        self.assertEqual(len(self._launched()), 1)
+        self.assertIn("no view", chr(10).join(self.session.log))
+
     def test_play_refuses_missing_need(self):
         face = self._face()
         with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]):
@@ -273,6 +332,24 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(self.servers, [])
         self.assertEqual(self._launched(), [])
 
+    def test_play_refuses_two_mods_on_one_code_site(self):
+        text = "Arcade and Hitting++ both change the same part of the game's code (a, b); switch one of them off."
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch]), \
+                mock.patch("app.codemods.site_clash", return_value=text) as clash:
+            launcher.play({"pitch-types"}, self.settings, self.session)
+        clash.assert_called_once()
+        self.assertEqual((self.session.status, self.session.message), ("error", text))
+        applier.plan.assert_not_called()
+        self.assertEqual(self._launched(), [])
+
+    def test_putting_the_game_back_is_not_stopped_by_a_code_clash(self):
+        # apply_only (RESTORE, the layer's put-back) changes no code: a clash between code mods never stops it
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch]), \
+                mock.patch("app.codemods.site_clash", return_value="clash") as clash:
+            launcher.apply_only(set(), self.settings, self.session, check_needs=False)
+        clash.assert_not_called()
+        applier.plan.assert_called_once()
+
     def test_missing_needs_names_the_mods(self):
         face = self._face()
         all_mods = [self.bundle, self.pitch, face]
@@ -283,6 +360,22 @@ class PlayTests(unittest.TestCase):
         face.needs = ["gone"]
         self.assertEqual(launcher.missing_needs({"face-scan"}, all_mods),
                          "Face Scan needs the mod 'gone', which is not in the mods folder.")
+
+    def test_missing_needs_skips_mods_whose_code_mods_cant_run(self):
+        face = self._face()   # needs rtts-bundle
+        all_mods = [self.bundle, self.pitch, face]
+        # a mod with no switch (its code mods can't run here) is off for Play: it needs nothing, and a need on it is met
+        self.assertIsNone(launcher.missing_needs({"face-scan"}, all_mods, cant_run={"face-scan"}))
+        self.assertIsNone(launcher.missing_needs({"face-scan"}, all_mods, cant_run={"rtts-bundle"}))
+        self.assertIsNotNone(launcher.missing_needs({"face-scan"}, all_mods, cant_run={"pitch-types"}))
+
+    def test_play_does_not_stop_at_a_cant_run_mods_needs(self):
+        face = self._face()
+        with mock.patch("app.mods.load_all", return_value=[self.bundle, self.pitch, face]), \
+                mock.patch("app.codemods.cant_run_ids", return_value={"face-scan"}) as cant:
+            launcher.play({"face-scan"}, self.settings, self.session)
+        cant.assert_called()
+        self.assertNotIn("needs", self.session.message or "")
 
     def test_server_gets_launch_env(self):
         face = self._face()
@@ -302,7 +395,7 @@ class PlayTests(unittest.TestCase):
         applier.plan.assert_called_once()
         self.assertEqual(applier.plan.call_args.args[3], self.game / "profile")
         self.assertLess(self.calls.index("profile"), self.calls.index("apply"))
-        self.assertEqual(self.applied[0][4:], (self.game / "profile",))
+        self.assertEqual(self.applied[0][4], self.game / "profile")
 
     def test_play_refuses_while_game_runs(self):
         exe = str(self.game / "mlb.exe")  # the install's own game
@@ -587,6 +680,51 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(launcher.build_branches({"twin"}, [self.bundle, self.pitch, twin]),
                          (["fakeserver/login-probe", "mod/pitch-types"],
                           frozenset({"fakeserver/login-probe"})))
+
+    def test_player_mode_has_no_branches(self):
+        with mock.patch("app.config.mode", return_value="player"):
+            self.assertEqual(launcher.build_branches({"pitch-types"}, [self.pitch], self.settings), ([], frozenset()))
+
+    def test_play_writes_cfg_and_reads_it_back(self):
+        patches = self.pitch.folder / "patches.txt"
+        patches.parent.mkdir(parents=True, exist_ok=True)
+        patches.write_text("#dial fast 1 0 2 0.5 Speed\nset fast MLB_FAST 1\n", encoding="utf-8")
+        self.pitch.patches = patches
+        seen = []
+
+        def game(exe, env, settings, session):
+            cfg = Path(exe).parent / "codemods.cfg"
+            seen.append(cfg.read_text(encoding="utf-8"))
+            cfg.write_text("fast=0\ndial.fast=1.5\n", encoding="utf-8")   # what the in-game list saved
+            return 0
+
+        with mock.patch("app.launcher._run_game", side_effect=game):
+            launcher.play({"pitch-types"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        self.assertIn("fast=1\ndial.fast=1.0\n", seen[0])
+        state = codemods.load_state(self.settings)
+        self.assertEqual((state["sets"], state["dials"]), ({"pitch-types/fast": False}, {"pitch-types/fast": 1.5}))
+        self.assertTrue(any("fast off" in line and "fast's dial 1.5" in line for line in self.session.log),
+                        self.session.log)
+
+    def test_cfg_is_the_launch_env_and_untouched_rows_change_nothing(self):
+        patches = self.pitch.folder / "patches.txt"
+        patches.parent.mkdir(parents=True, exist_ok=True)
+        patches.write_text("set fast MLB_FAST 1\n", encoding="utf-8")
+        self.pitch.patches = patches
+        self.pitch.runtime["env_on"]["MLB_FAST"] = "0"   # the mod's own env switches the set off for this game
+        seen = []
+
+        def game(exe, env, settings, session):
+            seen.append(((Path(exe).parent / "codemods.cfg").read_text(encoding="utf-8"), env["MLB_FAST"]))
+            return 0   # the list was never opened: the file stays as written
+
+        with mock.patch("app.launcher._run_game", side_effect=game):
+            launcher.play({"pitch-types"}, self.settings, self.session)
+        self.assertEqual(self.session.status, "idle", self.session.message)
+        self.assertIn("fast=0\n", seen[0][0])
+        self.assertEqual(seen[0][1], "0")
+        self.assertEqual(codemods.load_state(self.settings)["sets"], {})   # nothing the player chose changed
 
     def test_selected_left_out_mod_rebuilds_and_stops_naming_mod_and_files(self):
         left = {"mod/pitch-types": {"head": "c" * 40, "files": ["runtime/mlb/boot.c"],

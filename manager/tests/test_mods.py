@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from app import config, mods
 
@@ -222,6 +223,24 @@ class LoadTests(unittest.TestCase):
                     mods.load_all(self.settings)
                 self.assertIn("bad-card", str(cm.exception))
 
+    def test_set_defaults_must_be_true_or_false(self):
+        _write(self.settings.mods / "a", '{"name": "A", "set_defaults": true}')
+        _write(self.settings.mods / "b", '{"name": "B"}')
+        self.assertTrue(mods._load(self.settings.mods / "a").set_defaults)
+        self.assertFalse(mods._load(self.settings.mods / "b").set_defaults)
+        _write(self.settings.mods / "c", '{"name": "C", "set_defaults": "yes"}')
+        with self.assertRaises(mods.ManifestError):
+            mods._load(self.settings.mods / "c")
+
+    def test_keep_normals_flag_read(self):
+        _write(self.settings.mods / "a", '{"name": "A", "keep_normals": true}')
+        _write(self.settings.mods / "b", '{"name": "B"}')
+        self.assertTrue(mods._load(self.settings.mods / "a").keep_normals)
+        self.assertFalse(mods._load(self.settings.mods / "b").keep_normals)
+        _write(self.settings.mods / "c", '{"name": "C", "keep_normals": 1}')
+        with self.assertRaises(mods.ManifestError):
+            mods._load(self.settings.mods / "c")
+
     def test_ship_globs_resolve_inside_the_folder(self):
         folder = self.settings.mods / "shipper"
         _write(folder, json.dumps({"name": "Shipper", "ship": [
@@ -407,6 +426,117 @@ class LoadTests(unittest.TestCase):
                 with self.assertRaises(mods.ManifestError) as cm:
                     mods.load_all(self.settings)
                 self.assertIn("face", str(cm.exception))
+
+
+class MtsmFolders(unittest.TestCase):
+    """Mod folders made by the other manager: author, preview, part folders, kinds, always-off."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.settings = _settings(self.tmp)
+        self.settings.mods.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _make(self, folder: str, manifest: dict, *files: str) -> None:
+        root = self.settings.mods / folder
+        _write(root, json.dumps(manifest))
+        for rel in files:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(b"x")
+
+    def _only(self) -> mods.Mod:
+        loaded = mods.load_all(self.settings)
+        self.assertEqual(len(loaded), 1)
+        return loaded[0]
+
+    def test_mtsm_mod_reads_author_preview_and_parts(self):
+        self._make("glass", {"name": "Glass Bar", "author": "Someone", "version": "1.0", "description": "x",
+                             "workspace": "Scoreboards", "shared_id": "glass-bar"},
+                   "preview.png", "textures/NSW/UI/GAME/THEME1.TEX/esl.png", "rosters/a.json",
+                   "layouts/s.json", "code/x.patch")
+        m = self._only()
+        self.assertEqual(m.author, "Someone")
+        self.assertEqual(m.preview, m.folder / "preview.png")
+        self.assertEqual(m.textures, m.folder / "textures")
+        self.assertEqual(m.rosters, m.folder / "rosters")
+        self.assertEqual(m.layouts, m.folder / "layouts")
+        self.assertEqual(m.code, m.folder / "code")
+        self.assertEqual((m.workspace, m.shared_id), ("Scoreboards", "glass-bar"))
+
+    def test_manifest_key_points_a_part_elsewhere_inside_the_folder(self):
+        self._make("m", {"name": "M", "rosters": "my/rosters"}, "my/rosters/a.json")
+        self.assertEqual(self._only().rosters, self.settings.mods / "m" / "my/rosters")
+
+    def test_part_folder_outside_the_mod_is_refused(self):
+        self._make("m", {"name": "M", "layouts": "../elsewhere"})
+        with self.assertRaises(mods.ManifestError):
+            mods.load_all(self.settings)
+
+    def test_preview_falls_back_to_first_colour_png(self):
+        self._make("m", {"name": "M"}, "textures/a/jersey-normal.png", "textures/a/jersey-color.png")
+        self.assertEqual(self._only().preview.name, "jersey-color.png")
+
+    def test_no_preview_when_nothing_fits(self):
+        self._make("m", {"name": "M"}, "textures/a/jersey-normal.png")
+        self.assertIsNone(self._only().preview)
+
+    def test_underscore_folder_is_always_off(self):
+        self._make("_Old Look", {"name": "Old"})
+        self._make("Fresh", {"name": "Fresh"})
+        by_id = {m.id: m for m in mods.load_all(self.settings)}
+        self.assertTrue(by_id["_Old Look"].always_off)
+        self.assertFalse(by_id["Fresh"].always_off)
+
+    def test_kinds_from_contents(self):
+        self._make("m", {"name": "M", "patches": "p.patch"}, "p.patch",
+                   "romfs/NSW/UNIFORMS/AL/NYY/HOME/UNIFORM.TEX", "romfs/FRONTEND/STATS/PLAYERS.BIN")
+        self.assertEqual(mods.kinds(self._only()), ["Code", "Rosters", "Uniforms"])
+
+    def test_kinds_gameplay_and_other(self):
+        self._make("a", {"name": "A", "runtime": {"branch": "x"}})
+        self._make("b", {"name": "B"}, "romfs/CROSS/OTHER.BIN")
+        by_id = {m.id: m for m in mods.load_all(self.settings)}
+        self.assertEqual(mods.kinds(by_id["a"]), ["Gameplay"])
+        self.assertEqual(mods.kinds(by_id["b"]), ["Other"])
+
+    def test_kinds_from_texture_and_layout_folders(self):
+        self._make("m", {"name": "M"}, "textures/NSW/UI/GAME/THEME1.TEX/esl.png",
+                   "textures/NSW/STADIUMS/x.png", "layouts/s.json", "romfs/NSW/AUDIO/x.bin",
+                   "romfs/NSW/UI/FONTS/f.bin", "romfs/CROSS/LIVE/a.webp", "romfs/NSW/UI/ART/m.png",
+                   "romfs/NSW/OBJECTS/bat.bin")
+        self.assertEqual(mods.kinds(self._only()),
+                         ["Stadiums", "Scoreboards", "Bats & Gear", "Sounds", "Fonts", "Menus", "Card Art"])
+
+    def test_blocked_reason_names_unsupported_parts(self):
+        self._make("a", {"name": "A"}, "textures/x.png", "layouts/s.json")
+        self._make("b", {"name": "B"}, "code/x.patch")
+        self._make("c", {"name": "C"}, "romfs/CROSS/OTHER.BIN")
+        self._make("d", {"name": "D"}, "textures/x.png", "rosters/r.json", "layouts/s.json", "code/x.patch")
+        by_id = {m.id: m for m in mods.load_all(self.settings)}
+        self.assertEqual(mods.blocked_reason(by_id["a"]),   # textures (1b), rosters (1c), layout recipes (1d) go in
+                         "This mod has a screen layout file the manager can't read: layouts/s.json.")
+        self.assertIsNone(mods.blocked_reason(by_id["b"]))   # code mods go in since 2a
+        self.assertIsNone(mods.blocked_reason(by_id["c"]))
+        self.assertEqual(mods.blocked_reason(by_id["d"]),
+                         "This mod has a screen layout file the manager can't read: layouts/s.json.")
+        with mock.patch.object(mods, "SUPPORTED_LAYER_PARTS", {"textures", "rosters", "layouts"}):
+            self.assertEqual(mods.blocked_reason(by_id["b"]),   # a part a version can't put in still blocks
+                             "This mod has code mods, which a later version of the manager puts in the game.")
+
+    def test_old_manifests_unchanged(self):
+        self._make("old", {"name": "Old", "runtime": {"branch": "b"}, "patches": "p.patch",
+                           "card": "card.png", "features": "f.md", "files": {"installed_when": "x"}},
+                   "p.patch", "card.png", "f.md")
+        m = self._only()
+        self.assertEqual((m.author, m.preview, m.textures, m.rosters, m.layouts, m.code,
+                          m.workspace, m.shared_id), ("", None, None, None, None, None, None, None))
+        self.assertTrue(m.has_files)
+        self.assertFalse(m.always_off)
+        self.assertIsNone(mods.blocked_reason(m))
+        self.assertEqual(mods.kinds(m), ["Gameplay", "Code"])
 
 
 class ExpandTests(unittest.TestCase):

@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from app import config, releases, toolkit
+from app import config, releases, toolkit, transfer
 
 FASTBALL = "0.2.0+74a6525"
 # A status script for a mod's files step: "installed" while a marker file sits in the mod folder.
@@ -507,7 +508,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.records(), {"a": "2026.11.1", "b": "2026.11.1"})
         # Off and not installed: removed with its record.
         (folder / "marker").unlink()
-        releases.remove("a", self.settings, self.log)
+        with mock.patch.object(transfer, "to_recycle_bin", side_effect=shutil.rmtree) as bin_:
+            releases.remove("a", self.settings, self.log)
+        bin_.assert_called_once_with(folder)
         self.assertFalse(folder.exists())
         self.assertEqual(self.records(), {"b": "2026.11.1"})
         self.assertEqual(self.leftovers(), ["selection.json"])
@@ -524,7 +527,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.records(), {"a": "2026.11.1", "b": "2026.11.1"})
         config.write_json_atomic(self.settings.state / "journal.json", [
             {"step": ["uninstall", "a"], "status": "done", "output": ""}])
-        releases.remove("a", self.settings, self.log)
+        with mock.patch.object(transfer, "to_recycle_bin", side_effect=shutil.rmtree):
+            releases.remove("a", self.settings, self.log)
         self.assertFalse((self.settings.mods / "a").exists())
 
     def test_remove_refuses_a_mod_it_did_not_download(self):

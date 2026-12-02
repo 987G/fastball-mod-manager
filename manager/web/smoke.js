@@ -1,7 +1,8 @@
 // Window backdrop: drifting smoke cut to dots, after the Smoke Break theme. Soft blobs drift across a grey field; a fixed
 // 8x8 Bayer tile cuts the field to one bit, so dots stay on the grid and only the brightness under them moves. Lit dots
 // are teal; where the smoke is thickest they turn mint. One canvas pixel = one dot (CELL device px), scaled up crisp.
-// It moves only while the window has focus, so it costs nothing while the game is being played.
+// It moves only while the window has focus, so it costs nothing while the game is being played, and never while
+// animations are off (SETTINGS) or the system asks for less motion.
 (() => {
   "use strict";
   const canvas = document.querySelector(".smoke");
@@ -38,17 +39,20 @@
   const grid = document.createElement("canvas");
   const gctx = grid.getContext("2d", { willReadFrequently: true });
   const ctx = canvas.getContext("2d");
-  let W = 0, H = 0, out = null, timer = 0;
+  let W = 0, H = 0, D = 0, out = null, timer = 0;
   const t0 = performance.now() / 1000 - 37;   // start mid-drift, not at the layout's seams
 
   function size() {
     const dpr = window.devicePixelRatio || 1;
-    // the canvas's CSS box is its host's (style.css); only its pixel count follows the host, so a resize here can
-    // never change the layout and feed back into the observer
-    const w = Math.max(1, Math.round(host.clientWidth * dpr / CELL));
-    const h = Math.max(1, Math.round(host.clientHeight * dpr / CELL));
-    if (w === W && h === H) return false;
-    W = w; H = h;
+    // enough dots to cover the host, and a CSS box of exactly CELL device px per dot: stretched to the host's own
+    // width instead (2.0008 px a dot at 150 % scaling and an odd width), one column slipped and showed as a vertical
+    // seam. The box may run a dot past the host, which clips it (style.css), so it never changes the layout and can't
+    // feed back into the observer
+    const w = Math.max(1, Math.ceil(host.clientWidth * dpr / CELL));
+    const h = Math.max(1, Math.ceil(host.clientHeight * dpr / CELL));
+    if (w === W && h === H && dpr === D) return false;
+    W = w; H = h; D = dpr;
+    canvas.style.width = `${W * CELL / dpr}px`; canvas.style.height = `${H * CELL / dpr}px`;
     canvas.width = grid.width = W; canvas.height = grid.height = H;
     field.width = ember.width = Math.ceil(W / FIELD); field.height = ember.height = Math.ceil(H / FIELD);
     out = ctx.createImageData(W, H);
@@ -112,8 +116,12 @@
     ctx.putImageData(out, 0, 0);
   }
 
-  const showing = () => host.clientWidth > 0 && host.clientHeight > 0;
-  const live = () => showing() && !document.hidden && document.hasFocus() && !still.matches;
+  // SETTINGS > Plain background puts the class "plain" on the page: the smoke is hidden and not drawn at all
+  const showing = () => host.clientWidth > 0 && host.clientHeight > 0
+    && !document.documentElement.classList.contains("plain");
+  // SETTINGS > Animations off puts the class "still" on the page: the smoke stays where it is
+  const off = () => still.matches || document.documentElement.classList.contains("still");
+  const live = () => showing() && !document.hidden && document.hasFocus() && !off();
 
   function tick() {
     timer = 0;
@@ -127,6 +135,7 @@
   for (const ev of ["focus", "resize", "hashchange"]) window.addEventListener(ev, wake);
   document.addEventListener("visibilitychange", wake);
   still.addEventListener("change", wake);
+  window.addEventListener("motionchange", wake);
   new ResizeObserver(wake).observe(host);
   tick();
 })();

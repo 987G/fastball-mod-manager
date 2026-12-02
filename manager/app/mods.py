@@ -1,5 +1,6 @@
 """Mod manifests: MODS/<id>/mod.json -> Mod, and placeholder expansion."""
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -33,11 +34,66 @@ class Mod:
     needs: list[str] = field(default_factory=list)  # ids of mods that must be on whenever this one is
     folders: dict[str, Path] = field(default_factory=dict)  # name -> folder inside the mod folder (UI opens it)
     romfs: Path | None = None  # a game-file pack: replacement game files laid out as under <game>/game/romfs
+    author: str = ""              # who made it ("author")
+    preview: Path | None = None   # its picture: "preview", else preview.png, else a colour PNG under textures/
+    textures: Path | None = None  # texture files (textures/ or "textures"), laid out like the game's
+    rosters: Path | None = None   # roster files (rosters/ or "rosters")
+    layouts: Path | None = None   # screen layout files (layouts/ or "layouts")
+    code: Path | None = None      # code mod files (code/ or "code")
+    sounds: Path | None = None    # sounds put inside sound banks (sounds/ or "sounds"): <bank path>/<sound name>.wav
+    workspace: str | None = None  # the other manager's tab for it ("workspace")
+    shared_id: str | None = None  # the other manager's id for it ("shared_id")
+    touches: list[str] = field(default_factory=list)  # romfs paths its scripts or code change ("touches")
+    set_defaults: bool = False    # its own code sets start as their `set` line says ("set_defaults")
+    keep_normals: bool = False    # its jersey pictures leave the normal maps alone: no stitching fix ("keep_normals")
 
     @property
     def has_files(self) -> bool:
-        """Whether switching it on or off changes game files: file steps, or a game-file pack."""
-        return bool(self.files) or self.romfs is not None
+        """Whether switching it on or off changes game files: file steps, or game-file parts."""
+        return bool(self.files) or has_layer_parts(self)
+
+    @property
+    def always_off(self) -> bool:
+        """A folder whose name starts with "_" is never switched on."""
+        return self.folder.name.startswith("_")
+
+
+_JERSEYS: dict = {}   # textures folder -> (its folders' times, the answer)
+
+
+def has_jerseys(mod: Mod) -> bool:
+    """Whether the mod has a picture in a uniform pack: a PNG anywhere under a UNIFORM.TEX folder of its textures (the
+    packs layer.texture_parts gives it; subfolders count, as Play takes them), the pictures whose jersey stitching
+    Play takes out unless the mod says "keep_normals". Cached on the folders' change times."""
+    if mod.textures is None or not Path(mod.textures).is_dir():
+        return False
+    root = Path(mod.textures)
+    stamp, folders = [], []
+    for dirpath, dirnames, _files in os.walk(root):
+        dirnames.sort()
+        try:
+            stamp.append((dirpath, os.stat(dirpath).st_mtime_ns))
+        except OSError:
+            pass
+        if any(part.upper() == "UNIFORM.TEX" for part in Path(dirpath).relative_to(root).parts):
+            folders.append(dirpath)
+    key = str(root)
+    held = _JERSEYS.get(key)
+    if held is not None and held[0] == stamp:
+        return held[1]
+    found = any(name.lower().endswith(".png") for d in folders for name in os.listdir(d)
+                if os.path.isfile(os.path.join(d, name)))
+    _JERSEYS[key] = (stamp, found)
+    return found
+
+
+def has_layer_parts(mod: Mod) -> bool:
+    return any(p is not None for p in (mod.romfs, mod.textures, mod.rosters, mod.layouts, mod.sounds))
+
+
+def is_layer_mod(mod: Mod) -> bool:
+    """A mod whose game files the layer builds (game-file parts and no "files" steps)."""
+    return not mod.files and has_layer_parts(mod)
 
 
 ART_FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -240,6 +296,146 @@ def _romfs(folder: Path, data: dict) -> Path | None:
     return folder / value
 
 
+def _part_folder(folder: Path, data: dict, key: str) -> Path | None:
+    """A part folder (textures, rosters, layouts, code): the key may name one inside the mod folder,
+    else a folder of that name beside mod.json; None when there is none. A mod with "files", "runtime",
+    "server" or "patches" never picks a folder up by name (only game-file mods laid out like Mod the Show
+    Manager's do), so a script mod with a code/ folder beside it stays usable; a code folder is still picked
+    up beside a "patches" file (both hold code patch files)."""
+    if key not in data:
+        others = ("files", "runtime", "server") if key == "code" else ("files", "runtime", "server", "patches")
+        if any(k in data for k in others):
+            return None
+        path = folder / key
+        return path if path.is_dir() else None
+    value = data[key]
+    if not isinstance(value, str) or not value.strip():
+        raise ManifestError(f"mod {folder.name!r}: {key} must name a folder in the mod folder")
+    root = folder.resolve()
+    path = (root / value).resolve()
+    if not path.is_relative_to(root) or path == root:
+        raise ManifestError(f"mod {folder.name!r}: its {key} folder {value} is outside the mod folder")
+    if not path.is_dir():
+        raise ManifestError(f"mod {folder.name!r}: its {key} folder {path} is missing")
+    return folder / value
+
+
+NOT_COLOUR = ("normal", "emissive", "rough", "metal", "_mask")
+
+
+def _preview(folder: Path, data: dict, textures: Path | None) -> Path | None:
+    """"preview" names an image in the mod folder, else preview.png, else the first colour PNG
+    (no normal, emissive, rough, metal or mask map) under the textures folder."""
+    value = data.get("preview")
+    if value is not None:
+        if not isinstance(value, str) or not value.strip():
+            raise ManifestError(f"mod {folder.name!r}: preview must be an image file in the mod folder")
+        return _own_file(folder, value, "preview picture")
+    if (folder / "preview.png").is_file():
+        return folder / "preview.png"
+    if textures is not None:
+        for path in sorted(textures.rglob("*.png")):
+            if path.is_file() and not any(w in path.name.lower() for w in NOT_COLOUR):
+                return path
+    return None
+
+
+def _text(folder: Path, data: dict, key: str, default):
+    value = data.get(key, default)
+    if value is not None and not isinstance(value, str):
+        raise ManifestError(f"mod {folder.name!r}: {key} must be text")
+    return value
+
+
+KINDS = ["Gameplay", "Code", "Rosters", "Uniforms", "Stadiums", "Scoreboards", "Bats & Gear",
+         "Sounds", "Fonts", "Menus", "Card Art", "Other"]
+LAYER_PARTS = ("textures", "rosters", "layouts", "sounds")
+SUPPORTED_LAYER_PARTS: set[str] = {"textures", "rosters", "layouts", "code", "sounds"}  # parts this version of the manager can put in the game
+PART_WORDS = {"textures": "textures", "rosters": "roster files", "layouts": "screen layouts",
+              "code": "code mods", "sounds": "sounds for sound banks"}
+
+
+def _path_kind(rel: str) -> str:
+    """The kind of one game file, from its path under romfs or textures."""
+    up = rel.upper().replace("\\", "/")
+    for prefixes, kind in ((("FRONTEND/STATS/",), "Rosters"),
+                           (("NSW/UNIFORMS/", "FRONTEND/UNIFORMS/"), "Uniforms"),
+                           (("NSW/STADIUMS/",), "Stadiums"),
+                           (("NSW/UI/GAME/",), "Scoreboards"),
+                           (("NSW/OBJECTS/", "NSW/CHARACTERS/", "FRONTEND/EQUIPMENT/"), "Bats & Gear"),
+                           (("NSW/AUDIO/",), "Sounds")):
+        if up.startswith(prefixes):
+            return kind
+    if "FONTS" in up:
+        return "Fonts"
+    if up.startswith("NSW/UI/ART/") or "CREATEUNIFORM" in up:
+        return "Menus"
+    if up.startswith("CROSS/LIVE/"):
+        return "Card Art"
+    return "Other"
+
+
+def kinds(mod: Mod) -> list[str]:
+    """What a mod changes, as tab names, in KINDS order."""
+    found = set()
+    if mod.runtime or mod.server or mod.files:
+        found.add("Gameplay")
+    if mod.patches is not None or mod.code is not None or (mod.folder / "patches").exists():
+        found.add("Code")
+    for root in (mod.romfs, mod.textures):
+        if root is not None:
+            found.update(_path_kind(p.relative_to(root).as_posix())
+                         for p in root.rglob("*") if p.is_file())
+    if mod.rosters is not None:
+        found.add("Rosters")
+    if mod.layouts is not None:
+        found.add("Scoreboards")
+    if mod.sounds is not None:
+        found.add("Sounds")
+    return [k for k in KINDS if k in found]
+
+
+def blocked_reason(mod: Mod) -> str | None:
+    """Why the mod cannot be switched on in this version, or None. Layout recipes are looked into (only
+    their JSON): an entry the manager can't carry out blocks the mod (layouts.recipe.blocked)."""
+    words = [PART_WORDS[p] for p in ("textures", "rosters", "layouts", "code", "sounds")
+             if getattr(mod, p) is not None and p not in SUPPORTED_LAYER_PARTS]
+    if not words:
+        if mod.layouts is not None and "layouts" in SUPPORTED_LAYER_PARTS:
+            from .layouts import recipe
+            try:
+                return recipe.blocked(mod.layouts)
+            except OSError:   # the folder can't be listed (permissions, a drive gone)
+                return "The manager can't open this mod's layouts folder; check that it is still there and not locked."
+        return None
+    text = words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+    return f"This mod has {text}, which a later version of the manager puts in the game."
+
+
+def unavailable_reason(mod: Mod) -> str | None:
+    """Why the mod cannot be switched on (blocked parts, or a folder starting with "_"), or None."""
+    if mod.always_off:
+        return (f"{mod.name} is in a folder whose name starts with \"_\", so it is never "
+                "switched on. Rename the folder to use it.")
+    return blocked_reason(mod)
+
+
+def _touches(folder: Path, value) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ManifestError(f"mod {folder.name!r}: touches must be a list of game file paths")
+    return [v.strip() for v in value]
+
+
+def _flag(folder: Path, data: dict, key: str) -> bool:
+    """A true/false manifest key (absent: false)."""
+    value = data.get(key, False)
+    if not isinstance(value, bool):
+        raise ManifestError(f"mod {folder.name!r}: {key} must be true or false")
+    return value
+
+
 def _load(folder: Path) -> Mod:
     path = folder / "mod.json"
     try:
@@ -264,6 +460,7 @@ def _load(folder: Path) -> Mod:
             version = clean_version(data["version"])
         except ValueError as e:
             raise ManifestError(f"mod {folder.name!r}: {path}: {e}") from None
+    textures = _part_folder(folder, data, "textures")
     return Mod(id=folder.name, name=name, description=data.get("description", ""),
                folder=folder, art=data.get("art", ""), files=data.get("files"),
                runtime=data.get("runtime"), server=data.get("server"),
@@ -272,7 +469,16 @@ def _load(folder: Path) -> Mod:
                features=_features(folder, data.get("features")),
                card_text=_card_text(folder, data.get("card")), ship=_ship(folder, data.get("ship")),
                version=version, needs=_needs(folder, data.get("needs")),
-               folders=_folders(folder, data.get("folders")), romfs=_romfs(folder, data))
+               folders=_folders(folder, data.get("folders")), romfs=_romfs(folder, data),
+               author=_text(folder, data, "author", "") or "", preview=_preview(folder, data, textures),
+               textures=textures, rosters=_part_folder(folder, data, "rosters"),
+               layouts=_part_folder(folder, data, "layouts"), code=_part_folder(folder, data, "code"),
+               sounds=_part_folder(folder, data, "sounds"),
+               workspace=_text(folder, data, "workspace", None),
+               shared_id=_text(folder, data, "shared_id", None),
+               touches=_touches(folder, data.get("touches")),
+               set_defaults=_flag(folder, data, "set_defaults"),
+               keep_normals=_flag(folder, data, "keep_normals"))
 
 
 def load_all(settings: Settings) -> list[Mod]:

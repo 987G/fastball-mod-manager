@@ -1,6 +1,7 @@
 """Small UI actions: back up the profile Play would use, open a known folder in Explorer."""
 import os
 import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -43,7 +44,7 @@ def folder_for(what, settings: Settings, mod_folders: dict[str, Path], profile: 
     `named` maps "<mod id>:<name>" to a folder a mod's manifest lists under "folders"."""
     if not isinstance(what, str):
         raise ActionError('expected {"what": "profile" | "mods" | "mod:<id>" | "mod:<id>:<name>"'
-                          ' | "logs" | "build"}')
+                          ' | "logs" | "build" | "backups"}')
     if what == "profile":
         return Path(profile)
     if what == "mods":
@@ -54,6 +55,8 @@ def folder_for(what, settings: Settings, mod_folders: dict[str, Path], profile: 
         return logs
     if what == "build":
         return Path(settings.build_out)
+    if what == "backups":   # the game's originals the manager keeps while mods change them
+        return Path(settings.game) / "mod-backups"
     if what.startswith("mod:") and what[4:] in mod_folders:
         return Path(mod_folders[what[4:]])
     if what.startswith("mod:") and what[4:] in (named or {}):
@@ -71,6 +74,32 @@ def open_folder(path: Path) -> None:
     if not Path(path).is_dir():
         raise ActionError(f"{path} does not exist yet.", 404)
     os.startfile(str(path))
+
+
+def show_file(path: Path) -> None:
+    """Open Explorer at the folder holding `path`, with the file picked (best effort: nothing on failure)."""
+    try:
+        subprocess.Popen(f'explorer /select,"{Path(path)}"', creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        pass
+
+
+def open_file(path: Path) -> None:
+    """Open a file in the program Windows has for it (the manager's log in a text editor)."""
+    if not Path(path).is_file():
+        raise ActionError(f"{path} does not exist yet.", 404)
+    os.startfile(str(path))
+
+
+def note(settings: Settings, text: str) -> None:
+    """A line in the manager's log (best effort)."""
+    try:
+        logs = Path(settings.state) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with open(logs / "manager.log", "a", encoding="utf-8") as f:
+            f.write(f"[manager {datetime.now():%Y-%m-%d %H:%M:%S}] {text}\n")
+    except OSError:
+        pass
 
 
 def open_page(url: str) -> None:

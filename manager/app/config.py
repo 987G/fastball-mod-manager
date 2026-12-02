@@ -9,6 +9,7 @@ from pathlib import Path
 
 MANAGER = Path(__file__).resolve().parent.parent
 GAME = Path(r"C:\Games\MLB The Show 26")
+PROJECT_REPO = "987G/fastball-mod-manager"   # the public repo: releases, shared mods, issues
 
 
 @dataclass
@@ -29,12 +30,18 @@ class Settings:
     packages_port: int = 10010
     profile_override: Path | None = None
     always_combined_exe: bool = False
+    text_size: str = "normal"  # the page's text size: small, normal, large or xlarge
+    animations: bool = True    # off: the page's animations and the moving smoke stop
+    plain_background: bool = False  # on: a plain dark background, no smoke, dots, pattern or streaks
+    vgmstream: Path | None = None  # vgmstream-cli.exe or its folder (SOUNDS: ATRAC9 and banks); default tools/vgmstream
 
 
 _INT_KEYS = {"port", "packages_port"}
-_BOOL_KEYS = {"always_combined_exe"}
+_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background"}
 _TEXT_KEYS = {"release_source"}
+_CHOICE_KEYS = {"text_size": ("small", "normal", "large", "xlarge")}
 _OPTIONAL_PATH_KEYS = {"theshow", "recomp", "setup", "build_wt", "profile_override"}
+_OPTIONAL_PATH_KEYS |= {"vgmstream"}
 
 
 def mode(settings: Settings) -> str:
@@ -139,6 +146,92 @@ def with_found_game(settings: Settings, path: Path, found=LOOK) -> Settings:
     return settings
 
 
+def home_folders() -> list[Path]:
+    """Where a player usually unzips a download (tests answer none)."""
+    home = Path.home()
+    return [home / "Downloads", home / "Desktop", home / "Documents", home]
+
+
+def setup_bases(settings: Settings) -> list[Path]:
+    """Folders that may hold the Fastball setup folder, as itself or one level down: beside the manager, beside
+    the game, the usual download places, and each fixed drive's top and Games folder."""
+    bases = [MANAGER.parent, Path(settings.game).parent, *home_folders()]
+    for letter in fixed_drives():
+        bases += [Path(f"{letter}:\\"), Path(f"{letter}:\\Games")]
+    return bases
+
+
+def is_setup_folder(path) -> bool:
+    """Whether `path` is a Fastball setup folder (it has recomp/gen.py, tools/build.py and python/python.exe)."""
+    try:
+        path = Path(path)
+        return all((path / rel).is_file() for rel in ("recomp/gen.py", "tools/build.py", "python/python.exe"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _setup_rank(path: Path, game: Path) -> tuple:
+    """Sort key: the setup that installed this game first, then the newest version."""
+    try:
+        dest = json.loads((path / "launcher.json").read_text(encoding="utf-8")).get("dest")
+        installed_here = isinstance(dest, str) and os.path.normcase(os.path.abspath(dest)) == \
+            os.path.normcase(os.path.abspath(game))
+    except (OSError, ValueError, AttributeError):
+        installed_here = False
+    try:
+        version = (path / "VERSION").read_text(encoding="utf-8").strip().split("+")[0]
+        numbers = tuple(int(p) for p in version.split("."))
+    except (OSError, ValueError):
+        numbers = ()
+    return (installed_here, numbers)
+
+
+def find_setup(settings: Settings) -> Path | None:
+    """The Fastball setup folder in the usual places (setup_bases: a folder there, or one whose name has "mlbts"
+    or "fastball" in it one level down): the one that installed this game, else the newest. Never raises."""
+    found = []
+    try:
+        for base in setup_bases(settings):
+            try:
+                if not base.is_dir():
+                    continue
+                if is_setup_folder(base):
+                    found.append(base)
+                for child in base.iterdir():
+                    name = child.name.casefold()
+                    if ("mlbts" in name or "fastball" in name) and child.is_dir() and is_setup_folder(child):
+                        found.append(child)
+            except OSError:
+                continue
+        if not found:
+            return None
+        return max(dict.fromkeys(found), key=lambda p: _setup_rank(p, Path(settings.game)))
+    except Exception:
+        return None
+
+
+def with_found_setup(settings: Settings, path: Path) -> Settings:
+    """`settings` with Setup folder set to the one find_setup finds (saved to `path`, one log line) when it is
+    unset or names no setup folder on a drive that is there. A working Setup folder is never changed."""
+    if settings.setup is not None:
+        if is_setup_folder(settings.setup):
+            return settings
+        anchor = Path(settings.setup).anchor
+        if anchor and not Path(anchor).exists():
+            return settings
+    found = find_setup(settings)
+    if found is None:
+        return settings
+    settings = replace(settings, setup=found)
+    try:
+        save(settings, path)
+    except OSError as err:
+        _warn(path, f"Setup folder: found Fastball's setup at {found} but could not save it ({err})")
+        return settings
+    _warn(path, f"Setup folder: found Fastball's setup at {found}")
+    return settings
+
+
 def check_value(key: str, value):
     """`value` as setting `key` holds it (a path string becomes a Path); ValueError
     with a message naming the key if it is unknown or not a valid value."""
@@ -156,6 +249,10 @@ def check_value(key: str, value):
         if not isinstance(value, str):
             raise ValueError(f"{key} must be text")
         return value.strip()
+    if key in _CHOICE_KEYS:
+        if value not in _CHOICE_KEYS[key]:
+            raise ValueError(f"{key} must be one of {', '.join(_CHOICE_KEYS[key])}")
+        return value
     if key in _OPTIONAL_PATH_KEYS and value is None:
         return None
     if isinstance(value, str) and value.strip():
@@ -165,6 +262,20 @@ def check_value(key: str, value):
 
 REPLACE_TRIES = 5  # os.replace fails on Windows while another handle has the target open
 REPLACE_WAIT = 0.02  # seconds between tries
+
+
+def remove_file(path) -> None:
+    """Deletes a file (none there is fine); while another reader briefly has it open (Windows), it tries again a
+    few times before the error is raised, as write_json_atomic does."""
+    import time
+    for attempt in range(20):
+        try:
+            Path(path).unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
 
 
 def write_json_atomic(path: Path, data) -> None:

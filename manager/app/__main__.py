@@ -1,5 +1,6 @@
-"""python -m app: serve the manager on 127.0.0.1 and show it in an Edge app window
-(the default browser when Edge is missing or will not start).
+"""python -m app: serve the manager on 127.0.0.1 and show it in the default browser: in an app window of its
+own when that browser is built on Chromium (Chrome, Edge, Brave, ...), else in a normal tab (Firefox and
+others). When the default can't be read, Edge's app window, then a tab.
 
 Stays up while that window is open, and after it closes until a running Play ends;
 in the default browser it stays up until QUIT MANAGER. The mod servers a Play started
@@ -17,7 +18,7 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-from . import config, launcher, releases, server
+from . import builtin, config, launcher, releases, selfupdate, server
 
 EDGE = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
 SETTINGS = config.MANAGER / "state" / "settings.json"
@@ -58,21 +59,118 @@ def message_box(text: str) -> None:
         pass
 
 
-def open_window(settings: config.Settings, url: str) -> subprocess.Popen | None:
-    """The Edge app window (its process), or None when the page was opened in the
-    default browser instead: Edge is missing or will not start."""
-    if not EDGE.is_file():
+USER_CHOICE = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"
+# browsers built on Chromium: they all take --app (a window of its own) and --user-data-dir; exe name -> its name
+CHROMIUM = {"chrome.exe": "Chrome", "msedge.exe": "Edge", "brave.exe": "Brave", "vivaldi.exe": "Vivaldi",
+            "opera.exe": "Opera", "chromium.exe": "Chromium", "thorium.exe": "Thorium", "yandex.exe": "Yandex"}
+
+
+def _exe_of(command: str) -> Path | None:
+    """The program of an open command ('"C:\\...\\chrome.exe" --single-argument %1'), or None. %VARS% in it are
+    expanded (an open command may be REG_EXPAND_SZ: "%LOCALAPPDATA%\\...\\vivaldi.exe")."""
+    command = os.path.expandvars(command.strip())
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        return Path(command[1:end]) if end > 1 else None
+    low = command.lower()
+    at = low.find(".exe")
+    return Path(command[:at + 4]) if at > 0 else None
+
+
+def default_browser() -> Path | None:
+    """The program Windows opens web links with (the user's http choice, then its open command), or None when it
+    can't be read (no choice made, a registry error, not Windows)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, USER_CHOICE) as key:
+            prog_id = winreg.QueryValueEx(key, "ProgId")[0]
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command") as key:
+            command = winreg.QueryValueEx(key, "")[0]
+    except (ImportError, OSError, TypeError, ValueError):
+        return None
+    return _exe_of(command) if isinstance(command, str) else None
+
+
+def chromium_name(exe: Path) -> str | None:
+    """"Chrome", "Edge", ... for a Chromium-based browser's program; None for any other (Firefox, unknown).
+    Opera starts from launcher.exe in its own folder."""
+    name = exe.name.lower()
+    if name == "launcher.exe" and "opera" in str(exe).lower():
+        return "Opera"
+    return CHROMIUM.get(name)
+
+
+def window_browser(settings: config.Settings) -> tuple[Path, str] | None:
+    """(program, name) of the browser whose app window shows the manager: the default browser when it is built on
+    Chromium; nothing (a normal tab in the default browser) when the default is another browser such as Firefox;
+    Edge when the default can't be read."""
+    default = default_browser()
+    if default is None:
+        note(settings, "The default browser can't be read; trying Edge.")
+        if EDGE.is_file():
+            return EDGE, "Edge"
         note(settings, f"Edge not found at {EDGE}.")
-    else:
-        argv = [str(EDGE), f"--app={url}", "--user-data-dir=" + str(Path(settings.state) / "edge"),
-                "--window-size=1600,900"]
+        return None
+    name = chromium_name(default)
+    if name is None:
+        note(settings, f"The default browser ({default.name}) has no app window; opening a tab in it.")
+        return None
+    if name == "Opera" and default.name.lower() == "launcher.exe":
+        default = opera_exe(default) or default   # the launcher hands off and exits: wait on opera.exe itself
+    if not default.is_file():
+        note(settings, f"The default browser {name} is not at {default}.")
+        return None
+    return default, name
+
+
+def _version_key(name: str) -> tuple:
+    return tuple(int(p) if p.isdigit() else -1 for p in name.split("."))
+
+
+def opera_exe(launcher: Path) -> Path | None:
+    """opera.exe of the newest version folder beside Opera's launcher.exe (<Opera>\\<version>\\opera.exe), or None.
+    The launcher starts it and exits at once, so the manager could not tell when the window closes."""
+    try:
+        found = [d / "opera.exe" for d in launcher.parent.iterdir() if d.is_dir() and (d / "opera.exe").is_file()]
+    except OSError:
+        return None
+    return max(found, key=lambda p: _version_key(p.parent.name)) if found else None
+
+
+# flags so a new profile opens straight to the page: no welcome, sign-in or "make me your default" screens
+FRESH_PROFILE_FLAGS = ("--no-first-run", "--no-default-browser-check", "--disable-sync",
+                       "--disable-features=SigninInterceptBubble,ChromeWhatsNewUI")
+
+
+def profile_folder(exe: Path, name: str) -> str:
+    """The state folder name of a browser's own profile: "edge", "chrome", ... and one per channel ("edge-beta",
+    "chrome-sxs": a newer channel upgrades a profile the stable one then refuses). The channel is read from the
+    install folder (...\\Edge Beta\\Application\\msedge.exe)."""
+    base = name.lower()
+    if exe.parent.name.lower() == "application":
+        words = exe.parent.parent.name.split()
+        if len(words) > 1:
+            return base + "-" + "-".join(w.lower() for w in words[1:])
+    return base
+
+
+def open_window(settings: config.Settings, url: str) -> subprocess.Popen | None:
+    """The browser's app window (its process): the default browser's when it is built on Chromium (Chrome, Edge,
+    Brave, ...), Edge's when the default can't be read; None when the page was opened in a normal tab of the
+    default browser instead (Firefox and others, or that window will not start)."""
+    pick = window_browser(settings)
+    if pick is not None:
+        exe, name = pick
+        profile = profile_folder(exe, name)   # stable Edge keeps the folder it always had ("edge")
+        argv = [str(exe), f"--app={url}", "--user-data-dir=" + str(Path(settings.state) / profile),
+                "--window-size=1600,900", *FRESH_PROFILE_FLAGS]
         try:
-            edge = subprocess.Popen(argv)
+            window = subprocess.Popen(argv)
         except OSError as err:
-            note(settings, f"Cannot start Edge ({err}).")
+            note(settings, f"Cannot start {name} ({err}).")
         else:
-            note(settings, f"Opened {url} in an Edge window.")
-            return edge
+            note(settings, f"Opened {url} in a {name} window.")
+            return window
     try:
         opened = webbrowser.open(url)
     except webbrowser.Error as err:
@@ -142,7 +240,7 @@ def wait_for_exit(app: server.App, edge: subprocess.Popen | None, launched: floa
         if edge is None or edge.poll() is None:
             continue
         if time.monotonic() - launched < HANDOFF_SECONDS:
-            note(app.settings, "Edge handed the window to one already open; serving until "
+            note(app.settings, "The browser handed the window to one already open; serving until "
                                "Quit.")
             edge = None
             continue
@@ -166,7 +264,7 @@ def recover(app: server.App) -> None:
 
 def main(serving: threading.Event | None = None) -> int:
     """Serve and show the manager; `serving` is set once the page is served."""
-    settings = config.load(SETTINGS)
+    settings = config.with_found_setup(config.load(SETTINGS), SETTINGS)
     url = f"http://127.0.0.1:{settings.port}/"
     app = server.App(settings, SETTINGS)
     try:
@@ -187,7 +285,11 @@ def main(serving: threading.Event | None = None) -> int:
                     f"{{\"port\": {other}}}) and start it again.")
         return 1
     rotate_log(settings)  # only the instance that serves: a second one just shows the window
+    updated = selfupdate.recover(settings, lambda line: note(settings, line))
     recover(app)
+    builtin.ensure(settings)  # Music+ comes with the manager (off), once the swaps above are settled
+    if updated and app.session.status == "idle":
+        app.session.set("error" if updated.startswith(selfupdate.UNDO_FAILED) else "idle", updated)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     note(settings, f"Serving {url}")
     if serving is not None:

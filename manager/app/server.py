@@ -2,17 +2,26 @@
 import json
 import os
 import re
+import shutil
 import socket
+import tempfile
 import threading
 import time
+import uuid
 from dataclasses import fields, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import actions, applier, builder, config, launcher, mods, packs, procs, profiles, releases
+from . import (actions, applier, builder, codemods, config, display, gamecard, lastgame, launcher, layer, library,
+               mods, mtsm, packs, patchsets, procs, profiles, releases, rosters, selfupdate, share, shared,
+               transfer)
 from . import features as feature_list
+from . import musicapi   # the MUSIC+ tab: every /api/music/ request
+from . import createapi   # GAME FILES and TEXTURES screens: every /api/create/ request
+from . import samples     # SAMPLE MODS: /api/samples, /api/samples/make
+from . import plainchanges   # SHOW CHANGES in plain words
 from .config import Settings
 
 HOST = "127.0.0.1"
@@ -46,10 +55,24 @@ BUSY_WORDS = {"applying": "mod files are being installed", "building": "the game
               "starting": "the game is starting", "running": "the game is running",
               "downloading": "mods are being downloaded", "removing": "a mod is being removed"}
 MAX_BODY = 64 * 1024
+MAX_CODE_BODY = 4 * codemods.MAX_PATCH_BYTES   # POST /api/code/add carries a patch file's text (JSON-escaped)
+MAX_UPLOAD = 1 << 30  # bytes in one uploaded zip
+UPLOAD_CHUNK = 1 << 20
+UPLOAD_KEEP = 86400.0  # seconds an unused upload stays in state/uploads
+UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
+NAME_MAX = 60  # characters in a mod's name or author
+ILLEGAL_IN_FOLDER = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10))}
 DRAIN_TIMEOUT = 5.0  # seconds to wait for a refused request's body
 GAMES_TTL = 2.0
 NEWER_EVERY = 3600.0  # seconds: the check for a newer release on GitHub runs at most this often
 NEWER_RETRY = 300.0  # seconds: how soon it may run again after a check that failed (offline)
+SHARED_TTL = 600.0  # seconds the lists of shared mods are kept before GET MODS fetches them again
+SAVE_ZIP_LOCK = threading.Lock()   # SAVE AS ZIP: one at a time (state/exports/<id>.zip is shared)
+
+
+GUIDES = (config.MANAGER / "guides", config.MANAGER / "docs" / "public" / "guides")
 
 
 class BadRequest(Exception):
@@ -138,11 +161,14 @@ class _Stopped(Exception):
     rest goes to the log."""
 
 
-PLAIN_ERRORS = (releases.ReleaseError, applier.GameRunning, applier.StepFailed, _Stopped)
-
-
 class SelectionError(Exception):
     """selection.json exists but cannot be read: every mod counts as off, Play is refused."""
+
+
+# errors whose first line is already a plain sentence for the player (no class name in front)
+PLAIN_ERRORS = (releases.ReleaseError, applier.GameRunning, applier.StepFailed, _Stopped,
+                SelectionError, launcher.PlayStopped, layer.LayerError, transfer.TransferError,
+                mtsm.MtsmError, codemods.CodeModError)
 
 
 class App:
@@ -160,11 +186,19 @@ class App:
         self._refreshes = 0  # installed-status refreshes started
         self._shown = 0  # the refresh whose answers are cached
         self._games: tuple[float, list] = (0.0, [])
+        self._kinds: dict[str, list[str]] = {}  # mod id -> what it changes (a walk of its folders)
+        self._wins: dict[str, dict[str, int]] = {}  # winner id -> {loser name: files it wins}
+        self._mtsm: dict | None = None  # what Mod the Show Manager left in the game folder
         self._newer: dict | None = None  # the last check's newer release (/api/state)
         self._newer_at: float | None = None  # when that check started (time.monotonic)
         self._newer_wait = NEWER_EVERY  # seconds before the next check: NEWER_RETRY after a failure
         self.httpd: ThreadingHTTPServer | None = None  # set by make_server
         self.quit = threading.Event()  # set by POST /api/quit; main() then exits
+        self._shared: tuple[float, list] | None = None  # (when, the lists of shared mods)
+        self._shared_lock = threading.Lock()   # one fetch of the lists at a time
+        self._adding = threading.Lock()        # one shared mod added at a time
+        self.net_opener = None                 # tests: stands in for the network (shared.py's opener)
+        self._clean_uploads()
 
     # selection -------------------------------------------------------------
     def _selection_path(self) -> Path:
@@ -201,8 +235,12 @@ class App:
                 or type(body.get("on")) is not bool:
             raise BadRequest('expected {"id": str, "on": bool}')
         all_mods = mods.load_all(self.settings)
-        if body["id"] not in {m.id for m in all_mods}:
+        chosen_mod = next((m for m in all_mods if m.id == body["id"]), None)
+        if chosen_mod is None:
             raise BadRequest(f"unknown mod {body['id']!r}")
+        reason = mods.unavailable_reason(chosen_mod) if body["on"] else None
+        if reason:
+            raise BadRequest(reason)
         with self._lock:
             chosen = set(self._selected_or_none(all_mods))  # a broken file starts from none
             (chosen.add if body["on"] else chosen.discard)(body["id"])
@@ -225,15 +263,23 @@ class App:
         no_game = config.game_problem(self.settings) is not None  # nothing to check against
         profile = self._current_profile(all_mods)  # a mod's status may depend on it
         selected = set(self._selected_or_none(all_mods))
+        kinds = {m.id: mods.kinds(m) for m in all_mods}
+        wins = {} if no_game else self._wins_over(all_mods, selected)
+        found = None if no_game else self._mtsm_summary()
         for mod in all_mods:
             if not mod.has_files or no_game:
                 result[mod.id] = None
                 continue
             try:
-                result[mod.id] = applier.is_installed(mod, self.settings, profile)
+                if mods.is_layer_mod(mod):   # its state depends on the selection and the library order
+                    result[mod.id] = applier.layer_status(mod, self.settings, selected, all_mods)
+                else:
+                    result[mod.id] = applier.is_installed(mod, self.settings, profile)
             except applier.PackNote as note:  # a pack part-way: the next Play finishes it
                 result[mod.id] = None
-                if note.kind != "missing":
+                if note.kind == "stale":  # a layout recipe that no longer fits: Play refuses it
+                    errors[mod.id] = str(note)
+                elif note.kind != "missing":
                     notes[mod.id] = note.kind
                 elif mod.id in selected:  # it gained a file the game lacks: Play refuses to switch it on
                     errors[mod.id] = str(note)
@@ -246,6 +292,7 @@ class App:
             if generation > self._shown:
                 self._shown = generation
                 self._installed, self._status_errors, self._status_notes = result, errors, notes
+                self._kinds, self._wins, self._mtsm = kinds, wins, found
 
     def refresh_in_background(self) -> None:
         threading.Thread(target=self.refresh_installed, daemon=True).start()
@@ -309,7 +356,8 @@ class App:
         out = {"session": {"status": session["status"], "message": session["message"],
                            "last_line": session["log"][-1] if session["log"] else None},
                "games_running": self._games_running(), "mode": config.mode(self.settings),
-               "newer_release": self._newer, "game_problem": config.game_problem(self.settings)}
+               "newer_release": self._newer, "game_problem": config.game_problem(self.settings),
+               "update": {"cannot": selfupdate.can_update(self.settings), "ready": selfupdate.ready(self.settings)}}
         block, beside = launcher.play_gate(out["games_running"], self.settings)
         out["play_block"] = config.NO_GAME_PLAY if out["game_problem"] else block
         out["play_note"] = launcher.play_note(beside)
@@ -326,29 +374,53 @@ class App:
         redo = (set() if session["status"] in launcher.BUSY else
                 {mod_id for _, mod_id in applier.pending_from_journal(self.settings)})
         names = {m.id: m.name for m in all_mods}
+        place = {m.id: i for i, m in enumerate(library.ordered(all_mods, self.settings))}
+        try:
+            downloaded = set(releases.installed(self.settings))
+        except releases.ReleaseError:
+            downloaded = {m.id for m in all_mods}   # unreadable list: /api/mods/info refuses every mod
+        dev = config.mode(self.settings) == "dev"
+        on_now = {m.id: m.id in selected and not mods.unavailable_reason(m) for m in all_mods}
+        from . import rostereditor   # a mod that brings whole roster files: what the ROSTERS screen does with it
+        saving = rostereditor.saving_to(self.settings)
         out["mods"] = [{"id": m.id, "name": m.name, "description": m.description, "art": m.art,
-                        "on": m.id in selected, "installed": self._installed.get(m.id),
+                        "on": on_now[m.id],
+                        "editable": m.id not in downloaded and not (dev and bool(m.runtime)),
+                        "installed": self._installed.get(m.id),
                         "status_error": self._status_errors.get(m.id),
                         "status_note": self._status_notes.get(m.id),
-                        "redo": m.has_files and m.id in redo,
+                        "redo": m.has_files and not mods.is_layer_mod(m) and m.id in redo,
                         "has_files": m.has_files, "has_runtime": bool(m.runtime),
                         "branch": (m.runtime or {}).get("branch") or None,
                         "has_server": bool(m.server), "own_profile": m.profile == "own",
-                        "has_patches": bool(m.patches), "art_url": art_url(m),
+                        "has_patches": bool(m.patches), "has_code": m.code is not None,
+                        "art_url": art_url(m),
                         "card_url": f"/modcard/{_url_id(m.id)}" if m.card else None,
                         "card_text": m.card_text, "features": m.features, "version": m.version,
                         "needs": [{"id": n, "name": names.get(n, n), "on": n in selected}
                                   for n in m.needs],
-                        "folders": list(m.folders)}
+                        "folders": list(m.folders), "author": m.author,
+                        "jerseys": mods.has_jerseys(m), "keep_normals": m.keep_normals,
+                        "kinds": self._kinds_of(m), "preview": m.preview is not None,
+                        "blocked": mods.blocked_reason(m), "always_off": m.always_off,
+                        "roster_note": rostereditor.roster_note(m, on_now[m.id], saving),
+                        "position": place[m.id], "wins_over": self._wins.get(m.id, {}),
+                        "pending": self._pending(m, on_now[m.id], m.id in redo)}
                        for m in all_mods]
+        out["pending_changes"] = sum(m["pending"] for m in out["mods"])
+        out["mtsm"] = self._mtsm
         out["selected"] = selected
-        out["play_block"] = (out["play_block"] or launcher.missing_needs(set(selected), all_mods)
-                             or packs.clash(set(selected), all_mods))
         try:
             out["build"] = builder.state(self.settings)
         except builder.BuildFailed as err:
             out["build"] = {"error": str(err)}
+        cant_run = set((out["build"] or {}).get("code_cant_run") or ())   # only code mods, none can run here
+        for m in out["mods"]:
+            m["code_cant_run"] = m["id"] in cant_run
+        out["play_block"] = (out["play_block"] or launcher.missing_needs(set(selected), all_mods, cant_run)
+                             or launcher.layer_block(set(selected), all_mods, self.settings))
         out["profile"] = str(profiles.for_selection(set(selected), all_mods, self.settings))
+        out["game_card"] = gamecard.card(self.settings, set(selected), all_mods, self._installed)
         return out
 
     def play(self) -> tuple[int, dict]:
@@ -509,31 +581,59 @@ class App:
         records, release = releases.installed(settings), index["release"]
         all_mods = mods.load_all(settings)
         pending = {mod_id for _, mod_id in applier.pending_from_journal(settings)}
-        steps, names = [], {}
+        steps, names, layer_ids = [], {}, set()
         for mod in all_mods:
             if not mod.has_files or records.get(mod.id) in (None, release):
                 continue
-            if mod.id not in pending and not self._files_in_game(mod, settings, "updated"):
+            layered = mods.is_layer_mod(mod)
+            if (layered or mod.id not in pending) and not self._files_in_game(
+                    mod, settings, "updated", all_mods):
                 continue
-            steps.append(("uninstall", mod.id))
+            if layered:   # game-file mods come out together, in one layer sync
+                layer_ids.add(mod.id)
+            else:
+                steps.append(("uninstall", mod.id))
             names[mod.id] = mod.name
+        keep = None
+        if layer_ids:
+            steps.append(applier.SYNC)
+            keep = self._layer_keep(layer_ids, all_mods, settings, "Nothing was downloaded.")
         if not steps:
             return
         log(f"Taking the old files of {_and(list(names.values()))} out of the game before "
             "the update ...")
         try:
-            applier.apply(steps, all_mods, settings, log)
+            applier.apply(steps, all_mods, settings, log, selected=keep)
         except applier.StepFailed as err:
-            raise _Stopped(f"Updating {names.get(err.mod_id, err.mod_id)} stopped: taking its "
+            who = (_and([names[i] for i in names if i in layer_ids]) if err.mod_id == "layer"
+                   else names.get(err.mod_id, err.mod_id))
+            raise _Stopped(f"Updating {who} stopped: taking its "
                            "old files out of the game failed, so nothing was downloaded.\n"
                            f"{err}") from None
         except applier.GameRunning as err:
             raise _Stopped(f"Updating {_and(list(names.values()))} needs the game closed, so "
                            f"nothing was downloaded: {err}.") from None
 
-    @staticmethod
-    def _files_in_game(mod, settings: Settings, what: str) -> bool:
+    def _layer_keep(self, out_ids: set[str], all_mods: list, settings: Settings, nothing: str) -> set[str]:
+        """The game-file mods that stay in the game when `out_ids` come out: the ones the layer
+        record lists now (not the selection: a switch not yet played stays unplayed), in library
+        order, that still exist and can be used. _Stopped, with nothing changed, when Play's own
+        checks (launcher.files_block) refuse that set."""
         try:
+            recorded = layer.recorded_mods(settings) - out_ids
+        except layer.LayerError as err:
+            raise _Stopped(str(err)) from None
+        keep = {m.id for m in applier.layer_mods(recorded, all_mods, settings)}
+        why = launcher.files_block(keep, all_mods, settings)
+        if why:
+            raise _Stopped(f"{why} {nothing}")
+        return keep
+
+    @staticmethod
+    def _files_in_game(mod, settings: Settings, what: str, all_mods: list) -> bool:
+        try:
+            if mods.is_layer_mod(mod):
+                return applier.in_game(mod, settings, all_mods)
             return applier.is_installed(mod, settings)
         except applier.StepFailed as err:
             raise _Stopped(f"Cannot tell whether {mod.name}'s files are in the game, so it was "
@@ -558,15 +658,782 @@ class App:
             raise _Stopped(f"{name} is switched on; turn it off first, then remove it.")
         if mod is not None and mod.has_files and mod_id in releases.installed(settings):
             pending = {i for _, i in applier.pending_from_journal(settings)}
-            if mod_id in pending or self._files_in_game(mod, settings, "removed"):
+            layered = mods.is_layer_mod(mod)
+            if (mod_id in pending and not layered) or self._files_in_game(
+                    mod, settings, "removed", all_mods):
                 log(f"Taking {name}'s files out of the game ...")
                 try:
-                    applier.apply([("uninstall", mod_id)], all_mods, settings, log)
+                    if layered:   # the layer puts the originals back, with this mod left out
+                        applier.apply([applier.SYNC], all_mods, settings, log,
+                                      selected=self._layer_keep({mod_id}, all_mods, settings,
+                                                                f"{name} was not removed."))
+                    else:
+                        applier.apply([("uninstall", mod_id)], all_mods, settings, log)
                 except applier.StepFailed as err:
                     raise _Stopped(f"Taking {name}'s files out of the game failed, so it was "
                                    f"not removed.\n{err}") from None
         releases.remove(mod_id, settings, log)
         return f"Removed {name}."
+
+    # what Play would change, the library order, what wins ----------------------------------
+    def _kinds_of(self, mod) -> list[str]:
+        """What a mod changes (walks its folders): from the last status refresh, else worked out once."""
+        kinds = self._kinds.get(mod.id)
+        if kinds is None:
+            kinds = self._kinds[mod.id] = mods.kinds(mod)
+        return kinds
+
+    def _pending(self, mod, on: bool, redo: bool) -> bool:
+        """Whether Play would change this mod's files: from the cached status answers and the
+        selection as it is now (a switch counts at once, before the next refresh)."""
+        if not mod.has_files:
+            return False
+        note, result = self._status_notes.get(mod.id), self._installed.get(mod.id)
+        if redo or note in ("older", "partly"):
+            return True
+        return result is not None and result != on
+
+    def _original_sizes(self, plan: dict) -> dict[str, int]:
+        romfs, sizes = packs.romfs_root(self.settings), {}
+        for k, target in plan.items():
+            try:
+                sizes[k] = (romfs / target.rel).stat().st_size
+            except OSError:
+                pass
+        return sizes
+
+    def _plan(self, chosen: list):
+        """The game files the mods in `chosen` (library order) build, merges marked."""
+        plan = layer.targets(chosen)
+        layer.mark_mergeable(plan, self._original_sizes(plan))
+        layer.resolve_sounds(self.settings, plan)   # bank sounds counted by waveform ("#12" and its name are one)
+        return plan
+
+    def _wins_over(self, all_mods: list, selected: set[str]) -> dict[str, dict[str, int]]:
+        """{winner id: {loser's name: files the winner takes from it}} for the mods switched on."""
+        try:
+            plan = self._plan(applier.layer_mods(selected, all_mods, self.settings))
+            wins = layer.wins(plan, layer.team_table(self.settings) if layer.has_rosters(plan) else None)
+        except (OSError, layer.LayerError, packs.PackError):
+            return {}
+        names = {m.id: m.name for m in all_mods}
+        return {w: {names.get(i, i): n for i, n in losers.items()} for w, losers in wins.items()}
+
+    def _mtsm_summary(self) -> dict | None:
+        try:
+            found = mtsm.find(self.settings)
+        except OSError:
+            return None
+        if found is None:
+            return None
+        return {"backups": len(found.backups), "exe_swapped": found.exe_swapped,
+                "startup_file": found.startup_file, "mods": len(found.mods)}
+
+    def _mod(self, mod_id, code: int = 400):
+        """The mod with this id; BadRequest (`code`) when there is none."""
+        if not isinstance(mod_id, str) or not mod_id:
+            raise BadRequest('expected {"id": str}')
+        mod = next((m for m in mods.load_all(self.settings) if m.id == mod_id), None)
+        if mod is None:
+            raise BadRequest(f"There is no mod {mod_id!r}.", code)
+        return mod
+
+    def mod_changes(self, query: dict) -> dict:
+        """The game files a mod changes and who wins each, as if it were switched on."""
+        all_mods = mods.load_all(self.settings)
+        mod = self._mod(query.get("id", [""])[0], 404)
+        out = {"files": []}
+        if mods.is_layer_mod(mod):
+            chosen = set(self._selected_or_none(all_mods)) | {mod.id}
+            try:
+                out = self._changes(mod, all_mods, chosen)
+            except (layer.LayerError, packs.PackError, OSError) as err:
+                raise BadRequest(f"The changes of {mod.name} cannot be worked out: {err}",
+                                 HTTPStatus.CONFLICT) from None
+        out["lines"] = plainchanges.lines(out["files"])   # the same rows in plain words, raw paths on hover
+        out["note"] = plainchanges.note(mod, bool(out["files"]))
+        return out
+
+    @staticmethod
+    def _roster_file(part) -> tuple[list, list]:
+        """A roster file's teams (rosters.summary) and the notes it gets without the game's files."""
+        try:
+            doc = rosters.load(part.source)
+        except rosters.RecipeError as err:
+            return [], [f"{part.detail} {err}, so it was skipped."]
+        except OSError as err:
+            return [], [f"{part.detail} can't be opened ({err.strerror or err}), so it was skipped."]
+        return rosters.summary(doc), rosters.check_doc(doc, part.detail)
+
+    def _changes(self, mod, all_mods: list, chosen: set) -> dict:
+        wanted = [m for m in library.ordered(all_mods, self.settings)
+                  if m.id in chosen and mods.is_layer_mod(m)
+                  and (m.id == mod.id or not mods.unavailable_reason(m))]
+        names = {m.id: m.name for m in all_mods}
+        files = []
+        plan = self._plan(wanted)
+        table = layer.team_table(self.settings) if layer.has_rosters(plan) else None
+        roster_files = set()
+        run_notes = None   # {roster file: notes} from Play's in-memory run, made when first needed
+        for target in plan.values():
+            ids = [p.mod_id for p in target.parts]
+            if mod.id not in ids:
+                continue
+            if any(p.kind == "roster" for p in target.parts):   # one row per roster file, not per database
+                for part in target.parts:
+                    if part.mod_id != mod.id or part.kind != "roster" or part.source in roster_files:
+                        continue
+                    roster_files.add(part.source)
+                    before, after = layer.roster_contest(target, part, table)
+                    teams, notes = self._roster_file(part)
+                    if run_notes is None:
+                        try:
+                            run_notes = layer.roster_file_notes(self.settings, wanted)
+                        except (layer.LayerError, packs.PackError, OSError):
+                            run_notes = {}   # the game's roster files can't be read: the file's own notes only
+                    notes = run_notes.get(str(part.source), notes)
+                    files.append({"path": f"rosters/{part.detail}", "kind": "roster", "merged": False,
+                                  "wins_over": [names.get(i, i) for i in before],
+                                  "loses_to": [names.get(i, i) for i in after], "teams": teams,
+                                  "notes": notes})
+                if not any(p.mod_id == mod.id and p.kind == "file" for p in target.parts):
+                    continue
+            if any(p.mod_id == mod.id and p.kind == "font" for p in target.parts):   # imported fonts: one row
+                if target.rel.upper().endswith(".TEX"):   # the letter table's row says it for the sheet too
+                    if not any(p.mod_id == mod.id and p.kind != "font" for p in target.parts):
+                        continue
+                else:
+                    before, after = layer.font_contest(target, mod.id)
+                    files.append({"path": target.rel, "kind": "layout", "merged": target.merged,
+                                  "wins_over": [names.get(i, i) for i in before],
+                                  "loses_to": [names.get(i, i) for i in after],
+                                  "changes": layer.font_changes(self.settings, target, mod.id)})
+                    continue
+            if any(p.mod_id == mod.id and p.kind == "sound" for p in target.parts):   # sounds in a bank: one row
+                before, after = layer.sound_contest(target, mod.id)
+                files.append({"path": target.rel, "kind": "layout", "merged": target.merged,
+                              "wins_over": [names.get(i, i) for i in before],
+                              "loses_to": [names.get(i, i) for i in after],
+                              "changes": layer.sound_changes(self.settings, target, mod.id)})
+                continue
+            if any(p.kind == "layout" for p in target.parts):   # whole files, then recipes on top
+                before, after = layer.layout_contest(target, mod.id)
+                files.append({"path": target.rel, "kind": "layout", "merged": target.merged,
+                              "wins_over": [names.get(i, i) for i in before],
+                              "loses_to": [names.get(i, i) for i in after],
+                              "changes": layer.layout_changes(self.settings, target, mod.id)})
+                continue
+            if any(p.mod_id == mod.id and p.kind == "texture" for p in target.parts):
+                before, after = layer.texture_contest(target, mod.id)
+                files.append({"path": target.rel, "kind": "texture", "merged": target.merged,
+                              "wins_over": [names.get(i, i) for i in before],
+                              "loses_to": [names.get(i, i) for i in after],
+                              "textures": layer.texture_changes(self.settings, target, mod.id)})
+                continue
+            mine = next(p for p in target.parts if p.mod_id == mod.id and p.kind == "file")
+            rel = Path(mine.source).relative_to(mod.romfs).as_posix()
+            merged = target.merged
+            if any(p.kind == "texture" for p in target.parts):   # a whole pack, other mods' pictures on top:
+                ids = [p.mod_id for p in target.parts if p.kind == "file"]   # whole files decide who wins
+                merged = target.merged and len(set(ids)) == 1
+            elif any(p.kind == "roster" for p in target.parts):   # roster files on top: whole files decide
+                ids = [p.mod_id for p in target.parts if p.kind == "file"]
+            winner = ids[-1] == mod.id and not merged
+            loses = ids[-1] != mod.id and not merged
+            before = [i for i in dict.fromkeys(ids) if i != mod.id]
+            files.append({"path": rel, "kind": mods._path_kind(rel), "merged": merged,
+                          "wins_over": [names.get(i, i) for i in before] if winner else [],
+                          "loses_to": [names.get(ids[-1], ids[-1])] if loses else []})
+        return {"files": sorted(files, key=lambda f: f["path"])}
+
+    def library_move(self, body) -> dict:
+        if not isinstance(body, dict) or not isinstance(body.get("id"), str) \
+                or not isinstance(body.get("to"), str):
+            raise BadRequest('expected {"id": str, "to": "up"|"down"|"top"|"bottom"}')
+        all_mods = mods.load_all(self.settings)
+        with self._lock:
+            try:
+                order = library.move(all_mods, self.settings, body["id"], body["to"])
+            except ValueError as err:
+                raise BadRequest(str(err)) from None
+        self.refresh_in_background()
+        return {"order": order}
+
+    def library_all(self, body) -> dict:
+        """Every mod on (but the ones that cannot be switched on) or every mod off."""
+        if not isinstance(body, dict) or type(body.get("on")) is not bool:
+            raise BadRequest('expected {"on": bool}')
+        all_mods = mods.load_all(self.settings)
+        cant_run = (codemods.cant_run_ids(self.settings, all_mods, builder.builtin_patches(self.settings))
+                    if body["on"] else set())   # no switch on MODS: ALL ON leaves it off
+        ids = [m.id for m in all_mods if body["on"] and not mods.unavailable_reason(m) and m.id not in cant_run]
+        with self._lock:
+            config.write_json_atomic(self._selection_path(), ids)
+        self.refresh_in_background()
+        return {"selected": ids}
+
+    # making, editing and removing mods ------------------------------------------------------
+    @staticmethod
+    def _clean_name(value, what: str = "name", empty_ok: bool = False) -> str:
+        if not isinstance(value, str):
+            raise BadRequest(f"The {what} must be text.")
+        value = value.strip()
+        if not (value or empty_ok) or len(value) > NAME_MAX or not value.isprintable():
+            raise BadRequest(f"The {what} must be {'at most' if empty_ok else '1 to'} {NAME_MAX} "
+                             "characters, with nothing unprintable in it.")
+        return value
+
+    def new_mod(self, body) -> dict:
+        """An empty mod folder (mod.json only), named after the mod."""
+        name = self._clean_name(body.get("name") if isinstance(body, dict) else None)
+        base = ILLEGAL_IN_FOLDER.sub("", name).strip(" .")
+        if not base or base.split(".")[0].upper() in RESERVED:
+            raise BadRequest("That name cannot be used as a folder name; try another.")
+        root = Path(self.settings.mods)
+        root.mkdir(parents=True, exist_ok=True)
+        transfer.keep_selection(self.settings)   # a new mod starts switched off
+        folder_name, n = base, 1
+        while True:
+            try:
+                (root / folder_name).mkdir()
+                break
+            except FileExistsError:
+                n += 1
+                folder_name = f"{base} ({n})"
+        config.write_json_atomic(root / folder_name / "mod.json",
+                                 {"name": name, "author": "", "version": "1"})
+        self.refresh_in_background()
+        return {"id": folder_name}
+
+    def samples_list(self) -> dict:
+        return samples.listing(self.settings, mods.load_all(self.settings))
+
+    def samples_make(self, body) -> tuple[int, dict]:
+        """Make one sample mod: switched off, last in the library. Refused (nothing made) while Play or a build
+        runs, or when samples.make says why not."""
+        if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+            raise BadRequest('expected {"id": a sample, "club": a club for Old-Time Look}')
+        with self._lock:
+            busy = self._busy("make a sample mod")
+        if busy:
+            return busy
+        # made outside the request lock (Fireball waits on the texture worker); samples.make takes its own lock and
+        # builds in a work folder, so a Play starting meanwhile sees the mod only once it is complete
+        try:   # samples.make writes the selection file (new mods start off) only when it makes one
+            made = samples.make(self.settings, mods.load_all(self.settings), body["id"],
+                                {"club": body.get("club")}, pictures=createapi._pictures(self))
+        except samples.SampleError as err:
+            return HTTPStatus.CONFLICT, {"error": str(err)}
+        with self._lock:
+            try:
+                library.move(mods.load_all(self.settings), self.settings, made, "bottom")
+            except (ValueError, mods.ManifestError, OSError):
+                pass   # the order is only where it shows; the mod is made
+        self.refresh_in_background()
+        return HTTPStatus.OK, {"id": made}
+
+    def mod_info(self, body) -> dict:
+        keys = ("id", "name", "author", "version", "description")
+        if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in keys):
+            raise BadRequest('expected {"id", "name", "author", "version", "description"}, all text')
+        mod = self._mod(body["id"])
+        keep = body.get("keep_normals")
+        if keep is not None and not isinstance(keep, bool):
+            raise BadRequest("keep_normals must be true or false")
+        if keep is not None and not mods.has_jerseys(mod):
+            raise BadRequest(f"{mod.name} has no jersey pictures, so it has no stitching to keep or take out.")
+        name = self._clean_name(body["name"])
+        author = self._clean_name(body["author"], "author", empty_ok=True)
+        try:
+            version = mods.clean_version(body["version"])
+        except ValueError as err:
+            raise BadRequest(str(err)) from None
+        if len(body["description"]) > 4000:
+            raise BadRequest("The description must be at most 4000 characters.")
+        try:
+            downloaded = mod.id in releases.installed(self.settings)
+        except releases.ReleaseError as err:
+            raise BadRequest(str(err), HTTPStatus.CONFLICT) from None
+        if downloaded:
+            raise BadRequest(f"{mod.name} came with a release, so its details cannot be changed here.",
+                             HTTPStatus.CONFLICT)
+        if config.mode(self.settings) == "dev" and mod.runtime:
+            raise BadRequest(f"{mod.name} is built from the Fastball source, so its details cannot "
+                             "be changed here.", HTTPStatus.CONFLICT)
+        path = Path(mod.folder) / "mod.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest.update(name=name, author=author, version=version, description=body["description"])
+        if keep:
+            manifest["keep_normals"] = True
+        elif keep is False:
+            manifest.pop("keep_normals", None)
+        config.write_json_atomic(path, manifest)
+        self.refresh_in_background()
+        return {"id": mod.id}
+
+    def _claim_for_removal(self) -> None:
+        """Hold the session while mods are removed, so Play cannot start half way."""
+        refused = self._refused("remove a mod")
+        if refused:
+            raise BadRequest(refused[1]["error"], refused[0])
+
+    def _release_session(self) -> None:
+        self.session.set("idle", "")
+        self.refresh_in_background()
+
+    def remove_one(self, body) -> dict:
+        mod = self._mod(body.get("id") if isinstance(body, dict) else None, 404)
+        self._claim_for_removal()
+        try:
+            transfer.remove_mod(mod.id, self.settings)
+        except (transfer.TransferError, releases.ReleaseError, applier.StepFailed, OSError) as err:
+            raise BadRequest(str(err).strip().splitlines()[0] if str(err).strip()
+                             else f"{mod.name} could not be removed.", HTTPStatus.CONFLICT) from None
+        finally:
+            self._release_session()
+        return {"removed": [mod.id]}
+
+    def remove_off(self) -> dict:
+        """Remove every mod that is switched off; what cannot go is listed with the reason."""
+        all_mods = mods.load_all(self.settings)
+        try:
+            on = set(self.selected(all_mods))
+        except SelectionError as err:
+            raise BadRequest(str(err), HTTPStatus.CONFLICT) from None
+        cant_run = codemods.cant_run_ids(self.settings, all_mods, builder.builtin_patches(self.settings))
+        self._claim_for_removal()
+        removed, kept = [], []
+        try:
+            for mod in all_mods:
+                if mod.id in on:
+                    continue
+                if mod.id in cant_run:   # it shows no switch, so it is neither on nor off to the player
+                    kept.append({"id": mod.id, "why": f"{mod.name} has no switch here, so it stays; "
+                                                      "remove it on its own if you want it gone."})
+                    continue
+                if mod.always_off:
+                    kept.append({"id": mod.id, "why": f"{mod.name} is in a folder starting with \"_\"; "
+                                                      "remove it on its own if you want it gone."})
+                    continue
+                if transfer.is_source(mod, self.settings):
+                    kept.append({"id": mod.id, "why": transfer.source_text(mod)})
+                    continue
+                try:
+                    transfer.remove_mod(mod.id, self.settings)
+                except (transfer.TransferError, releases.ReleaseError, applier.StepFailed,
+                        OSError) as err:
+                    kept.append({"id": mod.id, "why": str(err).strip() or f"{mod.name} could not be removed."})
+                else:
+                    removed.append(mod.id)
+        finally:
+            self._release_session()
+        return {"removed": removed, "kept": kept}
+
+    # mods shared by players (GET MODS, second tab) ---------------------------------------------
+    def shared_lists(self, refresh: bool) -> dict:
+        """Both lists of shared mods, each entry marked with the mod here that came from it."""
+        with self._shared_lock:
+            if refresh or self._shared is None or time.monotonic() - self._shared[0] > SHARED_TTL:
+                self._shared = (time.monotonic(), shared.fetch_lists(self.settings, self.net_opener))
+            lists = self._shared[1]
+        return {"lists": shared.mark(lists, self.settings)}
+
+    def shared_add(self, body) -> dict:
+        """Download one shared mod and add it, switched off (the page names it by list and id)."""
+        if not (isinstance(body, dict) and isinstance(body.get("list"), str) and isinstance(body.get("id"), str)):
+            raise BadRequest('expected {"list": str, "id": str}')
+        if not self._adding.acquire(blocking=False):
+            raise BadRequest("Another mod is being added; wait for it to finish.", HTTPStatus.CONFLICT)
+        try:
+            lists = self._shared[1] if self._shared else None
+            try:
+                mod_id = shared.add(self.settings, body["list"], body["id"], self.net_opener, lists)
+            except shared.SharedError as err:
+                raise BadRequest(str(err), HTTPStatus.CONFLICT) from None
+        finally:
+            self._adding.release()
+        self.refresh_in_background()
+        return {"id": mod_id}
+
+    def share_mod(self, body) -> dict:
+        """Pack a mod's share zip, show its folder and open the share form in the browser (nothing is sent)."""
+        mod_id = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(mod_id, str):
+            raise BadRequest('expected {"id": str}')
+        mod = self._mod(mod_id, 404)
+        try:
+            result = share.pack(mod, self.settings)
+        except share.ShareError as err:
+            raise BadRequest(str(err), HTTPStatus.CONFLICT) from None
+        share.open_out(self.settings)
+        form = share.form_url(self._repo())
+        try:
+            actions.open_page(form)
+        except (actions.ActionError, OSError):
+            pass
+        return dict(result, form=form)
+
+    @staticmethod
+    def _repo() -> str:
+        """The public repo: this release's, else the project's own."""
+        try:
+            info = releases.release_info()
+        except releases.ReleaseError:
+            info = None
+        return info["repo"] if info else config.PROJECT_REPO
+
+    # zips -------------------------------------------------------------------------------------
+    def _uploads(self) -> Path:
+        return Path(self.settings.state) / "uploads"
+
+    def _clean_uploads(self) -> None:
+        """Uploads nobody imported within a day are removed (the page may have been closed)."""
+        try:
+            entries = list(self._uploads().iterdir())
+        except OSError:
+            return
+        cutoff = time.time() - UPLOAD_KEEP
+        for entry in entries:
+            try:
+                if entry.stat().st_mtime >= cutoff:
+                    continue
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _zip_name(header: str | None) -> str:
+        """The uploaded file's name (URL-encoded in X-File-Name) as a safe "<name>.zip"."""
+        name = unquote(header or "").replace("\\", "/").rsplit("/", 1)[-1]
+        name = ILLEGAL_IN_FOLDER.sub("", name).strip(" .")[:100]
+        if name.split(".")[0].upper() in RESERVED:  # a Windows device name (NUL.zip)
+            name = ""
+        if not name.lower().endswith(".zip"):
+            name = (name or "mod") + ".zip"
+        return name
+
+    def save_upload(self, stream, length: int, file_name: str | None) -> str:
+        """Read exactly `length` bytes of a zip from `stream` into state/uploads and return its id."""
+        folder = self._uploads()
+        folder.mkdir(parents=True, exist_ok=True)
+        upload = uuid.uuid4().hex
+        part, name_path = folder / f"{upload}.part", folder / f"{upload}.name"
+        try:
+            with open(part, "wb") as f:
+                left = length
+                while left:
+                    chunk = stream.read(min(UPLOAD_CHUNK, left))
+                    if not chunk:
+                        raise BadRequest("The upload stopped before the whole file arrived.")
+                    f.write(chunk)
+                    left -= len(chunk)
+            name_path.write_text(self._zip_name(file_name), encoding="utf-8")
+            os.replace(part, folder / f"{upload}.zip")
+        except BaseException:
+            name_path.unlink(missing_ok=True)
+            raise
+        finally:
+            part.unlink(missing_ok=True)
+        return upload
+
+    def import_upload(self, body) -> dict:
+        upload = body.get("upload") if isinstance(body, dict) else None
+        if not isinstance(upload, str) or not UPLOAD_ID.fullmatch(upload):
+            raise BadRequest('expected {"upload": the id /api/upload gave}')
+        folder = self._uploads()
+        zip_path, name_path, work = (folder / f"{upload}.zip", folder / f"{upload}.name",
+                                     folder / f"{upload}.work")
+        if not zip_path.is_file():
+            raise BadRequest("That upload is not here any more; choose the zip again.", 404)
+        try:
+            try:
+                name = name_path.read_text(encoding="utf-8")
+            except OSError:
+                name = "mod.zip"
+            work.mkdir(exist_ok=True)
+            named = work / name
+            os.replace(zip_path, named)  # imported under the name it was uploaded with
+            try:
+                mod_id = transfer.import_zip(named, self.settings)
+            except transfer.TransferError as err:
+                raise BadRequest(str(err)) from None
+        finally:
+            zip_path.unlink(missing_ok=True)
+            name_path.unlink(missing_ok=True)
+            shutil.rmtree(work, ignore_errors=True)
+        self.refresh_in_background()
+        return {"id": mod_id}
+
+    SAVED_DIR = "Saved mods"   # SAVE AS ZIP: beside the state folder (beside the manager, as installed)
+
+    def save_zip(self, body) -> dict:
+        """SAVE AS ZIP: the manager saves the mod's zip in "Saved mods" beside it and shows it in Explorer, so the
+        browser never downloads anything (no download bubble). {"path", "replaced": an earlier zip of it was there}.
+        One at a time (a double click sends two): they share the export's zip, and each writes its own temp file."""
+        mod_id = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(mod_id, str):
+            raise BadRequest('expected {"id": str}')
+        with SAVE_ZIP_LOCK:
+            made, name = self.export_zip(mod_id)
+            out = Path(self.settings.state).parent / self.SAVED_DIR
+            target = out / (re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") + ".zip")
+            part = None
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+                replaced = target.exists()
+                fd, part = tempfile.mkstemp(prefix=target.stem + "-", suffix=".part", dir=out)
+                os.close(fd)
+                shutil.copyfile(made, part)
+                os.replace(part, target)
+            except OSError as err:
+                if part:
+                    Path(part).unlink(missing_ok=True)
+                raise BadRequest(f"The zip could not be saved in {out} ({err.strerror or err}).",
+                                 HTTPStatus.INTERNAL_SERVER_ERROR) from None
+        actions.show_file(target)
+        return {"path": str(target), "replaced": replaced}
+
+    def export_zip(self, mod_id: str) -> tuple[Path, str]:
+        """(the zip of a mod, the folder name it is called after)."""
+        mod = self._mod(mod_id, 404)
+        try:
+            return transfer.export_zip(mod, self.settings), Path(mod.folder).name
+        except transfer.TransferError as err:
+            raise BadRequest(str(err), HTTPStatus.INTERNAL_SERVER_ERROR) from None
+
+    # restore and Mod the Show Manager (session thread, like Play) -----------------------------
+    def restore(self) -> tuple[int, dict]:
+        refused = self._refused("restore the game")
+        if refused:
+            return refused
+        return self._run_session("applying", "Putting the game's original files back ...",
+                                 self._restore)
+
+    def _restore(self, settings: Settings) -> str:
+        """Every mod with game files comes out and the originals go back; the mods that only
+        change the code stay on, even one that needs a mod that came out (Play says so later). The
+        selection is written last, so a refusal leaves the ticks as they were."""
+        all_mods = mods.load_all(settings)
+        with_files = {m.id for m in all_mods if m.has_files}
+        keep = {i for i in self.selected(all_mods) if i not in with_files}
+        launcher.apply_only(keep, settings, self.session, on_applied=self.refresh_in_background,
+                            check_needs=False)
+        layer.restore_all(settings, self.session.add, all_mods)
+        with self._lock:
+            config.write_json_atomic(self._selection_path(),
+                                     [m.id for m in all_mods if m.id in keep])
+        for name in codemods.startup_names(settings):   # its file is out of the game now: untick them too
+            codemods.set_startup(settings, name, False)
+        return "The game is back to its original files."
+
+    # CODE MODS ----------------------------------------------------------------------------------
+    def code_screen(self) -> dict:
+        """Every code mod (set) with its switch, why it is left out of the build, and the Developer box."""
+        all_mods = mods.load_all(self.settings)
+        selected = set(self._selected_or_none(all_mods))
+        on_now = {m.id: m.id in selected and not mods.unavailable_reason(m) for m in all_mods}
+        out = {"sets": [], "error": None}
+        try:
+            plan = codemods.plan(self.settings, all_mods, builder.builtin_patches(self.settings))
+        except patchsets.PatchSetError as err:
+            plan, out["error"] = [], str(err)
+        state = codemods.load_state(self.settings)
+        last = lastgame.read(self.settings.build_out, running=self._game_session())   # the combined exe's folder
+        runs, ran_on = last["runs"] or {}, last["on"] or {}
+        # the dials a site of a set in the build loads: any other dial has nothing reading it in this game
+        read = {patchsets.dial_word(w) for c in plan if codemods.in_build(c, selected, state)
+                for *_, words in c.sites for w in words} - {None}
+        # a set sharing a word with a set that ran in the last game: the build runs the first switched-on set of a
+        # word, so "ran 0 times" is no fault there (the code Effects share one word)
+        by_word: dict = {}
+        for c in plan:
+            for module, offset, *_ in c.sites:
+                by_word.setdefault((module, offset), []).append(c.name)
+        for cs in plan:
+            stored = state["sets"].get(cs.key)
+            shared_ran = any(runs.get(n) for module, offset, *_ in cs.sites
+                             for n in by_word.get((module, offset), []) if n != cs.name)
+            by = state["preset"]["by"]
+            dials = [dict(d, value=codemods.dial_value(d, cs.mod_id, state), read=d["name"] in read,
+                          set_by=by.get(f"{cs.mod_id}/{d['name']}"))
+                     if "start" in d else dict(d, read=False, set_by=None) for d in cs.dials]
+            if cs.key in state["preset"]["sets"]:   # a preset mod that is on (Moonshot League) holds this switch
+                stored = state["preset"]["sets"][cs.key]
+            group = cs.group or cs.mod_name
+            out["sets"].append({   # label: its name made readable; description: only its own #: line (no filler)
+                "name": cs.name, "label": codemods.readable_name(cs.name), "mod": cs.mod_id, "mod_name": cs.mod_name,
+                "mod_on": on_now.get(cs.mod_id, False), "by_mod": group != cs.mod_name,
+                "file": cs.file.name, "group": group, "description": cs.description,
+                "tags": cs.tags, "dials": dials, "origin": cs.origin, "foreign": cs.foreign,
+                "switch": codemods.default_on(cs) if stored is None else stored,
+                "on": codemods.is_on(cs, on_now.get(cs.mod_id, False), state),
+                "problem": cs.problem, "reason": codemods.row_note(cs), "checked": cs.checked,
+                "runs": runs.get(cs.name), "ran_on": ran_on.get(cs.name), "shared_ran": shared_ran,
+                "set_by": by.get(cs.key)})
+        out["last_game"] = {"values": last["values"], "when": last["when"], "runs": last["runs"] is not None,
+                            "in_progress": last["in_progress"]}
+        ticked = set(codemods.startup_names(self.settings))
+        try:
+            pending = layer.own_pending(self.settings)
+        except (layer.LayerError, packs.PackError, OSError):
+            pending = False
+        out["startup"] = {"switches": [{"name": n, "text": t, "on": n in ticked} for n, t in codemods.STARTUP_SWITCHES],
+                          "pending": pending}
+        return out
+
+    def _not_busy(self, what: str) -> None:
+        """BadRequest (409) while a Play or build is under way: it reads the mods folder and the switches."""
+        busy = self._busy(what)
+        if busy:
+            raise BadRequest(busy[1]["error"], busy[0])
+
+    def code_switch(self, body) -> dict:
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str) \
+                or not isinstance(body.get("mod", ""), str) or type(body.get("on")) is not bool:
+            raise BadRequest('expected {"mod": str, "name": str, "on": bool}')
+        self._not_busy("switch code mods")
+        all_mods = mods.load_all(self.settings)
+        plan = codemods.plan(self.settings, all_mods, builder.builtin_patches(self.settings))
+        cs = next((c for c in plan if c.name == body["name"] and body.get("mod", c.mod_id) == c.mod_id), None)
+        if cs is None:
+            raise BadRequest(f"There is no code mod called {body['name']!r}.", HTTPStatus.NOT_FOUND)
+        if body["on"] and cs.problem:
+            raise BadRequest(codemods.row_text(cs))
+        held = codemods.preset_refusal(codemods.load_state(self.settings), cs.key)
+        if held:
+            raise BadRequest(held, HTTPStatus.CONFLICT)
+        codemods.set_switch(self.settings, cs.mod_id, cs.name, body["on"])
+        return {"name": cs.name, "on": body["on"]}
+
+    def _game_session(self) -> bool:
+        """A game runs from the build folder (Play's own, or one started by hand): its log is still being written."""
+        if self.session.status == "running":
+            return True
+        out = os.path.normcase(os.path.abspath(str(self.settings.build_out)))
+        try:
+            games = self._games_running()   # cached a few seconds, as the page's own state
+        except OSError:
+            return False
+        return any(os.path.normcase(os.path.abspath(str(g.get("exe") or ""))).startswith(out + os.sep) for g in games)
+
+    def code_dial(self, body) -> dict:
+        """A dial's number from its slider (kept in its range); the game gets it at the next Play (codemods.cfg)."""
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str) or not isinstance(body.get("mod"), str) \
+                or type(body.get("value")) not in (int, float):
+            raise BadRequest('expected {"mod": str, "name": str, "value": number}')
+        self._not_busy("turn a dial")
+        held = codemods.preset_refusal(codemods.load_state(self.settings), f"{body['mod']}/{body['name']}")
+        if held:
+            raise BadRequest(held, HTTPStatus.CONFLICT)
+        try:
+            value = codemods.set_dial(self.settings, mods.load_all(self.settings), body["mod"], body["name"],
+                                      body["value"])
+        except codemods.CodeModError as err:
+            raise BadRequest(str(err)) from None
+        return {"name": body["name"], "value": value}
+
+    def code_startup(self, body) -> dict:
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str) or type(body.get("on")) is not bool:
+            raise BadRequest('expected {"name": str, "on": bool}')
+        try:
+            codemods.set_startup(self.settings, body["name"], body["on"])
+        except codemods.CodeModError as err:
+            raise BadRequest(str(err)) from None
+        return {"name": body["name"], "on": body["on"]}
+
+    def code_add(self, body) -> dict:
+        """A .patch file the page read (its name and text) into My Code Mods, which is switched on (its new
+        code mods stay off until switched on themselves)."""
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str) or not isinstance(body.get("text"), str):
+            raise BadRequest('expected {"name": str, "text": str}')
+        self._not_busy("add a code mod")
+        try:
+            path = codemods.add_patch(self.settings, body["name"], body["text"])
+        except codemods.CodeModError as err:
+            raise BadRequest(str(err)) from None
+        self._switch_on([codemods.MY_CODE_MODS])
+        self.refresh_in_background()
+        return {"path": str(path), "name": path.name}
+
+    def code_start(self) -> dict:
+        """START A CODE MOD OF MY OWN: a commented starter file in My Code Mods, and its folder opened."""
+        self._not_busy("start a code mod")
+        path = codemods.start_own(self.settings)
+        self._switch_on([codemods.MY_CODE_MODS])
+        self.refresh_in_background()
+        actions.open_folder(path.parent)
+        return {"path": str(path)}
+
+    def mtsm_bring_in(self) -> tuple[int, dict]:
+        refused = self._refused("bring in Mod the Show Manager's mods")
+        if refused:
+            return refused
+        return self._run_session("applying", "Bringing in Mod the Show Manager's mods ...",
+                                 self._mtsm_bring_in)
+
+    def _mtsm_bring_in(self, settings: Settings) -> str:
+        count = len(mtsm.bring_in(settings, self.session.add))
+        return (f"Brought in {count} mod{'s' * (count != 1)} from Mod the Show Manager." if count
+                else "There were no mods to bring in from Mod the Show Manager.")
+
+    def mtsm_undo(self) -> tuple[int, dict]:
+        refused = self._refused("undo Mod the Show Manager's changes")
+        if refused:
+            return refused
+        return self._run_session("applying", "Undoing Mod the Show Manager's changes ...",
+                                 self._mtsm_undo)
+
+    def _mtsm_undo(self, settings: Settings) -> str:
+        mtsm.undo(settings, self.session.add)
+        return "Mod the Show Manager's changes are undone."
+
+    # SETTINGS > GAME DISPLAY ----------------------------------------------------------------------
+    def display_get(self) -> dict:
+        """The four display settings as the exe Play starts reads them, and the files a change goes into."""
+        out = display.read(self.settings, self._exe_folder())
+        out["files"] = [str(p) for p in display.files(self.settings)]
+        return out
+
+    def display_set(self, body) -> tuple[int, dict]:
+        busy = self._busy("change the game's display settings")
+        if busy:
+            return busy
+        log = lambda line: actions.note(self.settings, line)  # noqa: E731
+        try:
+            written = display.write(self.settings, body, log)
+        except display.DisplayError as err:
+            return HTTPStatus.CONFLICT, {"error": str(err)}
+        return HTTPStatus.OK, dict(self.display_get(), written=written)
+
+    # updating the manager in place ------------------------------------------------------------
+    def update_download(self) -> tuple[int, dict]:
+        """Download the newer release of the manager and unpack it beside this one (a session job)."""
+        why = selfupdate.can_update(self.settings)
+        if why:
+            return HTTPStatus.CONFLICT, {"error": why}
+        newer = self._newer
+        if not newer:
+            return HTTPStatus.CONFLICT, {"error": "There is no newer release of the manager."}
+        if not self.session.claim():
+            status = self.session.status
+            return HTTPStatus.CONFLICT, {"error": f"Cannot update the manager while {BUSY_WORDS.get(status, status)}; "
+                                                  "wait for that to finish, then try again."}
+        return self._run_session("downloading", f"Downloading release {newer['release']} of the manager ...",
+                                 lambda settings: selfupdate.download(settings, newer, self.session.add))
+
+    def update_apply(self) -> tuple[int, dict]:
+        """Start the updater; the manager then quits (as QUIT MANAGER does) and starts again updated."""
+        busy = self._busy("update the manager")
+        if busy:
+            return busy
+        try:
+            selfupdate.start_updater(self.settings)
+        except releases.ReleaseError as err:
+            return HTTPStatus.CONFLICT, {"error": str(err)}
+        return HTTPStatus.OK, {"status": "updating"}
 
     def request_quit(self) -> tuple[int, dict]:
         return self._busy("quit") or (HTTPStatus.OK, {"status": "quitting"})
@@ -626,6 +1493,20 @@ class App:
                 raise actions.ActionError("There is no newer release to open.", 404)
             actions.open_page(page)
             return {"opened": page}
+        if what == "guides":   # the guides beside the manager (a release's guides/, the dev tree's docs/public/guides)
+            local = next((g for g in GUIDES if Path(g).is_dir()), None)
+            if local is not None:
+                actions.open_folder(Path(local))
+                return {"opened": str(local)}
+        if what in ("help", "report", "guides"):   # the project page, its guides, or a new problem report (nothing
+            page = f"https://github.com/{self._repo()}" + {   # is sent)
+                "help": "#readme", "report": "/issues/new", "guides": "/tree/HEAD/guides#readme"}[what]
+            actions.open_page(page)
+            return {"opened": page}
+        if what == "manager-log":
+            log = Path(self.settings.state) / "logs" / LOGS["manager"]
+            actions.open_file(log)
+            return {"opened": str(log)}
         all_mods = mods.load_all(self.settings)
         path = actions.folder_for(what, self.settings, {m.id: m.folder for m in all_mods},
                                   self._current_profile(all_mods),
@@ -680,14 +1561,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8",
                    {"Cache-Control": "no-store"})
 
-    def _body(self):
+    def _body(self, limit: int = MAX_BODY):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise BadRequest("bad Content-Length") from None
         if length < 0:
             raise BadRequest("bad Content-Length")
-        if length > MAX_BODY:
+        if length > limit:
             raise BadRequest("the body is too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         raw = self.rfile.read(length) if length else b""
         self._body_read = True
@@ -698,7 +1579,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise BadRequest("the body is not JSON") from None
 
-    def _check_caller(self, method: str) -> None:
+    def _check_caller(self, method: str, path: str = "") -> None:
         """Only this manager's own page may talk to it: no foreign Host (DNS rebinding),
         no foreign Origin, and JSON POSTs only (a cross-site page cannot send those
         without a CORS preflight, which is never approved)."""
@@ -712,9 +1593,11 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and origin.lower() not in {"http://" + h for h in hosts}:
             raise BadRequest("foreign Origin", HTTPStatus.FORBIDDEN)
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if ctype != "application/json":
-            raise BadRequest("POST bodies must be application/json",
-                             HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+        wanted = "application/zip" if path == "/api/upload" else "application/json"
+        if path == createapi.UPLOAD_PATH:   # a file for GAME FILES / TEXTURES: the body is the file
+            wanted = createapi.UPLOAD_TYPE
+        if ctype != wanted:
+            raise BadRequest(f"POST bodies must be {wanted}", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
 
     def _drain_body(self) -> None:
         """Read and drop a refused request's body (when its Content-Length is valid and
@@ -740,8 +1623,17 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         self._body_read = False
         try:
-            self._check_caller(method)
-            body = self._body() if method == "POST" else None
+            self._check_caller(method, url.path)
+            if method == "POST" and url.path == "/api/upload":
+                return self._json(200, self._upload())
+            if url.path == "/api/rosters" or url.path.startswith("/api/rosters/"):   # the ROSTERS screen
+                return self._rosters(method, url)
+            if url.path.startswith(createapi.PREFIX):
+                return createapi.handle(self, method, url)
+            if url.path.startswith(musicapi.PREFIX):
+                return musicapi.handle(self, method, url)
+            body = (self._body(MAX_CODE_BODY if url.path == "/api/code/add" else MAX_BODY)
+                    if method == "POST" else None)
             if method == "GET" and url.path == "/api/ping":  # cheap "is it us?" (python -m app)
                 return self._json(200, PING)
             if method == "GET" and url.path == "/api/state":
@@ -769,8 +1661,64 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(*app.backup_profile())
             if method == "POST" and url.path == "/api/open":
                 return self._json(200, app.open(body))
-            if method == "POST" and url.path == "/api/quit":
-                code, reply = app.request_quit()
+            if method == "GET" and url.path == "/api/shared":
+                return self._json(200, app.shared_lists(parse_qs(url.query).get("refresh", ["0"])[0] == "1"))
+            if method == "POST" and url.path == "/api/shared/add":
+                return self._json(200, app.shared_add(body))
+            if method == "POST" and url.path == "/api/mods/share":
+                return self._json(200, app.share_mod(body))
+            if method == "GET" and url.path == "/api/mods/changes":
+                return self._json(200, app.mod_changes(parse_qs(url.query)))
+            if method == "GET" and url.path == "/api/mods/preview":
+                return self._preview(parse_qs(url.query).get("id", [""])[0])
+            if method == "POST" and url.path == "/api/mods/save-zip":
+                return self._json(200, app.save_zip(body))
+            if method == "GET" and url.path == "/api/mods/export":
+                return self._export(parse_qs(url.query).get("id", [""])[0])
+            if method == "POST" and url.path == "/api/library/move":
+                return self._json(200, app.library_move(body))
+            if method == "POST" and url.path == "/api/library/all":
+                return self._json(200, app.library_all(body))
+            if method == "POST" and url.path == "/api/mods/new":
+                return self._json(200, app.new_mod(body))
+            if method == "GET" and url.path == "/api/samples":
+                return self._json(200, app.samples_list())
+            if method == "POST" and url.path == "/api/samples/make":
+                return self._json(*app.samples_make(body))
+            if method == "POST" and url.path == "/api/mods/info":
+                return self._json(200, app.mod_info(body))
+            if method == "POST" and url.path == "/api/mods/import":
+                return self._json(200, app.import_upload(body))
+            if method == "POST" and url.path == "/api/mods/remove":
+                return self._json(200, app.remove_one(body))
+            if method == "POST" and url.path == "/api/mods/remove-off":
+                return self._json(200, app.remove_off())
+            if method == "POST" and url.path == "/api/restore":
+                return self._json(*app.restore())
+            if method == "GET" and url.path == "/api/code":
+                return self._json(200, app.code_screen())
+            if method == "POST" and url.path == "/api/code/switch":
+                return self._json(200, app.code_switch(body))
+            if method == "POST" and url.path == "/api/code/dial":
+                return self._json(200, app.code_dial(body))
+            if method == "POST" and url.path == "/api/code/startup":
+                return self._json(200, app.code_startup(body))
+            if method == "POST" and url.path == "/api/code/add":
+                return self._json(200, app.code_add(body))
+            if method == "POST" and url.path == "/api/code/start":
+                return self._json(200, app.code_start())
+            if method == "POST" and url.path == "/api/mtsm/bring-in":
+                return self._json(*app.mtsm_bring_in())
+            if method == "POST" and url.path == "/api/mtsm/undo":
+                return self._json(*app.mtsm_undo())
+            if method == "GET" and url.path == "/api/display":
+                return self._json(200, app.display_get())
+            if method == "POST" and url.path == "/api/display":
+                return self._json(*app.display_set(body))
+            if method == "POST" and url.path == "/api/update/download":
+                return self._json(*app.update_download())
+            if method == "POST" and url.path in ("/api/quit", "/api/update/apply"):
+                code, reply = app.request_quit() if url.path == "/api/quit" else app.update_apply()
                 self._json(code, reply)
                 if code == HTTPStatus.OK:
                     self.close_connection = True
@@ -795,6 +1743,60 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(err.code, {"error": str(err)})
         except Exception as err:  # ManifestError, OSError, ...: answer instead of hanging
             return self._json(500, {"error": f"{type(err).__name__}: {err}"})
+
+    def _upload(self) -> dict:
+        """A zip as the request body, saved in state/uploads (no JSON here: the body is the file).
+        Refused before a byte is read when its length is missing or over MAX_UPLOAD."""
+        try:
+            length = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            raise BadRequest("The upload must say how long it is.",
+                             HTTPStatus.REQUEST_ENTITY_TOO_LARGE) from None
+        if length > MAX_UPLOAD:
+            raise BadRequest("That file is too big to import (the limit is 1 GB).",
+                             HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        if length <= 0:
+            raise BadRequest("The upload is empty.")
+        self.connection.settimeout(60)
+        try:
+            upload = self.app.save_upload(self.rfile, length, self.headers.get("X-File-Name"))
+        except OSError:  # the connection stalled or dropped, or the disk is full
+            raise BadRequest("The upload could not be saved; try again.") from None
+        self._body_read = True
+        return {"upload": upload}
+
+    def _rosters(self, method: str, url) -> None:
+        """/api/rosters/...: app/rosterscreen.py answers; its POSTs may carry a picture or a roster file."""
+        from . import rosterscreen
+        body = self._body(rosterscreen.body_limit(url.path)) if method == "POST" else None
+        code, ctype, data, extra = rosterscreen.screen_of(self.app).handle(method, url.path, parse_qs(url.query),
+                                                                            body)
+        self._send(code, data, ctype, extra)
+
+    def _preview(self, mod_id: str) -> None:
+        mod = self.app._mod(mod_id, 404)
+        ctype = ART_FILE_TYPES.get(mod.preview.suffix.lower()) if mod.preview else None
+        if ctype is None:
+            return self._json(404, {"error": "not found"})
+        self._file(mod.preview, ctype, {"Cache-Control": "no-cache"})
+
+    def _export(self, mod_id: str) -> None:
+        path, name = self.app.export_zip(mod_id)
+        plain = re.sub(r"[^A-Za-z0-9 ._()+\-\[\]]", "_", name)
+        try:
+            f = open(path, "rb")
+        except OSError:
+            return self._json(404, {"error": "not found"})
+        with f:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+            self.send_header("Content-Disposition",
+                             f"attachment; filename=\"{plain}.zip\"; filename*=UTF-8''{quote(name)}.zip")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                shutil.copyfileobj(f, self.wfile, UPLOAD_CHUNK)
 
     def _art(self, name: str) -> None:
         if not ART_NAME.match(name):
@@ -834,6 +1836,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not found"})
         self._send(200, data, ctype, extra)
 
+    def _file_range(self, path: Path, ctype: str) -> None:
+        """Like _file, but honours one `Range: bytes=a-b | a- | -n` (206 with Content-Range; a start past the end is
+        416 with `Content-Range: bytes */size`). A header it cannot read (several ranges, bad numbers) gets the whole
+        file. Only the bytes asked for are read."""
+        try:
+            size = path.stat().st_size
+            fh = open(path, "rb")
+        except (FileNotFoundError, IsADirectoryError, PermissionError, OSError):
+            return self._json(404, {"error": "not found"})
+        with fh:
+            span = _byte_range(self.headers.get("Range"), size)
+            if span == "unsatisfiable":
+                return self._send(416, json.dumps({"error": "That part of the file does not exist."}).encode(),
+                                  "application/json; charset=utf-8",
+                                  {"Content-Range": f"bytes */{size}", "Cache-Control": "no-store"})
+            first, last = span if span else (0, size - 1)
+            fh.seek(first)
+            data = fh.read(last - first + 1) if size else b""
+        extra = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+        if span:
+            extra["Content-Range"] = f"bytes {first}-{last}/{size}"
+        self._send(206 if span else 200, data, ctype, extra)
+
     def do_GET(self):
         self._dispatch("GET")
 
@@ -842,6 +1867,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._dispatch("POST")
+
+
+def _byte_range(header, size: int):
+    """(first, last) of a single `bytes=` range inside a file of `size` bytes, "unsatisfiable" when it starts past the
+    end, None when there is no range or the header cannot be read (the caller then sends the whole file)."""
+    m = re.fullmatch(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", header or "")
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    a, b = m.group(1), m.group(2)
+    if not a:                                    # -n: the last n bytes
+        n = int(b)
+        return "unsatisfiable" if n == 0 or size == 0 else (max(size - n, 0), size - 1)
+    first = int(a)
+    last = int(b) if b else size - 1
+    if b and last < first:
+        return None
+    if first >= size:
+        return "unsatisfiable"
+    return first, min(last, size - 1)
 
 
 class Server(ThreadingHTTPServer):

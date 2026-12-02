@@ -1,0 +1,70 @@
+name: Share a mod
+description: Put a mod you made on the list every Show Mod Manager player can add from.
+title: "Share: "
+labels: ["shared mod"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing. Make the zip with **SHARE** on the manager's MODS screen, then attach it below.
+        Once it has been checked, it is added to the list under GET MODS → SHARED BY PLAYERS.
+  - type: input
+    id: name
+    attributes:
+      label: Mod name
+      placeholder: Night Game Scoreboard
+    validations:
+      required: true
+  - type: input
+    id: author
+    attributes:
+      label: Made by
+      description: The name players will see on the mod's card.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: kinds
+    attributes:
+      label: What it changes
+      multiple: true
+      options:
+        - Uniforms
+        - Rosters
+        - Scorebug
+        - Stadiums
+        - Bats and gear
+        - Menus
+        - Code
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: One or two sentences about what players see in the game.
+    validations:
+      required: true
+  - type: textarea
+    id: zip
+    attributes:
+      label: The share zip
+      description: Drag the zip from the "Shared mods" folder here, or paste a link to it.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it
+      options:
+        - label: I made this mod, or I have the maker's permission to share it.
+          required: true
+        - label: It is tested in the game.
+          required: true

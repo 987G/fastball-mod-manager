@@ -7,13 +7,16 @@ r"""Release assets from an exported tree (tools/export.py) and a built runtime (
 Writes into --out:
   ShowModManager-<tag>.zip   the exported manager, python/ (python.org's embeddable Python, pinned below, its ._pth
                              listing python3XX.zip, . and ..: the manager folder), release.json ({"repo", "tag",
-                             "fastball"}), the tree's LICENSE and THIRD_PARTY_NOTICES.md, and the launcher exe when
-                             given
+                             "fastball"}), the tree's LICENSE, THIRD_PARTY_NOTICES.md and guides/*.md, and the launcher exe when
+                             given; with the vgmstream hook on (tools/release-config.json "vgmstream": "include"
+                             true, off until a vgmstream download is approved), the pinned vgmstream zip's files
+                             under tools/vgmstream/ and its licence texts at the end of THIRD_PARTY_NOTICES.md
   mod-<id>-<tag>.zip         each mod folder of the tree, plus the shared files mods/_shared/shared.json lists for it
                              under _shared/ (a mod zip is installed into mods/<id>/ alone)
   runtime-<fastball>.zip     runtime.json and every file it lists ("+" in the Fastball release becomes "-"), and the
                              tree's THIRD_PARTY_NOTICES.md (the library holds Fastball's code and what it uses)
-  index.json                 {"release", "fastball", "runtime": {"file", "sha256", "size"}, "mods": [{"id", "name",
+  index.json                 {"release", "fastball", "runtime": {"file", "sha256", "size"}, "manager": {the same,
+                             for the ShowModManager zip: the manager updates itself from it}, "mods": [{"id", "name",
                              "version", "description", "art", "card", "features", "parts", "file", "sha256",
                              "size"}]}: what the manager's mod picker shows, read by the exported manager's own loader
                              ("version" is the mod's own from its mod.json, else the release tag)
@@ -57,6 +60,12 @@ _PTH = re.compile(r"(python3\d+)\._pth\Z")
 DATE = (2026, 1, 1, 0, 0, 0)  # every zip entry's date: the same zip from the same files
 BLOCK = 1 << 20
 _loads = itertools.count()
+
+
+VGMSTREAM_DIR = "tools/vgmstream"     # in the manager zip; app/sounds.py looks for vgmstream-cli.exe there
+VGMSTREAM_CLI = "vgmstream-cli.exe"
+_LICENCE = re.compile(r"(^|/)(COPYING|LICEN[CS]E)[^/]*$|(^|/)licen[cs]es?/[^/]+$", re.I)
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class PackageError(Exception):
@@ -111,6 +120,80 @@ def fetch(url: str, sha256: str, cache: Path = CACHE) -> Path:
         raise PackageError(f"{url}: sha256 {got}, pinned {sha256}; not used")
     os.replace(part, path)
     return path
+
+
+# -- vgmstream (the SOUNDS screen's decoder for ATRAC9 and banks) ------------------------------------------
+def release_config(tools: Path) -> dict:
+    """tools/release-config.json beside this file ({} when it is not there)."""
+    try:
+        return json.loads((Path(tools) / "release-config.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as err:
+        raise PackageError(f"release-config.json can't be read: {err}") from None
+
+
+def vgmstream_pin(config: dict) -> dict | None:
+    """The vgmstream download to bundle, or None while its "include" is false (the default)."""
+    block = config.get("vgmstream") if isinstance(config, dict) else None
+    if not isinstance(block, dict) or block.get("include") is False:
+        return None
+    if block.get("include") is not True:
+        raise PackageError('release-config.json: vgmstream "include" must be true or false')
+    url, digest, tag = block.get("url"), block.get("sha256"), block.get("tag")
+    if not (isinstance(url, str) and url.startswith("https://") and url.endswith(".zip")):
+        raise PackageError("release-config.json: vgmstream url must be an https:// link to a .zip")
+    if not (isinstance(digest, str) and _SHA.match(digest)):
+        raise PackageError("release-config.json: vgmstream sha256 must be 64 lower-case hex digits")
+    if not (isinstance(tag, str) and tag):
+        raise PackageError("release-config.json: vgmstream tag must name the release")
+    return block
+
+
+def _vgm_read(zip_path: Path) -> dict:
+    """{posix name inside the zip: bytes} of every file, refusing names that leave the folder."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            out = {}
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename.replace("\\", "/")
+                parts = name.split("/")
+                if name.startswith("/") or ":" in name or any(p in ("", ".", "..") for p in parts):
+                    raise PackageError(f"the vgmstream zip holds {info.filename!r}, a name outside its folder")
+                out[name] = zf.read(info)
+    except (OSError, zipfile.BadZipFile) as err:
+        raise PackageError(f"the vgmstream zip {zip_path} is not a usable zip: {err}") from None
+    if VGMSTREAM_CLI not in out:
+        raise PackageError(f"the vgmstream zip has no {VGMSTREAM_CLI} at its top")
+    if not [n for n in out if _LICENCE.search(n)]:
+        raise PackageError("the vgmstream zip has no licence text (COPYING or LICENSE), which must ship with it")
+    return out
+
+
+def vgmstream_members(zip_path: Path) -> dict:
+    """{tools/vgmstream/<name>: bytes} for the manager zip."""
+    return {f"{VGMSTREAM_DIR}/{name}": data for name, data in _vgm_read(zip_path).items()}
+
+
+def vgmstream_files(zip_path: Path) -> dict:
+    """{tools/vgmstream/<name>: sha256}: made by vgmstream's builders, so tools/release.py leaves them to its path
+    rules (as with the embeddable Python)."""
+    return {name: hashlib.sha256(data).hexdigest() for name, data in vgmstream_members(zip_path).items()}
+
+
+def vgmstream_notice(zip_path: Path, pin: dict) -> str:
+    """The THIRD_PARTY_NOTICES.md section: where vgmstream comes from and every licence text in its zip."""
+    files = _vgm_read(zip_path)
+    lines = ["", "## vgmstream", "",
+             f"The manager zip holds `{VGMSTREAM_DIR}/`: vgmstream's command-line decoder, used by the SOUNDS screen "
+             f"for sounds in ATRAC9 and sound banks, unchanged from its official Windows build {pin['tag']} "
+             f"({pin['url']}, sha256 `{pin['sha256']}`). Source: https://github.com/vgmstream/vgmstream", ""]
+    for name in sorted(n for n in files if _LICENCE.search(n)):
+        text = files[name].decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n")
+        lines += [f"### {name}", "", "```", text, "```", ""]
+    return "\n".join(lines)
 
 
 # -- zips ------------------------------------------------------------------------------------------------
@@ -261,7 +344,8 @@ def _mod_entry(app, mod, tag: str) -> dict:
     return entry
 
 
-def _plan(app, tree: Path, runtime: Path, tag: str, repo: str, embed: Path, launcher: Path | None) -> dict:
+def _plan(app, tree: Path, runtime: Path, tag: str, repo: str, embed: Path, launcher: Path | None,
+          vgmstream: Path | None = None, vgmstream_pin_: dict | None = None) -> dict:
     """{zip name: members} and the index without files, every check made; nothing written."""
     _plain(tag, "the release tag", app.releases._TAG)
     if not (isinstance(repo, str) and app.releases._REPO.match(repo)):
@@ -297,6 +381,15 @@ def _plan(app, tree: Path, runtime: Path, tag: str, repo: str, embed: Path, laun
     manager = _files(tree / "manager")
     manager.update(_embed_members(embed))
     manager.update(notices)
+    guides = tree / "guides"     # docs/public/guides: SETTINGS > GUIDES opens this copy beside the manager
+    if guides.is_dir():
+        manager.update({f"guides/{p.name}": p for p in sorted(guides.iterdir()) if p.is_file() and p.suffix == ".md"})
+    if vgmstream is not None:
+        if not vgmstream_pin_:
+            raise PackageError("a vgmstream zip needs its pin (release-config.json) for the notices")
+        manager.update(vgmstream_members(Path(vgmstream)))
+        manager[THIRD_PARTY] = (Path(notices[THIRD_PARTY]).read_text(encoding="utf-8").rstrip("\n") + "\n"
+                                + vgmstream_notice(Path(vgmstream), vgmstream_pin_) + "\n").encode("utf-8")
     manager[RELEASE_INFO] = (json.dumps({"repo": repo, "tag": tag, "fastball": fastball}, indent=1)
                              + "\n").encode("utf-8")
     if launcher is not None:
@@ -332,14 +425,14 @@ def _verify(app, folder: Path, index: dict, manager_zip: str) -> None:
 
 
 def package(tree: Path, runtime: Path, version: str, repo: str, out: Path, embed: Path,
-            launcher: Path | None = None) -> dict:
+            launcher: Path | None = None, vgmstream: Path | None = None, vgmstream_pin: dict | None = None) -> dict:
     """Write the release into `out` (new or empty) and return its index; PackageError, `out` untouched,
     when a check fails. `embed` is the embeddable Python zip (fetch(*EMBED) in main)."""
     tree, out = Path(tree), Path(out).absolute()
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise PackageError(f"{out} is not empty; package into a new or empty folder")
     app = manager_code(tree)
-    plan = _plan(app, tree, Path(runtime), version, repo, Path(embed), launcher)
+    plan = _plan(app, tree, Path(runtime), version, repo, Path(embed), launcher, vgmstream, vgmstream_pin)
     stage = out.parent / f".{out.name}.partial"
     if stage.exists():
         shutil.rmtree(stage)
@@ -347,6 +440,7 @@ def package(tree: Path, runtime: Path, version: str, repo: str, out: Path, embed
     try:
         written = {name: _write_zip(stage / name, members) for name, members in plan["zips"].items()}
         index = {"release": plan["tag"], "fastball": plan["fastball"], "runtime": written[plan["runtime"]],
+                 "manager": written[f"ShowModManager-{plan['tag']}.zip"],
                  "mods": [dict(entry, **written[name]) for name, entry in plan["mods"]]}
         (stage / INDEX).write_text(json.dumps(index, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         _verify(app, stage, index, f"ShowModManager-{plan['tag']}.zip")
@@ -375,7 +469,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         embed = fetch(*EMBED, cache=args.cache)
-        index = package(args.tree, args.runtime, args.version, args.repo, args.out, embed, args.launcher)
+        pin = vgmstream_pin(release_config(Path(__file__).resolve().parent))
+        vgm = fetch(pin["url"], pin["sha256"], cache=args.cache) if pin else None
+        index = package(args.tree, args.runtime, args.version, args.repo, args.out, embed, args.launcher, vgm, pin)
     except PackageError as err:
         print(f"package refused: {err}", file=sys.stderr)
         return 1

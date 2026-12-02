@@ -15,7 +15,7 @@ from app import builder, config, launcher, mods, patchsets, procs, toolkit
 from tests.test_toolkit import FASTBALL, make_install, make_runtime, make_setup, sha
 
 OLD = {"main": "a" * 40, "fakeserver/login-probe": "b" * 40, "mod/pitch-types": "c" * 40}
-NEW = dict(OLD, **{"mod/pitch-types": "d" * 40})
+NEW = dict(OLD, **{"mod/pitch-types": "d" * 40, "mod/code-menu": "7" * 40})  # code-menu: in every dev build (state)
 BRANCHES = ["fakeserver/login-probe", "mod/pitch-types"]
 REAL_RUN_GEN = builder._run_gen
 
@@ -508,8 +508,8 @@ class CodePatchBuildTests(_BuildCase):
         (mods_dir / "plain" / "mod.json").write_text('{"name": "Plain", "order": 5}')
         self._build()
         combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
-        self.assertEqual(combined, f"# --- aaa: {a}\nset a MLB_A 0\nsite a main 10 1 2\n"
-                                   f"# --- bbb: {b}\nset b MLB_B 1\n")
+        self.assertEqual(combined, f"# --- aaa: {a}\nset a MLB_A 0\nsite a main 10 1 2\n#: a: Part of aaa.\n"
+                                   f"# --- bbb: {b}\nset b MLB_B 1\n#: b: Part of bbb.\n")
         argv = self.gen.calls[0]
         self.assertEqual(argv[-2:], ["--patches", str(self.tmp / "patches.txt")])
         self.assertTrue((self._gen_dir() / "layout.h").is_file())
@@ -676,7 +676,7 @@ class BuiltinPatchTests(_BuildCase):
         combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
         self.assertEqual(combined,
                          f"# --- built-in (tools/data/patches-{builder.GAME_VERSION}.txt)\n"
-                         f"{BUILTIN}# --- speed: {mod}\nset ev MLB_EV 1\n")
+                         f"{BUILTIN}# --- speed: {mod}\nset ev MLB_EV 1\n#: ev: Part of speed.\n")
         self.assertEqual(self.gen.calls[0][-2:], ["--patches", str(self.tmp / "patches.txt")])
 
     def test_builtin_alone_is_passed_to_gen(self):
@@ -742,6 +742,165 @@ class BuiltinPatchTests(_BuildCase):
         self.assertIn("built-in", str(ctx.exception).splitlines()[0])
 
 
+def _code_mod(mods_dir: Path, mod_id: str, files: dict, order: int) -> Path:
+    folder = mods_dir / mod_id
+    (folder / "code").mkdir(parents=True)
+    (folder / "mod.json").write_text(json.dumps({"name": mod_id, "order": order}), encoding="utf-8")
+    for name, text in files.items():
+        (folder / "code" / name).write_text(text, encoding="utf-8")
+    return folder / "code"
+
+
+class CodeFolderBuildTests(_BuildCase):
+    """code/*.patch files go into the build; sets that can't run here are left out of it."""
+
+    _ok_build = CodePatchBuildTests._ok_build
+    _build = CodePatchBuildTests._build
+
+    def setUp(self):
+        super().setUp()
+        from tests.nso_fixtures import make_nso, words
+        from app import nso
+        self.exefs_main.write_bytes(make_nso(words(0x11111111, 0x22222222)))
+        nso.forget()
+
+    def test_needed_hash_same_as_before(self):
+        _patch_mod(self.settings.mods, "speed", "set ev MLB_EV 1\nsite ev main 0 11111111 2\n", 30)
+        text, _ = patchsets.combine(builder.mods.load_all(self.settings))
+        st = builder.state(self.settings)
+        self.assertEqual(st["needed"]["patches"], hashlib.sha256(text.encode("utf-8")).hexdigest())
+        self.assertEqual(st["code_left_out"], {})
+
+    def test_build_leaves_out_sets(self):
+        code = _code_mod(self.settings.mods, "theirs", {
+            "a.patch": "set fits MLB_FITS 0\nsite fits main 4 22222222 22222222\n"
+                       "set moved MLB_MOVED 0\nsite moved main 4 99999999 1\n"
+                       "set dial MLB_DIAL 0\nsite dial main 0 11111111 $dial:s1 11111111\n"}, 30)
+        from app import codemods
+        for name in ("fits", "moved", "dial"):
+            codemods.set_switch(self.settings, "theirs", name, True)
+        logged, _ = self._build()
+        combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# --- theirs: {code / 'a.patch'}\n", combined)
+        self.assertIn("site fits main 4 22222222 22222222", combined)
+        self.assertNotIn("moved", combined)
+        self.assertNotIn("dial", combined)
+        self.assertTrue(any("Left out the code mod moved" in line and "another game version" in line
+                            for line in logged), logged)
+        with mock.patch("app.builder._runtime_branches", return_value=BRANCHES):
+            st = builder.state(self.settings)
+        self.assertTrue(st["up_to_date"], st)
+        self.assertEqual(sorted(st["code_left_out"]), ["theirs/dial", "theirs/moved"])
+        self.assertEqual([s["name"] for s in st["patch_sets"]], ["fits"])
+
+    def test_imported_mod_keeps_only_set_and_site_lines(self):
+        _patch_mod(self.settings.mods, "shared", "# notes\nset a MLB_A 0\nsite a main 0 11111111 1\n", 30)
+        _patch_mod(self.settings.mods, "spinny", "set b MLB_B 0\nsite b main 0 11111111 1\nspin main 100 104\n", 40)
+        from app import codemods
+        for mod_id, name in (("shared", "a"), ("spinny", "b")):
+            codemods.mark_imported(self.settings, mod_id)
+            codemods.set_switch(self.settings, mod_id, name, True)
+        logged, _ = self._build()
+        combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
+        self.assertIn("site a main 0 11111111 1", combined)
+        self.assertNotIn("spin", combined)          # a file with a line that acts without a switch: left out whole
+        self.assertNotIn("set b", combined)
+        self.assertTrue(any("Left out the code mod b" in line for line in logged), logged)
+
+    def test_taken_code_set_does_not_stop_the_build(self):
+        _patch_mod(self.settings.mods, "ours", "set same MLB_SAME 1\n", 10)
+        _code_mod(self.settings.mods, "theirs", {"a.patch": "set same MLB_OTHER 0\n"}, 30)
+        self._build()
+        combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
+        self.assertEqual(combined.count("set same"), 1)
+
+    def test_switch_change_of_a_code_set_needs_a_rebuild(self):
+        _code_mod(self.settings.mods, "theirs", {"a.patch": "set a MLB_A 0\nsite a main 4 22222222 22222222\n"}, 30)
+        self._build()
+        self.assertFalse((self.tmp / "patches.txt").exists())   # nothing switched on: not built in
+        from app import codemods
+        codemods.set_switch(self.settings, "theirs", "a", True)
+        with mock.patch("app.builder._runtime_branches", return_value=BRANCHES):
+            self.assertFalse(builder.state(self.settings)["up_to_date"])
+
+    def test_generator_failure_at_an_imported_set_leaves_it_out_and_builds_again(self):
+        from app import codemods
+        own = _patch_mod(self.settings.mods, "ours", "set mine MLB_MINE 1\nsite mine main 0 11111111 11111111\n", 10)
+        _code_mod(self.settings.mods, "theirs", {"a.patch": "set bad MLB_BAD 0\nsite bad main 4 22222222 1\n"}, 30)
+        codemods.mark_imported(self.settings, "theirs")
+        codemods.set_switch(self.settings, "theirs", "bad", True)
+        real = self.gen
+
+        def gen(argv, cwd, log):
+            text = (self.tmp / "patches.txt").read_text(encoding="utf-8")
+            if "site bad" in text:
+                real.calls.append(list(argv))
+                no = text.splitlines().index("site bad main 4 22222222 1") + 1
+                return 1, f"Traceback\nrecomp.patches.PatchError: {self.tmp / 'patches.txt'}:{no}: the alternatives write different flags\n"
+            return real(argv, cwd, log)
+        with mock.patch("app.builder._run_gen", gen):
+            logged, run_build = self._build()
+        run_build.assert_called_once()
+        combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
+        self.assertIn("site mine main 0", combined)
+        self.assertNotIn("site bad", combined)
+        self.assertTrue(any("Left out the code mod bad" in line for line in logged), logged)
+        cs = next(c for c in codemods.plan(self.settings, builder.mods.load_all(self.settings)) if c.name == "bad")
+        self.assertEqual(cs.problem, "failed")
+        self.assertIn("different flags", codemods.row_text(cs))
+        with mock.patch("app.builder._runtime_branches", return_value=BRANCHES):
+            self.assertTrue(builder.state(self.settings)["up_to_date"])
+
+    def test_generator_failure_at_our_own_set_stops_the_build(self):
+        _patch_mod(self.settings.mods, "ours", "set mine MLB_MINE 1\nsite mine main 0 11111111 2\n", 10)
+
+        def gen(argv, cwd, log):
+            return 1, f"recomp.patches.PatchError: {self.tmp / 'patches.txt'}:3: the alternatives write different flags\n"
+        with mock.patch("app.builder._run_gen", gen), self.assertRaises(builder.BuildFailed):
+            self._build()
+
+    def _two_guests(self):
+        from app import codemods
+        _patch_mod(self.settings.mods, "ours", "set mine MLB_MINE 1\nsite mine main 0 11111111 11111111\n", 10)
+        _code_mod(self.settings.mods, "theirs", {"a.patch": "set g1 MLB_G1 0\nsite g1 main 4 22222222 22222222\n"
+                                                            "set g2 MLB_G2 0\nsite g2 main 4 22222222 1\n"}, 30)
+        codemods.mark_imported(self.settings, "theirs")
+        for name in ("g1", "g2"):
+            codemods.set_switch(self.settings, "theirs", name, True)
+        return codemods
+
+    def test_untraced_failure_retries_without_their_code(self):
+        codemods = self._two_guests()
+        real = self.gen
+
+        def gen(argv, cwd, log):   # fails, naming no line or address, while their code is in
+            if "site g" in (self.tmp / "patches.txt").read_text(encoding="utf-8"):
+                return -1073741819, "Traceback\nMemoryError\n"
+            return real(argv, cwd, log)
+        with mock.patch("app.builder._run_gen", gen):
+            logged, run_build = self._build()
+        run_build.assert_called_once()
+        combined = (self.tmp / "patches.txt").read_text(encoding="utf-8")
+        self.assertIn("site mine main 0", combined)
+        self.assertNotIn("site g", combined)
+        rows = {c.name: c for c in codemods.plan(self.settings, builder.mods.load_all(self.settings))}
+        for name in ("g1", "g2"):
+            self.assertEqual(codemods.row_text(rows[name]),
+                             "The game couldn't be built with this code mod switched on, so it was left out this time.")
+        self.assertIsNone(rows["mine"].problem)
+        with mock.patch("app.builder._runtime_branches", return_value=BRANCHES):
+            self.assertTrue(builder.state(self.settings)["up_to_date"])
+
+    def test_untraced_failure_that_stays_stops_and_records_nothing(self):
+        codemods = self._two_guests()
+
+        def gen(argv, cwd, log):
+            return 1, "Traceback\nMemoryError\n"
+        with mock.patch("app.builder._run_gen", gen), self.assertRaises(builder.BuildFailed):
+            self._build()
+        self.assertEqual(codemods.load_state(self.settings)["failed"], {})
+
+
 class SwitchOnlyBuildTests(_BuildCase):
     """A mod with runtime env but no branch is never merged and never breaks a build."""
 
@@ -759,7 +918,7 @@ class SwitchOnlyBuildTests(_BuildCase):
     def test_switch_only_mod_is_not_a_runtime_branch(self):
         self.assertEqual(builder._runtime_branches(self.settings), [])
         st = builder.state(self.settings)
-        self.assertEqual(set(st["needed"]), {"main", "exefs"})
+        self.assertEqual(set(st["needed"]), {"main", "exefs", builder.CODE_MENU_BRANCH})
 
     def test_build_merges_no_branch_for_it(self):
         git = FakeGit(conflicts={"mod/pitch-types": ["runtime/x.c"]})
@@ -768,9 +927,29 @@ class SwitchOnlyBuildTests(_BuildCase):
             builder.build(["mod/pitch-types"], self.settings, lambda line: None,
                           optional=frozenset({"mod/pitch-types"}))
         merges = [c[2] for c in git.calls if c[:2] == ["merge", "--no-edit"]]
-        self.assertEqual(merges, ["mod/pitch-types"])
+        self.assertEqual(merges, ["mod/pitch-types", builder.CODE_MENU_BRANCH])
         info = json.loads((self.settings.build_out / "build-info.json").read_text())
         self.assertEqual(info["left_out"]["mod/pitch-types"]["mods"], [])
+
+    def test_every_dev_build_merges_the_code_menu(self):
+        git = FakeGit()
+        with mock.patch("app.builder._git", git), \
+                mock.patch("app.builder._run_build", side_effect=self._ok_build):
+            builder.build([], self.settings, lambda line: None)
+        self.assertEqual(git.merged, [builder.CODE_MENU_BRANCH])
+        self.assertEqual(builder.CODE_MENU_BRANCH, "mod/code-menu")
+        self.assertTrue(builder.state(self.settings)["up_to_date"])
+
+    def test_a_clone_without_the_code_menu_still_builds(self):
+        git = FakeGit()
+        heads = lambda branches, s, missing_ok=(): {b: builder.MISSING if b == builder.CODE_MENU_BRANCH else NEW[b] for b in branches}
+        with mock.patch("app.builder._git", git), mock.patch("app.builder.heads", side_effect=heads), \
+                mock.patch("app.builder._run_build", side_effect=self._ok_build):
+            builder.build([], self.settings, lambda line: None)
+            self.assertTrue(builder.state(self.settings)["up_to_date"])
+        self.assertEqual(git.merged, [])
+        info = json.loads((self.settings.build_out / "build-info.json").read_text())
+        self.assertEqual(info["left_out"][builder.CODE_MENU_BRANCH]["reason"], "branch not found")
 
 
 BRANCHES3 = BRANCHES + ["mod/pitch-speed"]
@@ -837,8 +1016,8 @@ class LeaveOutTests(_BuildCase):
         git = FakeGit({"mod/pitch-types": ["runtime/mlb/boot.c"]})
         logged = self._build(git, frozenset({"mod/pitch-types"}))
         merges = [c[2] for c in git.calls if c[:2] == ["merge", "--no-edit"]]
-        # required branches first, then the optional ones, each group in mod order
-        self.assertEqual(merges, ["fakeserver/login-probe", "mod/pitch-speed", "mod/pitch-types"])
+        # required branches first, then the optional ones, each group in mod order; the code menu's last
+        self.assertEqual(merges, ["fakeserver/login-probe", "mod/pitch-speed", "mod/pitch-types", builder.CODE_MENU_BRANCH])
         self.assertIn(["merge", "--abort"], git.calls)
         self.assertFalse(any(c[0] == "checkout" for c in git.calls))
         self.assertTrue(any(line.startswith("Left out mod/pitch-types") and "runtime/mlb/boot.c" in line
@@ -856,7 +1035,7 @@ class LeaveOutTests(_BuildCase):
         git = FakeGit(clash={("mod/pitch-speed", "mod/pitch-types"): ["runtime/mlb/boot.c"],
                              ("mod/pitch-types", "mod/pitch-speed"): ["runtime/mlb/boot.c"]})
         self._build(git, frozenset({"mod/pitch-types"}))
-        self.assertEqual(git.merged, ["fakeserver/login-probe", "mod/pitch-speed"])
+        self.assertEqual(git.merged, ["fakeserver/login-probe", "mod/pitch-speed", builder.CODE_MENU_BRANCH])
         self.assertEqual(set(self._info()["left_out"]), {"mod/pitch-types"})
 
     def test_left_out_mods_patch_file_is_not_in_patches_txt(self):

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import applier, builder, config, mods, packs, patchsets, procs, profiles
+from . import applier, builder, codemods, config, layer, library, mods, mtsm, packs, procs, profiles
 from .config import Settings
 
 LOG_LINES = 500
@@ -59,8 +59,11 @@ class Session:
             return {"status": self.status, "message": self.message, "log": list(self.log)}
 
 
-class _Stop(Exception):
-    """Ends a Play with status error and this message."""
+class PlayStopped(Exception):
+    """Ends a Play with status error and this message (apply_only raises it too)."""
+
+
+_Stop = PlayStopped
 
 
 def _norm(value: str) -> str:
@@ -120,29 +123,116 @@ def play_note(games: list[dict]) -> str | None:
             f"Play works if no mod files need changing.")
 
 
-def missing_needs(selected, all_mods: list) -> str | None:
+def missing_needs(selected, all_mods: list, cant_run=frozenset()) -> str | None:
     """Why Play cannot start this selection: the first selected mod (in mod order) that
-    needs a mod which is off or missing, as one sentence; None when every need is met."""
+    needs a mod which is off or missing, as one sentence; None when every need is met.
+    A mod in `cant_run` (codemods.cant_run_mods: no switch, it changes nothing) is off for this:
+    its own needs don't count, and a need on it is met."""
     by_id = {m.id: m for m in all_mods}
     for mod in all_mods:
-        if mod.id not in selected:
+        if mod.id not in selected or mod.id in cant_run:
             continue
         for need in mod.needs:
             if need not in by_id:
                 return f"{mod.name} needs the mod {need!r}, which is not in the mods folder."
-        off = [by_id[n].name for n in mod.needs if n not in selected]
+        off = [by_id[n].name for n in mod.needs if n not in selected and n not in cant_run]
         if off:
             return f"{mod.name} needs {' and '.join(off)} switched on."
     return None
 
 
+def layer_block(selected, all_mods: list, settings: Settings) -> str | None:
+    """Why Play cannot start this selection because of game files: a selected mod that cannot be
+    switched on here (blocked parts, or an always-off folder), or a script mod whose "touches" names
+    a game file a game-file mod also changes. One sentence, None when there is no such problem."""
+    ordered = [m for m in library.ordered(all_mods, settings) if m.id in selected]
+    for mod in ordered:
+        reason = mods.unavailable_reason(mod)
+        if reason:
+            return reason if reason.startswith(mod.name) else f"{mod.name}: {reason}"
+    wanted = [m for m in ordered if mods.is_layer_mod(m)]
+    by_id = {m.id: m for m in wanted}
+    try:
+        plan = layer.targets(wanted) if any(m.touches for m in ordered) else {}
+    except layer.LayerError as err:   # a picture outside a texture pack folder
+        return str(err)
+    for mod in ordered:
+        for rel in mod.touches if not mods.is_layer_mod(mod) else []:
+            target = plan.get(packs.key(rel))
+            if target is not None:
+                winner = by_id[target.parts[-1].mod_id]
+                return f"{mod.name} and {winner.name} both change {rel}; switch one of them off."
+    return None
+
+
+def mtsm_block(selected, all_mods: list, settings: Settings) -> str | None:
+    """Why Play cannot start because Mod the Show Manager changed a game file one of the selected
+    mods also sets: the layer would take that file's original from the wrong place. One sentence,
+    None when there is no such file."""
+    found = mtsm.find(settings)
+    if found is None or not found.backups:
+        return None
+    changed = {packs.key(rel) for rel in found.backups}
+    wanted = [m for m in library.ordered(all_mods, settings) if m.id in selected and mods.is_layer_mod(m)]
+    for k, target in layer.targets(wanted).items():
+        if k in changed:
+            return (f"Mod the Show Manager changed {target.rel}. "
+                    "Press UNDO ITS CHANGES on HOME first, then Play again.")
+    return None
+
+
+def files_block(selected, all_mods: list, settings: Settings) -> str | None:
+    """Every check Play makes on the game files of `selected` before it changes any: a mod that
+    cannot be switched on or whose script and game files clash (layer_block), a file Mod the Show
+    Manager changed (mtsm_block), a file a game-file mod replaces that the game does not have, and
+    every texture picture (layer.check_texture_plan: a name the pack has, a format the manager can
+    write, a size it can read), every roster file (layer.check_roster_plan: carried out in
+    memory; what it cuts, clamps or skips is a note, not a reason to stop) and every layout recipe
+    (layer.check_layout_plan), imported font (layer.check_font_plan) and sound put in a bank
+    (layer.check_sound_plan). One sentence naming the mods, None when all is well. Remove and
+    update share it with Play."""
+    why = layer_block(selected, all_mods, settings)
+    if why:
+        return why
+    try:
+        why = mtsm_block(selected, all_mods, settings)
+        if why:
+            return why
+        wanted = applier.layer_mods(set(selected), all_mods, settings)
+        for mod in wanted:
+            rel = next(iter(layer.missing_files(settings, mod)), None)
+            if rel is not None:
+                return applier.missing_text(mod, rel)
+        layer.check_texture_plan(settings, wanted)
+        layer.check_roster_plan(settings, wanted)
+        layer.check_layout_plan(settings, wanted)
+        layer.check_font_plan(settings, wanted)
+        layer.check_sound_plan(settings, wanted)
+    except (layer.LayerError, packs.PackError, OSError) as err:
+        return applier.layer_text(err)
+    return None
+
+
 def uses_combined_exe(selected: set[str], all_mods: list, settings: Settings) -> bool:
     """Whether Play runs the combined exe: a selected mod has code in it (a runtime
-    branch or code patches), or the setting says always. A switch-only runtime (env_on /
+    branch, our own code patches, or a code folder's / someone else's set switched on), or the setting says always. A switch-only runtime (env_on /
     env_off, no branch) switches code the port has built in: the install's exe has it too."""
-    return settings.always_combined_exe or any(
-        mod.id in selected and ((mod.runtime and mod.runtime.get("branch")) or mod.patches)
-        for mod in all_mods)
+    if settings.always_combined_exe:
+        return True
+    imported = None
+    for mod in all_mods:
+        if mod.id not in selected:
+            continue
+        if mod.runtime and mod.runtime.get("branch"):
+            return True
+        if mod.patches or mod.code is not None:
+            if imported is None:
+                imported = set(codemods.load_state(settings)["imported"])
+            if mod.patches and mod.id not in imported:   # our own code patches: as before, without reading them
+                return True
+            if mod.id in codemods.built_mods(settings, all_mods, set(selected)):
+                return True   # someone else's or a code folder's: only with a set switched on
+    return False
 
 
 def build_branches(selected, all_mods: list,
@@ -150,7 +240,7 @@ def build_branches(selected, all_mods: list,
     """(branches, optional) for builder.build: every mod's runtime branch in mod order
     (each once), and those that belong only to mods that are off (the build may leave
     such a branch out when it will not merge). None in player mode: the release's
-    prebuilt runtime holds the mods' code."""
+    prebuilt runtime holds the mods' code. builder.build adds the code menu's branch itself."""
     if settings is not None and config.mode(settings) == "player":
         return [], frozenset()
     branches, required = [], set()
@@ -182,17 +272,15 @@ def exe_for(selected: set[str], all_mods: list, settings: Settings) -> Path:
 
 
 def launch_env(selected: set[str], all_mods: list, settings: Settings, profile) -> dict[str, str]:
-    """The game's environment: the install's paths, every code patch set's switch ("1"
-    when its mod is selected, else "0"), then the manifests' env_on / env_off, which win."""
+    """The game's environment: the install's paths, every code patch set's switch ("1" when its
+    mod is selected and the set is switched on, codemods.env_values; else "0"), then the manifests'
+    env_on / env_off, which win."""
     env = dict(os.environ)
     env["MLB_EXEFS"] = str(Path(settings.game) / "game" / "exefs")
     env["MLB_ROMFS"] = str(Path(settings.game) / "game" / "romfs")
     env["MLB_PROFILE"] = str(profile)
-    for mod in all_mods:
-        if not mod.patches:
-            continue
-        for _, switch, _ in patchsets.read_sets(patchsets.read_text(mod)):
-            env[switch] = "1" if mod.id in selected else "0"
+    sets = codemods.plan(settings, all_mods, builder.builtin_patches(settings))
+    env.update(codemods.env_values(settings, all_mods, set(selected), sets))
     for mod in all_mods:
         if not mod.runtime:
             continue
@@ -288,15 +376,19 @@ def _run_game(exe: Path, env: dict, settings: Settings, session: Session) -> int
         return game.wait()
 
 
-def _play(selected: set[str], settings: Settings, session: Session, servers: list,
-          on_applied: Callable[[], None] | None = None) -> None:
+def _apply_files(selected: set[str], settings: Settings, session: Session,
+                 on_applied: Callable[[], None] | None = None,
+                 check_needs: bool = True) -> tuple[list, Path]:
+    """Play's steps up to and including the file mods' install/uninstall/sync (game files and
+    scripts): (all mods, the profile). Raises _Stop, applier.GameRunning or applier.StepFailed."""
     block, beside = play_gate(procs.running_games(), settings)
     if block:
         raise _Stop(block)
     all_mods = mods.load_all(settings)
-    missing = missing_needs(selected, all_mods) or packs.clash(selected, all_mods)
-    if missing:
-        raise _Stop(missing)
+    blocked = (check_needs and missing_needs(selected, all_mods, codemods.cant_run_ids(
+        settings, all_mods, builder.builtin_patches(settings)))) or files_block(selected, all_mods, settings)
+    if blocked:
+        raise _Stop(blocked)
     profile = profiles.for_selection(selected, all_mods, settings)
     session.set("applying", "Installing and removing file mods ...")
     steps = applier.plan(selected, all_mods, settings, profile)
@@ -310,10 +402,37 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
     # missing own profile would stop ensure() from copying the normal one).
     profiles.ensure(profile, settings, session.add)
     try:
-        applier.apply(steps, all_mods, settings, session.add, profile)
+        applier.apply(steps, all_mods, settings, session.add, profile, selected)
     finally:
         if on_applied is not None:  # the files may have changed, even on a failed step
             on_applied()
+    return all_mods, profile
+
+
+def _code_clash(selected: set[str], settings: Settings) -> None:
+    """Play only (never apply_only, which puts the game back): two of our mods whose switched-on code mods change
+    one instruction stop Play before anything changes."""
+    try:
+        clash = codemods.site_clash(settings, mods.load_all(settings), selected)
+    except (patchsets.PatchSetError, mods.ManifestError):
+        clash = None   # the build or _apply_files reports an unreadable patch file or manifest itself
+    if clash:
+        raise _Stop(clash)
+
+
+def apply_only(selected: set[str], settings: Settings, session: Session,
+               on_applied: Callable[[], None] | None = None, check_needs: bool = True) -> None:
+    """Play's steps up to and including applier.apply: put the game files (and file mods) in line
+    with `selected`, but build nothing and start nothing. check_needs=False skips the "needs a mod
+    that is off" check (putting the game back keeps code-only mods whose file mod went off). Raises
+    what Play stops on (PlayStopped, applier.GameRunning, applier.StepFailed); the caller reports it."""
+    _apply_files(set(selected), settings, session, on_applied, check_needs)
+
+
+def _play(selected: set[str], settings: Settings, session: Session, servers: list,
+          on_applied: Callable[[], None] | None = None) -> None:
+    _code_clash(selected, settings)
+    all_mods, profile = _apply_files(selected, settings, session, on_applied)
 
     exe = exe_for(selected, all_mods, settings)
     if uses_combined_exe(selected, all_mods, settings):
@@ -324,6 +443,8 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
         builder.stage_runtime(settings, session.add)
 
     env = launch_env(selected, all_mods, settings, profile)
+    _write_music_lookup(selected, all_mods, settings, session)
+    cfg = _write_codemods_cfg(selected, all_mods, settings, session, exe, env)
     session.set("starting", "Starting mod servers ...")
     for mod in all_mods:
         if mod.id in selected and mod.server:
@@ -338,6 +459,48 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
     session.add(f"Launching {exe} with profile {profile}")
     code = _run_game(exe, env, settings, session)
     session.add(f"The game exited with code {code}.")
+    if cfg is not None:
+        _read_codemods_cfg(selected, all_mods, settings, session, *cfg)
+
+
+def _write_music_lookup(selected, all_mods, settings: Settings, session: Session) -> None:
+    """Music+'s song list for the game (lookup.tsv); a failure is logged and the game starts with the last one."""
+    try:
+        from .music import lookup
+        if lookup.MOD_ID not in selected:
+            return
+        lookup.write(settings, set(selected), all_mods)
+    except Exception as err:  # noqa: BLE001 - songs must never stop the game from starting
+        session.add(f"Could not write Music+'s song list, so the game starts with the last one: {err}")
+
+
+def _write_codemods_cfg(selected, all_mods, settings: Settings, session: Session, exe: Path,
+                        env: dict) -> tuple[Path, str] | None:
+    """codemods.cfg beside the combined exe (the code mods' switches and dials for the game's list), each switch as
+    the launch environment `env` has it, so the file is what the game runs with; (the folder, the text written), or
+    None when the game runs without the combined exe or the file could not be written (logged)."""
+    if not uses_combined_exe(selected, all_mods, settings):
+        return None
+    try:
+        sets = codemods.plan(settings, all_mods, builder.builtin_patches(settings))
+        text = codemods.cfg_text(settings, all_mods, selected, sets, env=env)
+        codemods.write_cfg(Path(exe).parent, text)
+    except (OSError, patchsets.PatchSetError) as err:
+        session.add(f"Could not write the code mods' settings for the game: {err}")
+        return None
+    return Path(exe).parent, text
+
+
+def _read_codemods_cfg(selected, all_mods, settings: Settings, session: Session, folder: Path, written: str) -> None:
+    """What the game's code mod list changed, into the CODE MODS switches and dials (logged; never fails Play). A row
+    still as it was written is no change."""
+    try:
+        changes = codemods.read_back(settings, all_mods, selected, folder, written=written)
+    except (OSError, ValueError, patchsets.PatchSetError) as err:
+        session.add(f"Could not read back the code mods' settings from the game: {err}")
+        return
+    if changes:
+        session.add("Changed in the game's code mod list: " + ", ".join(changes) + ".")
 
 
 def play(selected: set[str], settings: Settings, session: Session,

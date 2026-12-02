@@ -1,0 +1,56 @@
+/* MUSIC+ screen (music.js): the SOUNDS / GAME FILES look (create.css) plus player cards, song lines and the start-point editor. */
+.pill[hidden] { display: none; }
+.mp-layout.nosid { grid-template-columns: minmax(0, 1fr); }
+.mp-main { overflow-y: auto; }
+.mp-next { color: var(--mint); }
+.mp-setup { flex: none; margin: 0 0 10px; padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); display: flex; flex-direction: column; gap: 8px; }
+.mp-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 6px 16px; }
+.mp-step { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 4px 16px; }
+.mp-step-text { margin: 0; flex: 1 1 320px; font-size: 15px; line-height: 1.4; }
+.mp-step-text a { color: var(--cyan); }
+.mp-path { overflow-wrap: anywhere; user-select: text; color: var(--text-dim); }
+.mp-job { padding: 0 16px; }
+.mp-job.bad { color: var(--warn); }
+.mp-job progress { display: block; width: 100%; margin-top: 4px; accent-color: var(--mint); }
+.mp-missing, .mp-skipped { padding: 0 16px; }
+.mp-missing ul, .mp-skipped ul { margin: 4px 0 8px; padding-left: 20px; font-size: 14px; max-height: 180px; overflow-y: auto; }
+.mp-btns { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 16px 8px; }
+.mp-bar .code-search { margin: 0; flex: 1 1 180px; }
+.mp-team-name { font-size: 18px; }
+.mp-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.mp-body > .cr-h { padding: 0 16px; }
+.mp-player { margin: 0 8px; padding: 6px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.04); display: grid;
+  grid-template-columns: minmax(130px, 190px) minmax(0, 1fr); gap: 4px 12px; align-items: start; }
+.mp-player-head { display: flex; flex-direction: column; gap: 0; }
+.mp-player-name { font-size: 16px; font-weight: 700; overflow-wrap: anywhere; line-height: 1.2; }
+.mp-roles { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mp-rl { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; font-size: 14px; }
+.mp-rl-label { color: var(--text-dim); font-size: 12px; min-width: 88px; }
+.mp-src { color: var(--mint); font-size: 13px; letter-spacing: 0.04em; }
+.mp-rl .btn.small, .mp-song .btn.small { height: 24px; font-size: 12px; padding: 1px 9px 0; }
+.mp-rl .mp-btns { margin-left: auto; gap: 6px; }
+.mp-songs { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.mp-song { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 14px; }
+.mp-song.missing .mp-song-name { text-decoration: line-through; color: var(--text-dim); }
+.mp-song.missing .mp-song-sub { color: var(--warn); }
+.mp-song-name { min-width: 0; max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-songs-all { flex-direction: column; }
+.mp-songs-all .mp-song-name { max-width: 100%; }
+.mp-more { background: none; border: 0; padding: 0; color: var(--cyan); font: inherit; font-size: 13px; cursor: pointer; }
+.mp-more:hover { text-decoration: underline; }
+.mp-none { font-style: italic; }
+.mp-song-sub { font-size: 12px; color: var(--text-dim); }
+.mp-check { display: flex; flex-direction: column; gap: 2px; max-height: 340px; overflow-y: auto; margin: 6px 0; }
+.mp-check-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+.mp-check-row:hover { background: rgba(255, 255, 255, 0.06); }
+.mp-check-row .mp-song-name { flex: 1; }
+.mp-check-row input { accent-color: var(--mint); }
+.mp-side { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+.mp-side select { max-width: 100%; }
+.mp-start { font-size: 16px; }
+.mp-start-val { font-size: 30px; color: var(--mint); font-variant-numeric: tabular-nums; }
+.mp-how { font-style: italic; }
+.mp-audio { width: 100%; min-height: 36px; margin-top: 10px; }
+.mp-audio:not([src]) { display: none; }
+@media (max-width: 900px) { .mp-layout { grid-template-columns: minmax(0, 1fr); } .mp-player { grid-template-columns: minmax(0, 1fr); } }
