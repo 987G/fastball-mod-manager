@@ -303,6 +303,30 @@ class SwitchTests(CodeModsFixture):
         codemods.set_switch(self.settings, "hitting", "fly", False)
         self.assertIsNone(codemods.site_clash(self.settings, all_mods, {"arcade", "hitting"}))
 
+    def test_f4_list_leaves_out_a_set_sharing_a_word_with_another_mods_on_set(self):
+        # Play refuses both on (site_clash), so the in-game list must not offer the other one: switched on there it
+        # would silently do nothing, since the build runs only the first set of a patched word
+        self.make_mod("arcade", {"name": "Arcade", "set_defaults": True},
+                      patches="set grav MLB_GRAV 0\nsite grav main 4 22222222 d503201f\nset bat MLB_BAT 0\n")
+        self.make_mod("hitting", {"name": "Hitting++"},
+                      patches="set fly MLB_FLY 1\nsite fly main 4 22222222 22222222\nset other MLB_O 1\n"
+                              "site other main 8 33333333 33333333\n")
+        all_mods, both = mods.load_all(self.settings), {"arcade", "hitting"}
+
+        def rows(selected=both):
+            return [line for line in codemods.cfg_text(self.settings, all_mods, selected).splitlines()
+                    if not line.startswith("#")]
+        self.assertEqual(rows(), ["bat=0", "fly=1", "other=1"])   # grav shares fly's word: not in the list
+        folder = Path(self._tmp.name) / "build"
+        folder.mkdir()
+        (folder / codemods.CFG).write_text("grav=1\nbat=1\n", encoding="utf-8")   # grav=1 cannot come from the list
+        self.assertEqual(codemods.read_back(self.settings, all_mods, both, folder), ["bat on"])
+        self.assertNotIn("arcade/grav", codemods.load_state(self.settings)["sets"])
+        self.assertEqual(rows({"arcade"}), ["grav=0", "bat=1"])   # Hitting++ off: grav is offered
+        codemods.set_switch(self.settings, "hitting", "fly", False)
+        codemods.set_switch(self.settings, "arcade", "grav", True)   # the other way round: fly is left out
+        self.assertEqual(rows(), ["grav=1", "bat=1", "other=1"])
+
     def test_one_mod_may_put_two_sets_on_one_site(self):
         self.make_mod("arcade", patches="set a MLB_A 1\nsite a main 4 22222222 d503201f\n"
                                         "set b MLB_B 1\nsite b main 4 22222222 22222222\n")

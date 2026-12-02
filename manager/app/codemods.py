@@ -37,7 +37,8 @@ lines of the sets that are built.
 
 Dials (state "dials": {"<mod id>/<dial>": number}) and codemods.cfg: the runtime branch mod/code-menu loads a dial's
 number where a site says $<dial>:s<n> and shows the sets in a list in the game (F4). Before a game the manager writes
-codemods.cfg beside mlb.exe (cfg_text: each set of a switched-on mod in the build, on or off, and each of their dials);
+codemods.cfg beside mlb.exe (cfg_text: each set of a switched-on mod in the build, on or off, and each of their dials;
+not a set sharing a word with a switched-on set of another of our mods, which could only do nothing there);
 the list saves its changes there; after the game read_back takes them into the state. codemods-runs.txt beside it says
 how often each set's code ran (app/lastgame.py reads it).
 
@@ -1044,11 +1045,26 @@ def set_dial(settings: Settings, all_mods, mod_id: str, name: str, value) -> flo
     return v
 
 
+def _ours(cs: CodeSet) -> bool:
+    return not cs.guest and cs.mod_id != patchsets.BUILTIN
+
+
 def _built(settings: Settings, all_mods, selected, sets):
-    """(the sets the in-game list gets: in the build, of a switched-on mod; the state)."""
+    """(the sets the in-game list gets: in the build, of a switched-on mod; the state). A set of our own that changes
+    a word a switched-on set of another of our mods changes is left out: Play refuses both on (site_clash), and
+    switched on in the game it would do nothing, since the build runs only the first set of a patched word."""
     state = load_state(settings)
     sets = plan(settings, all_mods) if sets is None else sets
-    return [cs for cs in sets if cs.mod_id in selected and in_build(cs, selected, state)], state
+    built = [cs for cs in sets if cs.mod_id in selected and in_build(cs, selected, state)]
+    taken: dict[tuple[str, int], set[str]] = {}   # word: the ids of our mods with a switched-on set there
+    for cs in built:
+        if _ours(cs) and is_on(cs, True, state):
+            for module, offset, *_ in cs.sites:
+                taken.setdefault((module, offset), set()).add(cs.mod_id)
+
+    def clashes(cs: CodeSet) -> bool:
+        return _ours(cs) and any(taken.get((m, o), set()) - {cs.mod_id} for m, o, *_ in cs.sites)
+    return [cs for cs in built if not clashes(cs)], state
 
 
 def cfg_text(settings: Settings, all_mods, selected, sets=None, env=None) -> str:
