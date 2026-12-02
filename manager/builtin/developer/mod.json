@@ -1,0 +1,11 @@
+{
+ "art": null,
+ "features": "release/features.md",
+ "name": "Developer",
+ "version": "1",
+ "order": 81,
+ "description": "Test tools left in the game from its development: the makers' UI test screen, extra numbers on player cards and two franchise debug counters. They can misbehave, so try them on a save you can lose. Each starts off; switch it on under CODE MODS.",
+ "patches": "patches.txt",
+ "set_defaults": true,
+ "card": "release/card.json"
+}

@@ -130,7 +130,7 @@ class SamplesTest(unittest.TestCase):
     # ---- the frame ---------------------------------------------------------------------------------------------
     def test_listing_says_what_can_be_made(self):
         got = {s["id"]: s for s in samples.listing(self.settings, self.all_mods())["samples"]}
-        self.assertEqual(set(got), set(samples.SAMPLES) - {"moonshot"})   # no Arcade mod: Moonshot isn't listed
+        self.assertEqual(set(got), set(samples.SAMPLES) - set(samples.PRESETS))   # no Arcade mod: its presets aren't listed
         self.assertIsNone(got["aluminum-bats"]["why"])
         self.assertEqual(got["big-heads"]["why"],
                          "Not ready yet: the game keeps head sizes the same, so this sample isn't offered.")
@@ -287,6 +287,26 @@ class SamplesTest(unittest.TestCase):
         codemods.set_switch(self.settings, "arcade", "pci_lock", True)   # saving the state keeps no preset in it
         saved = json.loads((Path(self.settings.state) / codemods.STATE_FILE).read_text(encoding="utf-8"))
         self.assertNotIn("preset", saved)
+
+    def test_juiced_ball_is_a_preset_over_arcade(self):
+        with self.assertRaisesRegex(samples.SampleError, "Juiced Ball needs the Arcade mod"):
+            self.make("juiced")
+        self.add_arcade()
+        self.make("juiced")
+        mod = self.mod("Juiced Ball")
+        self.assertIsNone(mod.patches)
+        self.assertEqual(mod.needs, ["arcade"])
+        all_mods = self.all_mods()
+        with mock.patch("app.codemods.dials_supported", return_value=True):
+            plan = codemods.plan(self.settings, all_mods)
+            with mock.patch("app.codemods.selected_ids", return_value={"arcade", mod.id}):
+                env = codemods.env_values(self.settings, all_mods, {"arcade", mod.id}, plan)
+                for name in samples.JUICED:
+                    self.assertEqual(env["MLB_ARCADE_" + name.upper()], "1", name)
+                self.assertEqual(env["MLB_ARCADE_BALL_GRAVITY"], "0")      # Moonshot's, not Juiced Ball's
+                cfg = codemods.cfg_text(self.settings, all_mods, {"arcade", mod.id}, plan)
+                for name, value in samples.JUICED.items():
+                    self.assertIn(f"dial.{name}={value:g}", cfg)
 
     def test_preset_reads_are_cached_on_the_folders_stamps(self):
         self.add_arcade()
@@ -470,7 +490,7 @@ class SamplesApiTest(unittest.TestCase):
         self.assertFalse((self.root / "state" / "selection.json").exists())   # a refusal writes nothing
         code, got = self.call("/api/samples")
         self.assertEqual(code, 200)
-        self.assertEqual(len(got["samples"]), len(samples.SAMPLES) - 1)   # Moonshot: only with the Arcade mod
+        self.assertEqual(len(got["samples"]), len(samples.SAMPLES) - len(samples.PRESETS))   # presets: only with Arcade
         code, got = self.call("/api/samples/make", {"id": "aluminum-bats"})
         self.assertEqual((code, got), (200, {"id": "Aluminum Bats"}))
         selection = json.loads((self.root / "state" / "selection.json").read_text(encoding="utf-8"))

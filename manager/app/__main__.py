@@ -287,7 +287,7 @@ def main(serving: threading.Event | None = None) -> int:
     rotate_log(settings)  # only the instance that serves: a second one just shows the window
     updated = selfupdate.recover(settings, lambda line: note(settings, line))
     recover(app)
-    builtin.ensure(settings)  # Music+ comes with the manager (off), once the swaps above are settled
+    builtin.ensure(settings)  # Music+ and Developer come with the manager (off), once the swaps above are settled
     if updated and app.session.status == "idle":
         app.session.set("error" if updated.startswith(selfupdate.UNDO_FAILED) else "idle", updated)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()

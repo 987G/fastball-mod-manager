@@ -500,6 +500,10 @@ class CfgTests(CodeModsFixture):
 
 
 class StartupTests(CodeModsFixture):
+    def setUp(self):
+        super().setUp()
+        self.settings = dataclasses.replace(self.settings, developer_tools=True)   # the box is shown
+
     def test_startup_text_and_file(self):
         self.assertIsNone(codemods.startup_file(self.settings))
         codemods.set_startup(self.settings, "NoTips", True)
@@ -571,6 +575,33 @@ class ScreenWordsTests(CodeModsFixture):
                            ("hr_derby2", "HR derby2"), ("__", "__")):
             with self.subTest(raw):
                 self.assertEqual(codemods.readable_name(raw), shown)
+
+    def test_screen_description_own_line_wins_over_the_managers_note(self):
+        self.make_mod("ours", patches="#: own: Its own words.\nset own MLB_OWN 1\nset plain MLB_PLAIN 1\n"
+                                      "set bare MLB_BARE 1\n")
+        self.make_mod("theirs", code={"a.patch": "set plain2 MLB_THEIRS 0\n"})
+        notes = {"ours/own": "The manager's words.", "ours/plain": "What plain does.", "theirs/plain2": "Not used."}
+        plan = codemods.plan(self.settings, mods.load_all(self.settings))
+        shown = {(cs.mod_id, cs.name): codemods.screen_description(cs, notes) for cs in plan}
+        self.assertEqual(shown[("ours", "own")], "Its own words.")          # a mod's own #: line always wins
+        self.assertEqual(shown[("ours", "plain")], "What plain does.")      # no #: line: the manager's note
+        self.assertEqual(shown[("ours", "bare")], "")                       # neither: nothing (no filler)
+        self.assertEqual(shown[("theirs", "plain2")], "")                   # someone else's set never gets our notes
+
+    def test_codenotes_file_is_plain_short_and_keyed_by_mod_and_set(self):
+        notes = codemods.code_notes()
+        self.assertGreaterEqual(len(notes), 20)
+        for key, text in notes.items():
+            with self.subTest(key):
+                self.assertRegex(key, r"^[a-z0-9][a-z0-9-]*/[A-Za-z0-9_]+$")
+                self.assertTrue(text.endswith("."))
+                self.assertLessEqual(len([s for s in text.split(". ") if s]), 2)
+                self.assertLessEqual(len(text), 240)
+                self.assertNotRegex(text, r"\b(f_7|0x|MLB_)")               # player words, no code words
+        for key in ("pitch-types/pitch_jitter", "perks-plus/perks_umpire", "equipment-plus/pitcher_sleeve",
+                    "bug-fixes/debut_audio", "rotation-order/rotation_order", "longer-leash/leash_late_reward",
+                    "stuff-ovr/stuff_ovr"):
+            self.assertIn(key, notes)
 
     def test_row_note_is_quiet_when_nothing_is_wrong(self):
         runtime = {"branch": "mod/x", "env_on": {"MLB_BY_RUNTIME": "1"}, "env_off": {"MLB_BY_RUNTIME": "0"}}

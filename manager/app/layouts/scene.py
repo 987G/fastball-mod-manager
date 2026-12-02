@@ -2,7 +2,7 @@
 
 build() walks the overlay's node tree the way the game lays it out (MTSM's docs, "UI layouts (IFF0ASSH)"): a node's
 box is relative to its parent; colours multiply down the tree and alpha 0 hides a node and what it holds; a group with
-a colour query draws the plain art inside it in the answer (a team's colour); a switch draws the children no look names
+a colour query paints its uncoloured art in the colour the query returns (a team's colour); a switch draws the children no look names
 plus the look its query picks; an instance draws another asset of the file, its arguments answered in the parent's
 context; a text box shows its words from the .LANG_EN, live values filled in for a pretend game (query.answer); an
 image slot shows the logo its query names. Queries the sandbox can't answer pick look 0 (or what the page forced) and

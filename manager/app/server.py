@@ -234,8 +234,8 @@ class App:
         if not isinstance(body, dict) or not isinstance(body.get("id"), str) \
                 or type(body.get("on")) is not bool:
             raise BadRequest('expected {"id": str, "on": bool}')
-        all_mods = mods.load_all(self.settings)
-        chosen_mod = next((m for m in all_mods if m.id == body["id"]), None)
+        all_mods = mods.load_all(self.settings)   # the hidden ones too: their lines in selection.json are kept
+        chosen_mod = next((m for m in mods.visible(all_mods, self.settings) if m.id == body["id"]), None)
         if chosen_mod is None:
             raise BadRequest(f"unknown mod {body['id']!r}")
         reason = mods.unavailable_reason(chosen_mod) if body["on"] else None
@@ -255,8 +255,8 @@ class App:
         with self._lock:
             self._refreshes += 1
             generation = self._refreshes
-        try:
-            all_mods = mods.load_all(self.settings)
+        try:   # a hidden mod (mods.hidden_ids) counts as off, as at Play
+            all_mods = mods.visible(mods.load_all(self.settings), self.settings)
         except (mods.ManifestError, OSError):
             return
         result, errors, notes = {}, {}, {}
@@ -361,8 +361,8 @@ class App:
         block, beside = launcher.play_gate(out["games_running"], self.settings)
         out["play_block"] = config.NO_GAME_PLAY if out["game_problem"] else block
         out["play_note"] = launcher.play_note(beside)
-        try:
-            all_mods = mods.load_all(self.settings)
+        try:   # a hidden mod (mods.hidden_ids) has no row, is not counted and is not in "selected"
+            all_mods = mods.visible(mods.load_all(self.settings), self.settings)
         except (mods.ManifestError, OSError) as err:
             return dict(out, mods=[], selected=[], build=None, profile=None, error=str(err))
         try:
@@ -427,7 +427,7 @@ class App:
         if config.game_problem(self.settings):
             return HTTPStatus.CONFLICT, {"error": config.NO_GAME_PLAY}
         try:
-            selected = set(self.selected(mods.load_all(self.settings)))
+            selected = set(self.selected(mods.visible(mods.load_all(self.settings), self.settings)))
         except SelectionError as err:
             return HTTPStatus.CONFLICT, {"error": str(err)}
         thread = launcher.start(selected, self.settings, self.session,
@@ -439,7 +439,7 @@ class App:
 
     def build(self) -> tuple[int, dict]:
         settings = self.settings
-        all_mods = mods.load_all(settings)
+        all_mods = mods.visible(mods.load_all(settings), settings)
         branches, optional = launcher.build_branches(set(self._selected_or_none(all_mods)),
                                                      all_mods, settings)
         if not self.session.claim():
@@ -489,14 +489,18 @@ class App:
         except (mods.ManifestError, OSError):
             all_mods = []
         here, on = {m.id: m.version for m in all_mods}, set(self._selected_or_none(all_mods))
-        release = index["release"]
+        release, hidden = index["release"], mods.hidden_ids(settings)
         return HTTPStatus.OK, {"release": release, "mods": [
-            catalog_mod(m, records, here, on, release) for m in index["mods"]]}
+            catalog_mod(m, records, here, on, release) for m in index["mods"] if m.get("id") not in hidden]}
 
     def get_mods(self, body) -> tuple[int, dict]:
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
             raise BadRequest('expected {"ids": [mod id, ...]}')
+        hidden = mods.hidden_ids(self.settings)   # GET MODS never offers them
+        if ids and all(i in hidden for i in ids):
+            raise BadRequest("That mod is not offered here.")
+        ids = [i for i in ids if i not in hidden]
         refused = self._refused("download mods")
         if refused:
             return refused
@@ -860,13 +864,17 @@ class App:
         return {"order": order}
 
     def library_all(self, body) -> dict:
-        """Every mod on (but the ones that cannot be switched on) or every mod off."""
+        """Every mod on (but the ones that cannot be switched on) or every mod off. A hidden mod (mods.hidden_ids)
+        keeps its line in selection.json as it was."""
         if not isinstance(body, dict) or type(body.get("on")) is not bool:
             raise BadRequest('expected {"on": bool}')
-        all_mods = mods.load_all(self.settings)
+        everything = mods.load_all(self.settings)
+        all_mods = mods.visible(everything, self.settings)
         cant_run = (codemods.cant_run_ids(self.settings, all_mods, builder.builtin_patches(self.settings))
                     if body["on"] else set())   # no switch on MODS: ALL ON leaves it off
-        ids = [m.id for m in all_mods if body["on"] and not mods.unavailable_reason(m) and m.id not in cant_run]
+        chosen = {m.id for m in all_mods if body["on"] and not mods.unavailable_reason(m) and m.id not in cant_run}
+        chosen |= set(self._selected_or_none(everything)) & mods.hidden_ids(self.settings)
+        ids = [m.id for m in everything if m.id in chosen]
         with self._lock:
             config.write_json_atomic(self._selection_path(), ids)
         self.refresh_in_background()
@@ -1231,8 +1239,9 @@ class App:
 
     # CODE MODS ----------------------------------------------------------------------------------
     def code_screen(self) -> dict:
-        """Every code mod (set) with its switch, why it is left out of the build, and the Developer box."""
-        all_mods = mods.load_all(self.settings)
+        """Every code mod (set) with its switch, why it is left out of the build, and the Developer box (shown only
+        with SETTINGS' Developer tools on; a hidden mod's code mods are not listed)."""
+        all_mods = mods.visible(mods.load_all(self.settings), self.settings)
         selected = set(self._selected_or_none(all_mods))
         on_now = {m.id: m.id in selected and not mods.unavailable_reason(m) for m in all_mods}
         out = {"sets": [], "error": None}
@@ -1263,10 +1272,10 @@ class App:
             if cs.key in state["preset"]["sets"]:   # a preset mod that is on (Moonshot League) holds this switch
                 stored = state["preset"]["sets"][cs.key]
             group = cs.group or cs.mod_name
-            out["sets"].append({   # label: its name made readable; description: only its own #: line (no filler)
+            out["sets"].append({   # label: its name made readable; description: its #: line or the manager's note
                 "name": cs.name, "label": codemods.readable_name(cs.name), "mod": cs.mod_id, "mod_name": cs.mod_name,
                 "mod_on": on_now.get(cs.mod_id, False), "by_mod": group != cs.mod_name,
-                "file": cs.file.name, "group": group, "description": cs.description,
+                "file": cs.file.name, "group": group, "description": codemods.screen_description(cs),
                 "tags": cs.tags, "dials": dials, "origin": cs.origin, "foreign": cs.foreign,
                 "switch": codemods.default_on(cs) if stored is None else stored,
                 "on": codemods.is_on(cs, on_now.get(cs.mod_id, False), state),
@@ -1281,7 +1290,7 @@ class App:
         except (layer.LayerError, packs.PackError, OSError):
             pending = False
         out["startup"] = {"switches": [{"name": n, "text": t, "on": n in ticked} for n, t in codemods.STARTUP_SWITCHES],
-                          "pending": pending}
+                          "pending": pending, "shown": self.settings.developer_tools}
         return out
 
     def _not_busy(self, what: str) -> None:
@@ -1295,7 +1304,7 @@ class App:
                 or not isinstance(body.get("mod", ""), str) or type(body.get("on")) is not bool:
             raise BadRequest('expected {"mod": str, "name": str, "on": bool}')
         self._not_busy("switch code mods")
-        all_mods = mods.load_all(self.settings)
+        all_mods = mods.visible(mods.load_all(self.settings), self.settings)
         plan = codemods.plan(self.settings, all_mods, builder.builtin_patches(self.settings))
         cs = next((c for c in plan if c.name == body["name"] and body.get("mod", c.mod_id) == c.mod_id), None)
         if cs is None:
@@ -1329,8 +1338,8 @@ class App:
         if held:
             raise BadRequest(held, HTTPStatus.CONFLICT)
         try:
-            value = codemods.set_dial(self.settings, mods.load_all(self.settings), body["mod"], body["name"],
-                                      body["value"])
+            shown = mods.visible(mods.load_all(self.settings), self.settings)
+            value = codemods.set_dial(self.settings, shown, body["mod"], body["name"], body["value"])
         except codemods.CodeModError as err:
             raise BadRequest(str(err)) from None
         return {"name": body["name"], "value": value}
@@ -1338,6 +1347,8 @@ class App:
     def code_startup(self, body) -> dict:
         if not isinstance(body, dict) or not isinstance(body.get("name"), str) or type(body.get("on")) is not bool:
             raise BadRequest('expected {"name": str, "on": bool}')
+        if not self.settings.developer_tools:
+            raise BadRequest("Start-up switches are hidden; turn on Developer tools in SETTINGS first.")
         try:
             codemods.set_startup(self.settings, body["name"], body["on"])
         except codemods.CodeModError as err:

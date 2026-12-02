@@ -38,7 +38,6 @@ from .music import helper, jobs, lookup, picks, songs, state
 
 LOG = logging.getLogger("music")
 PREFIX = "/api/music/"
-MISSING_SHOWN = 40            # the missing-songs list shows the most wanted this many
 MAX_JSON = 1024 * 1024
 BUSY_WORDS = {"applying": "mod files are being installed", "building": "the game is being built",
               "starting": "the game is starting", "running": "the game is running",
@@ -307,10 +306,23 @@ def _state(handler, q):
         folder = None
     doc = picks._doc(app.settings)
     n_db = _count_db(app)
+    index = _index(app.settings)
+    starts = _starts(app.settings)
+    no_start = 0
+    if folder is not None:
+        for key in index:
+            name = _rel(folder, key)
+            if name is not None and _start_of(starts, name) is None:
+                no_start += 1
+    try:
+        updated = state._path(app.settings, "walkupdb").stat().st_mtime
+    except OSError:
+        updated = None
     return {"installed": folder is not None, "on": _is_on(app) if folder is not None else False,
             "can_restore": folder is None and builtin.available(lookup.MOD_ID), "songs_folder": str(folder) if folder else None,
             "songs_folder_exists": bool(folder and folder.is_dir()),
-            "counts": {"walkupdb": n_db, "songs": len(_index(app.settings)),
+            "walkupdb_updated": updated,
+            "counts": {"walkupdb": n_db, "songs": len(index), "no_start": no_start,
                        "picks": len(doc["players"]) + len(doc["made"]), "playlists": len(doc["playlists"])},
             "setup": {"walkupdb": n_db > 0, "helper": _finder() is not None},
             "job": _job(app).snapshot()}
@@ -610,7 +622,7 @@ def _missing(handler, q):
                 found[(s.get("title"), artist)] = found.get((s.get("title"), artist), 0) + 1
     ranked = sorted(found.items(), key=lambda kv: (-kv[1], str(kv[0][0])))
     return {"total": len(ranked),
-            "songs": [{"title": t, "artist": a, "players": n} for (t, a), n in ranked[:MISSING_SHOWN]]}
+            "songs": [{"title": t, "artist": a, "players": n} for (t, a), n in ranked]}     # all of them: it is only text, and the tab folds it
 
 
 def _open_songs(handler, body):

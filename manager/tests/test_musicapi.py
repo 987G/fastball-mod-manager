@@ -356,6 +356,12 @@ class ReadTests(Harness):
         self.assertEqual(out["songs"], [{"title": "Lack", "artist": "B", "players": 2}])
         self.assertEqual(out["total"], 1)
 
+    def test_missing_list_sends_every_song_not_a_capped_part(self):
+        rows = {0: [({"title": f"T{n:03}", "artists": ["B"], "spotify": str(n)}, None) for n in range(342)]}
+        with mock.patch.object(musicapi.lookup, "role_sources", return_value=({}, {}, rows)):
+            out = self.call("/api/music/missing")[1]
+        self.assertEqual((out["total"], len(out["songs"])), (342, 342))
+
     def test_walkupdb_source_and_missing_marked(self):
         self.mp3("w.mp3")
         rows = {0: [({"title": "Have", "artists": ["A"], "spotify": "s1"}, str(self.songs / "w.mp3")),
@@ -410,7 +416,7 @@ class ReadTests(Harness):
 
     def test_state_counts(self):
         st = self.call("/api/music/state")[1]
-        self.assertEqual(st["counts"], {"walkupdb": 0, "songs": 0, "picks": 0, "playlists": 0})
+        self.assertEqual(st["counts"], {"walkupdb": 0, "songs": 0, "no_start": 0, "picks": 0, "playlists": 0})
         self.assertTrue(st["installed"])
         self.assertFalse(st["setup"]["walkupdb"])
         self.assertFalse(st["job"]["running"])
@@ -491,6 +497,27 @@ class JobTests(Harness):
         self.assertFalse(st["job"]["failed"])
         self.assertEqual(st["counts"]["walkupdb"], 2)
         self.assertEqual(len(state.load(self.settings, "walkupdb", [])), 2)
+
+    def test_state_carries_the_progress_fields_and_start_counts(self):
+        st = self.call("/api/music/state")[1]
+        self.assertEqual((st["job"]["eta"], st["job"]["estimated"], st["job"]["over"]), (None, False, False))
+        self.assertIsNone(st["walkupdb_updated"])
+        self.assertEqual(st["counts"]["no_start"], 0)
+        for n in ("a.mp3", "b.mp3"):
+            self.mp3(n)
+        state.save(self.settings, "starts", {"a.mp3": {"seconds": 9.0, "method": "user"}})
+        self.call("/api/music/songs")                                   # scans the folder into the index
+        state.save(self.settings, "walkupdb", [{"id": 1}])
+        st = self.call("/api/music/state")[1]
+        self.assertEqual((st["counts"]["songs"], st["counts"]["no_start"]), (2, 1))
+        self.assertGreater(st["walkupdb_updated"], 0)
+
+    def test_sync_job_state_carries_pages_left(self):
+        musicapi.FETCH = lambda url: {"data": [], "links": {"next": None}}
+        self.call("/api/music/sync", {})
+        st = self.wait_job()
+        self.assertEqual(st["job"]["total"], 225)
+        self.assertTrue(st["job"]["estimated"])
 
     def test_sync_empty_keeps_old(self):
         state.save(self.settings, "walkupdb", [{"id": 9, "name": "Old"}])

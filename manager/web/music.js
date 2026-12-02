@@ -14,6 +14,7 @@
   const ENTRANCE_FALLBACK = "With no entrance song, a pitcher comes in to his walk-up song.";
   const RTTS_NAME = "Your Road to the Show player";
   const MAYBE_RTTS = "(also your Road to the Show player?)";
+  const SETUP_INTRO = "Do these steps once, in order; after that you only come back here to update.";
   const ITUNES_SENTENCE = "Finding start points asks Apple's iTunes store for a short preview of each song to line it up, and nothing is kept.";
 
   // ---- plain helpers (no page needed) -----------------------------------------------------------------------------
@@ -65,6 +66,75 @@
     return `Set up is done: ${s.counts.walkupdb} players from walkupdb and ${s.counts.songs} songs in your folder.`;
   }
 
+  const SHOWN_MISSING = 5;
+  /** How many of the scanned songs have no start point (the scan is fresher than the state's tag index). */
+  const noStart = (list) => (list || []).filter((x) => !x.start).length;
+  const plural = (n, one, many) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
+
+  /** "today", "yesterday", "3 days ago" for the epoch seconds the list was written (empty when unknown). */
+  function ago(epoch, nowMs) {
+    if (!epoch) return "";
+    const day = (ms) => Math.floor((ms - new Date(ms).getTimezoneOffset() * 60000) / 86400000);
+    const d = day(nowMs === undefined ? Date.now() : nowMs) - day(epoch * 1000);
+    return d <= 0 ? "today" : d === 1 ? "yesterday" : `${d} days ago`;
+  }
+
+  /** The checklist: which steps show, which are done, and which one is NEXT (the first not done, the one that gets
+   *  the highlighted button). Step 0 (switch on) shows only while Music+ is off. */
+  function setupSteps(s) {
+    if (!s || !s.installed || !s.counts) return [];
+    const c = s.counts;
+    const steps = [];
+    if (s.on === false) steps.push({ id: "on", done: false });
+    steps.push({ id: "list", done: c.walkupdb > 0 });
+    steps.push({ id: "songs", done: c.songs > 0 });
+    steps.push({ id: "starts", done: c.songs > 0 && c.no_start === 0 });
+    const next = steps.find((x) => !x.done);
+    for (const x of steps) x.next = x === next;
+    return steps;
+  }
+
+  /** The "Done: ..." line of a finished step, else the line that says what is left. */
+  function stepStatus(id, s) {
+    const c = s.counts;
+    if (id === "on") return "Music+ is off, so the game plays no songs yet.";
+    if (id === "list") return c.walkupdb > 0
+      ? `Done: ${plural(c.walkupdb, "player", "players")}${s.walkupdb_updated ? ", updated " + ago(s.walkupdb_updated) : ""}.`
+      : "Not done yet: there is no list of walk-up songs.";
+    if (id === "songs") return c.songs > 0
+      ? `Done: Music+ sees ${plural(c.songs, "song", "songs")} in the folder.`
+      : "Not done yet: Music+ sees no songs in the folder.";
+    if (c.songs > 0 && c.no_start === 0) return "Done: every song has a start point.";
+    return c.songs > 0 ? `${plural(c.no_start || 0, "song has", "songs have")} no start point yet.`
+      : "Nothing to do until there are songs in the folder.";
+  }
+
+  /** The first lines of the missing-songs list, or all of them once the player asked. */
+  function missingShown(list, all) {
+    const rows = list || [];
+    return { rows: all ? rows : rows.slice(0, SHOWN_MISSING), hidden: all ? 0 : Math.max(0, rows.length - SHOWN_MISSING) };
+  }
+
+  /** Follows a job until it is not running, then reloads everything it can have changed. get() -> {ok, data};
+   *  onState(data) draws; reload(job) runs once at the end, however the loop ended. Returns the last job. */
+  async function runJobPoll(get, sleep, onState, reload, maxBad) {
+    let job = null, bad = 0;
+    try {
+      for (;;) {                                // asks at least once, so a job that is already done still reports
+        await sleep(800);
+        const r = await get();
+        if (!r.ok) { if (++bad >= (maxBad || 5)) break; continue; }
+        bad = 0;
+        job = r.data.job;
+        try { onState(r.data); } catch (e) { /* a drawing slip must not stop the poll */ }
+        if (!job || !job.running) break;
+      }
+    } finally {
+      await reload(job);
+    }
+    return job;
+  }
+
   /** RTTS player first (one entry, made up when the list has none), then the created players as the list gives them. */
   function madeEntries(data) {
     const rows = (data && data.players) || [];
@@ -84,7 +154,7 @@
   /** Saving a playlist: a new one says so, so it never replaces one that already has its name. */
   const playlistBody = (name, files, isNew) => (isNew ? { name, files, new: true } : { name, files });
 
-  window.MusicPlus = { clock, pillShown, pickBody, playlistBody, MAYBE_RTTS, ITUNES_SENTENCE, nudge, startSentence, startLabel, sourceText, roleView, setupLine, madeEntries, madeName,
+  window.MusicPlus = { clock, pillShown, pickBody, playlistBody, MAYBE_RTTS, ITUNES_SENTENCE, SETUP_INTRO, nudge, startSentence, startLabel, sourceText, roleView, setupLine, setupSteps, stepStatus, noStart, ago, missingShown, runJobPoll, madeEntries, madeName,
     madeBody, ENTRANCE_FALLBACK, NEXT_GAME, HELPER_SENTENCE, NUDGES };
   if (typeof document === "undefined" || typeof h === "undefined") return;
 
@@ -145,7 +215,10 @@
   }
   /** The song count is what the folder holds now (the scan), not what the tag index remembered. */
   function fixCount() {
-    if (st.setup && st.setup.counts && st.songs && st.songs.exists) st.setup.counts.songs = st.songs.songs.length;
+    if (st.setup && st.setup.counts && st.songs && st.songs.exists) {
+      st.setup.counts.songs = st.songs.songs.length;
+      st.setup.counts.no_start = noStart(st.songs.songs);
+    }
   }
   const fail = (r) => { err.hidden = false; err.textContent = r.data.error || "Something went wrong."; };
   const okay = () => { err.hidden = true; };
@@ -170,28 +243,28 @@
   async function pollJob() {
     if (st.polling) return;
     st.polling = true;
-    let job = null, bad = 0;
-    for (;;) {                               // asks at least once, so a job that is already done still reports
-      await sleep(800);
-      const r = await get("state");
-      if (!r.ok) { if (++bad >= 5) break; continue; }
-      bad = 0;
-      st.setup = r.data; job = r.data.job;
-      fixCount();
-      renderSetup();
-      if (!job || !job.running) break;
+    let job = null;
+    try {
+      job = await runJobPoll(() => get("state"), sleep, (d) => { st.setup = d; fixCount(); renderSetup(); }, reloadAfterJob);
+    } finally {
+      st.polling = false;                  // the one place the lock is released
     }
-    st.polling = false;
     if (job && job.message) toast(job.message, !!job.failed);
-    await loadState();
-    await loadSongs();
-    await loadMissing();
-    loadTab();
+    if (st.setup && st.setup.job && st.setup.job.running) pollJob();     // another job began while the reload ran
+  }
+
+  /** The end of any job: read again everything it can have changed (the state, the songs, the missing list, and the
+   *  team or player view that is open). Each read stands alone, so one failing does not skip the rest. */
+  async function reloadAfterJob() {
+    try { await loadState(); } catch (e) { /* the others still run */ }
+    await Promise.allSettled([loadSongs(), loadMissing()]);
+    try { await loadTab(); } catch (e) { /* the tab reports its own errors */ }
   }
 
   async function startJob(path) {
     const r = await post(path);
     if (!r.ok) {
+      if (r.status === 409 && /already running/.test(r.data.error || "")) { toast(r.data.error); pollJob(); return; }
       if (path === "find-starts") st.helperNote = r.data.error || HELPER_SENTENCE;
       else toast(r.data.error, true);
       renderSetup();
@@ -240,45 +313,72 @@
     }
     const job = s.job || {};
     const line = setupLine(s);
-    const offStep = s.on === false ? h("div", { class: "mp-step" },
-      h("p", { class: "mp-step-text" }, "Music+ is off: songs play in the game only when it is on, and the next Play builds the game with it."),
-      btn("SWITCH ON MUSIC+", "mint", () => switchOn(), "Switches the Music+ mod on for your next Play.")) : null;
     if (line && !st.setupOpen && !job.running) {
-      put(setupBox, offStep, h("div", { class: "mp-line" }, h("span", {}, line),
+      put(setupBox, s.on === false ? h("ol", { class: "mp-steps" }, stepRow(setupSteps(s)[0], s, job)) : null, h("div", { class: "mp-line" }, h("span", {}, line),
         btn("SET UP", "ghost", () => { st.setupOpen = true; renderSetup(); }, "Shows the set up steps again: update the walkupdb list, open the songs folder and find start points.")));
       return;
     }
-    const folder = s.songs_folder ? h("span", { class: "mp-path" }, s.songs_folder) : "";
-    const jobLine = job.message ? h("p", { class: "field-hint mp-job" + (job.failed ? " bad" : "") }, job.message,
-      job.running && job.total ? h("progress", { max: job.total, value: job.done || 0 }) : null) : null;
-    const missing = st.missing && st.missing.songs && st.missing.songs.length ? h("div", { class: "mp-missing" },
-      h("p", { class: "field-hint" }, `Songs walkupdb lists for your players that have no file in the songs folder (${st.missing.total}); the most wanted first:`),
-      h("ul", {}, st.missing.songs.map((m) => h("li", {}, songText(m), `  (${m.players} ${m.players === 1 ? "player" : "players"})`)))) : null;
     put(setupBox,
       h("div", { class: "panel-head" }, h("h2", { class: "panel-h" }, "SET UP"),
         line ? btn("HIDE", "ghost", () => { st.setupOpen = false; renderSetup(); }, "Folds the set up steps down to one line.") : null),
-      offStep,
-      h("p", { class: "lib-hint" }, "Do this once: get the list of walk-up songs, then put the MP3 files in the songs folder."),
-      h("div", { class: "mp-step" },
-        h("p", { class: "mp-step-text" }, "1. The list of which songs each player walks up to comes from ",
-          h("a", { href: "https://walkupdb.com", target: "_blank", rel: "noopener" }, "walkupdb.com"),
-          s.counts.walkupdb ? `. You have ${s.counts.walkupdb} players.` : ". You have not downloaded it yet."),
-        btn(s.counts.walkupdb ? "UPDATE THE LIST" : "DOWNLOAD THE LIST", "mint", () => startJob("sync"),
-          "Downloads the list of players and their walk-up songs from walkupdb.com.", job.running)),
-      h("div", { class: "mp-step" },
-        h("p", { class: "mp-step-text" }, "2. Put your MP3 files in the songs folder: ", folder,
-          s.songs_folder_exists ? "" : " (it is made when you open it)", `. Music+ sees ${s.counts.songs} songs.`),
-        h("span", { class: "mp-btns" },
-          btn("OPEN SONGS FOLDER", "ghost", openFolder, "Shows the songs folder in Explorer so you can drop your MP3 files in."),
-          btn("LOOK AGAIN", "ghost", refreshSongs, "Reads the songs folder again after you added files."))),
-      missing,
-      h("div", { class: "mp-step" },
-        h("p", { class: "mp-step-text" }, "3. Each song plays from a start point you can set by hand on any song, or let Music+ look for. "
-          + ITUNES_SENTENCE),
-        btn("FIND START POINTS", "ghost", () => startJob("find-starts"),
-          "Asks Apple's iTunes store for a short preview of each song without a start point to line it up; nothing is kept.", job.running)),
-      st.helperNote ? h("p", { class: "field-hint" }, st.helperNote) : null,
-      jobLine);
+      h("p", { class: "lib-hint" }, SETUP_INTRO),
+      h("ol", { class: "mp-steps" }, setupSteps(s).map((step) => stepRow(step, s, job))));
+  }
+
+  /** One checklist row: the sentence and its button side by side, the status (or the progress) right under them. */
+  function stepRow(step, s, job) {
+    const kind = { list: "sync", starts: "find-starts" }[step.id];
+    const mine = kind && job.kind === kind && (job.running || job.failed);
+    const busy = !!job.running;
+    const cls = (plain) => (step.next ? "mint" : plain || "ghost");
+    let text, buttons, extra = null;
+    if (step.id === "on") {
+      text = "Press SWITCH ON MUSIC+ so the game plays your songs from the next game you start.";
+      buttons = btn("SWITCH ON MUSIC+", cls(), () => switchOn(), "Switches the Music+ mod on for your next Play.");
+    } else if (step.id === "list") {
+      const label = s.counts.walkupdb > 0 ? "UPDATE THE LIST" : "GET THE LIST";
+      text = [`Press ${label} to download which song each player walks up to, from `,
+        h("a", { href: "https://walkupdb.com", target: "_blank", rel: "noopener" }, "walkupdb.com"), "."];
+      buttons = btn(label, cls(), () => startJob("sync"), "Downloads the list of players and their walk-up songs from walkupdb.com.", busy);
+    } else if (step.id === "songs") {
+      text = "Put your MP3 files in the songs folder (OPEN SONGS FOLDER shows it), then press LOOK AGAIN.";
+      buttons = h("span", { class: "mp-btns" },
+        btn("OPEN SONGS FOLDER", cls(), openFolder, "Shows the songs folder in Explorer so you can drop your MP3 files in."),
+        btn("LOOK AGAIN", "ghost", refreshSongs, "Reads the songs folder again after you added files."));
+      extra = missingBox();
+    } else {
+      text = "Press FIND START POINTS to line each song up to where its music starts. " + ITUNES_SENTENCE;
+      buttons = btn("FIND START POINTS", cls(), () => startJob("find-starts"),
+        "Asks Apple's iTunes store for a short preview of each song without a start point to line it up; nothing is kept.", busy);
+    }
+    const status = mine ? progressBox(job) : h("p", { class: "mp-status" + (step.done ? " done" : "") }, stepStatus(step.id, s),
+      step.id === "songs" && s.songs_folder ? [" ", h("span", { class: "mp-path" }, s.songs_folder)] : null,
+      step.id === "starts" && st.helperNote ? " " + st.helperNote : null);
+    return h("li", { class: "mp-step" + (step.done ? " is-done" : "") + (step.next ? " is-next" : "") },
+      h("div", { class: "mp-step-row" },
+        h("span", { class: "mp-mark", "aria-hidden": "true" }, step.done ? "\u2713" : ""),
+        h("p", { class: "mp-step-text" }, text), buttons),
+      h("div", { class: "mp-step-sub" }, status, extra));
+  }
+
+  function progressBox(job) {
+    const total = job.total || 0, done = Math.min(job.done || 0, total || job.done || 0);
+    return h("div", { class: "mp-job" + (job.failed ? " bad" : "") },
+      h("p", { class: "field-hint" }, job.message),
+      job.running && total ? h("progress", { max: total, value: done }) : null);
+  }
+
+  /** Songs walkupdb lists that have no file: the first lines, "show all N" for the rest. */
+  function missingBox() {
+    const m = st.missing;
+    if (!m || !m.songs || !m.songs.length) return null;
+    const v = missingShown(m.songs, st.missingAll);
+    return h("div", { class: "mp-missing" },
+      h("p", { class: "field-hint" }, `Songs walkupdb lists for your players that have no file in the songs folder (${m.total}); the most wanted first:`),
+      h("ul", {}, v.rows.map((x) => h("li", {}, songText(x), `  (${plural(x.players, "player", "players")})`))),
+      v.hidden || st.missingAll ? h("button", { class: "mp-more", type: "button", title: "Shows or folds the rest of this list.",
+        onclick: () => { st.missingAll = !st.missingAll; renderSetup(); } },
+        st.missingAll ? "show fewer" : `show all ${m.songs.length}`) : null);
   }
 
   // ---- songs and playlists data -----------------------------------------------------------------------------------

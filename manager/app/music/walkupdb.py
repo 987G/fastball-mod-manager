@@ -87,4 +87,5 @@ def sync(settings, fetch=_get, sleep=time.sleep, progress=None) -> dict:
             progress(pages, len(players))
     if players:
         state.save(settings, "walkupdb", players)
+        state.save(settings, "walkupdb-sync", {"pages": pages, "players": len(players), "at": time.time()})  # sizes the next progress
     return {"players": len(players), "pages": pages, "requests": requests}

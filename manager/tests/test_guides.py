@@ -13,7 +13,7 @@ GUIDES = PUBLIC / "guides"
 CONFIG = REPO / "tools" / "release-config.json"   # private: only in the developer copy
 # what a player would be sent after while a mod is held back from the release (tools/release-config.json "hold"):
 # the mod by name and what only it makes possible; ARCADE ROSTERS is the manager's own roster tool, not the mod
-HELD_WORDS = {"arcade": re.compile(r'\bArcade\b|(?i:\bmoonshot\b)|\["arcade"\]|\barcade/'),
+HELD_WORDS = {"arcade": re.compile(r'\bArcade\b|(?i:\bmoonshot\b|\bjuiced ball\b)|\["arcade"\]|\barcade/'),
               "developer": re.compile(r"(?i:\bDeveloper mod\b)")}
 FENCE = re.compile(r"```json\s*\n(.*?)```", re.S)
 

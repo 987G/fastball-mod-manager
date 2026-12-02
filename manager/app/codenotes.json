@@ -1,0 +1,23 @@
+{
+ "pitch-types/pitching": "Gives every pitch type real MLB spin, spin direction and speed in the game's pitch table.",
+ "pitch-types/pitch_mix": "Computer pitchers spread their pitches like MLB pitchers do, by rank and by count, instead of throwing their first pitch about 60% of the time.",
+ "pitch-types/pitch_jitter": "Each pitch's break varies from throw to throw about as much as a real pitch's, instead of up to twice as much.",
+ "pitch-types/pitcher_shapes": "Each pitcher's pitches break like his own real 2026 pitches, in size and direction. His movement ratings still count.",
+ "pitch-types/pitch_location": "Computer pitchers put each pitch type where MLB pitchers do, against right- and left-handed batters.",
+ "pitch-types/release_extension": "A pitcher who lets go of the ball closer to the plate gives the batter less time to react, as in MLB.",
+ "pitch-types/pitch_classes": "Each pitcher throws his real 2026 pitches, each as the game pitch type that fits it, at the same speed.",
+ "pitch-types/pitch_usage": "Each pitcher throws each of his pitches as often as he really does, by batter side and count.",
+ "pitch-types/rubber_spot": "Each pitcher stands where he really does on the rubber, instead of one spot for every right-hander and one for every left-hander.",
+ "pitch-types/delivery_styles": "Each 2026 pitcher throws his own copy of the delivery he already has, edited so he lets go of the ball where he really does.",
+ "pitch-types/slide_steps": "Each 2026 pitcher uses his own slide step with runners on, instead of the game's four shared ones. Needs Delivery styles on.",
+ "pitch-types/airbender": "Adds the Airbender, Devin Williams' changeup-screwball, as a pitch type of its own with its own movement and speed.",
+ "pitch-types/pitch_ev": "A faster pitch is hit harder at the real rate: about 0.2 mph of exit velocity for each mph of pitch speed, up to 111 mph.",
+ "perks-plus/perks_umpire": "Umpire perks now move borderline calls your way by an inch, instead of against you.",
+ "perks-plus/perks_jump": "Better Jump When Stealing now gives you a better jump: a little more for each point, the most at a full stack.",
+ "equipment-plus/pitcher_sleeve": "The pitcher on the mound wears the compression sleeve he has on, with its design, instead of a plain one. The Equipment Style preview shows it too.",
+ "equipment-plus/pitcher_wrist_guard": "The pitcher on the mound wears the wrist guards he has on under Equipment Style, which the game left off pitchers.",
+ "bug-fixes/debut_audio": "The crowd and announcers no longer go quiet for the rest of your Road to the Show MLB debut. You hear the debut music and the PA intro.",
+ "rotation-order/rotation_order": "Your Road to the Show starter gets his playoff starts, and your team's rotation is ordered by OVR and this season's pitching. Other teams are unchanged.",
+ "longer-leash/leash_late_reward": "A starter who is pitching well can stay in for the 8th and 9th innings. Tired or struggling starters still come out.",
+ "stuff-ovr/stuff_ovr": "A pitcher's OVR counts his stuff: fastball speed and how much his pitches break make up about a quarter of it. The league's average OVR stays the same."
+}

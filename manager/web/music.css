@@ -5,14 +5,22 @@
 .mp-next { color: var(--mint); }
 .mp-setup { flex: none; margin: 0 0 10px; padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); display: flex; flex-direction: column; gap: 8px; }
 .mp-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 6px 16px; }
-.mp-step { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 4px 16px; }
+.mp-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.mp-step { padding: 4px 16px; }
+.mp-step-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mp-mark { flex: none; width: 20px; text-align: center; color: var(--mint); font-weight: 700; }
+.mp-step-sub { padding: 2px 0 0 30px; }
+.mp-status { margin: 0; font-size: 13px; color: var(--text-dim); }
+.mp-status.done { color: var(--mint); }
+.mp-step-row > .btn, .mp-step-row > .mp-btns { margin-left: auto; }
 .mp-step-text { margin: 0; flex: 1 1 320px; font-size: 15px; line-height: 1.4; }
 .mp-step-text a { color: var(--cyan); }
 .mp-path { overflow-wrap: anywhere; user-select: text; color: var(--text-dim); }
-.mp-job { padding: 0 16px; }
+.mp-job { padding: 0; }
 .mp-job.bad { color: var(--warn); }
 .mp-job progress { display: block; width: 100%; margin-top: 4px; accent-color: var(--mint); }
-.mp-missing, .mp-skipped { padding: 0 16px; }
+.mp-missing { padding: 4px 0 0; }
+.mp-skipped { padding: 0 16px; }
 .mp-missing ul, .mp-skipped ul { margin: 4px 0 8px; padding-left: 20px; font-size: 14px; max-height: 180px; overflow-y: auto; }
 .mp-btns { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 16px 8px; }

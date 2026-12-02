@@ -120,8 +120,10 @@ and leaves it switched off until you turn it on. It refuses a zip whose mod runs
 
 ## The CODE MODS screen
 
-Press **CODE MODS** at the top to see every code mod of every mod you have, grouped as their makers grouped them, each
-with its own switch and a line saying what it does. A code mod runs only while its mod is on; your switches count
+Press **CODE MODS** at the top to see every code mod of every mod you have. Each mod is one section that says how many
+code mods it has and how many are on; click it to open it and see its code mods, each with its own switch and a line
+saying what it does. **ALL ON** and **ALL OFF** switch every code mod of that mod. The sections you open stay open next
+time, and typing in the search box opens the sections that match. A code mod runs only while its mod is on; your switches count
 from your next Play. Switching on a code mod someone else made, or one from a mod's `code` folder, makes that Play
 build the game first, which takes a few minutes.
 
@@ -140,13 +142,13 @@ build the game first, which takes a few minutes.
   it is open the game ignores the controller. Changes count at once and are kept for your next game, here too. A
   code mod someone else made that you switch off there stays in the game, off, until you change it here.
 - After a game, each code mod says how many times its code ran in that game, and **LAST GAME** shows what the game
-  itself recorded: the hardest hit and bunt, the air density, how far pitches broke on average and how far off the
-  PCI was on the last swing.
+  itself recorded: the hardest hit and bunt, the air density, how far pitches broke on average and the distance
+  between your PCI and the ball on your last swing.
 - **ADD A CODE MOD** takes a `.patch` file (it goes into a mod called My Code Mods) or a mod's `.zip`.
 - **START A CODE MOD OF MY OWN** puts a starter file that explains the format into My Code Mods and opens its folder.
-- The **DEVELOPER** box lists the game's own Start-up Switches, left in by the people who made it. Tick one and your
-  next Play writes it into the game; untick it and the next Play takes it out again. None was meant for players, and
-  some may do nothing.
+- With **Developer tools** on in SETTINGS, the **DEVELOPER** box lists the game's own Start-up Switches, left in by
+  the people who made it. Tick one and your next Play writes it into the game; untick it and the next Play takes it
+  out again. None was meant for players, and some may do nothing.
 
 ## The ROSTERS screen
 
@@ -341,6 +343,8 @@ bring its mods in, press it, then switch on the mods you want here.
 
 - **Text size** makes the manager's words and buttons smaller or larger, and **Animations and moving smoke** switches
   off everything that moves, the smoke behind the page included. Press **SAVE**.
+- **Developer tools** shows the Developer mod (it comes with the manager, switched off) and the game's Start-up
+  Switches on CODE MODS. They are for testing and modding. While it is off, your next Play leaves both out of the game.
 - **GAME DISPLAY** sets full screen, the frame rate counter, render scale and sharpness. They are written into the
   game's `mlb.cfg` and the manager's build, and the game reads them when it starts; close the game first.
 - **FOLDERS AND HELP** opens your mods folder, the backups of the game's original files, the manager's log, the

@@ -1,0 +1,81 @@
+{
+ "format": 1,
+ "sites": {
+  "ball_air|main|165c144|1f030821": {
+   "after": "5f373127b9bb6253",
+   "before": "1bbe42b9a1fb3dd5"
+  },
+  "ball_bounce|main|165a834|bc6a6901": {
+   "after": "5c35085b6e7c09d1",
+   "before": "d9c09c29b638b481"
+  },
+  "ball_gravity|main|1658690|0f066442": {
+   "after": "c122d6152243da5b",
+   "before": "d741251ecce86c40"
+  },
+  "bat_speed|main|167e588|bd404a60": {
+   "after": "5fea9e8b34a2e98b",
+   "before": "75bad5fa19b9d195"
+  },
+  "bunt_power|main|1677cf4|1e270101": {
+   "after": "4f967f3cb25595bb",
+   "before": "86ebd4b19b685cb2"
+  },
+  "fx_fireball|main|166b774|fc1e0fe8": {
+   "after": "df11041a1baf83d3",
+   "before": "935370c2b1d37d2e"
+  },
+  "fx_fireworks|main|166b774|fc1e0fe8": {
+   "after": "df11041a1baf83d3",
+   "before": "935370c2b1d37d2e"
+  },
+  "fx_on_fire|main|166b774|fc1e0fe8": {
+   "after": "df11041a1baf83d3",
+   "before": "935370c2b1d37d2e"
+  },
+  "pci_follow|main|153da4|f94002c8": {
+   "after": "725003e3dc179f98",
+   "before": "899af9d1e435cff5"
+  },
+  "pci_lock_all|main|3566f8|2d010a63": {
+   "after": "20c61338eacbc738",
+   "before": "7919ad81d42f8047"
+  },
+  "pci_lock|main|3566f8|2d010a63": {
+   "after": "20c61338eacbc738",
+   "before": "7919ad81d42f8047"
+  },
+  "perfect_contact|main|167bd9c|79009a68": {
+   "after": "ecf41bd982f2fe72",
+   "before": "1c34ccae9964dbf4"
+  },
+  "perfect_contact|main|167bdb4|79009e62": {
+   "after": "60a9ad6b88f95606",
+   "before": "deb6a76151a19f6a"
+  },
+  "pitch_velocity|main|16669b0|1e21cc00": {
+   "after": "199e288f83bac122",
+   "before": "43b18f943068dc06"
+  },
+  "rocket_arms|main|166b0ac|52800020": {
+   "after": "a5e2396899e46165",
+   "before": "0e102c4c3647c89d"
+  },
+  "rtts_tokens|main|44016c|79658100": {
+   "after": "693ddec264a7f8d2",
+   "before": "7bcafe7fce3d64bc"
+  },
+  "solid_bats|main|35ad4c|1e281da0": {
+   "after": "83922ff3330c2b6f",
+   "before": "4b3c371248ef9aac"
+  },
+  "spin_break|main|1658638|1e270120": {
+   "after": "e67945af8815e3b4",
+   "before": "8774137cf9302b3d"
+  },
+  "tireless_arms|main|3c573c|1e290800": {
+   "after": "016ffde309254e29",
+   "before": "340f10a8c4c33d9c"
+  }
+ }
+}

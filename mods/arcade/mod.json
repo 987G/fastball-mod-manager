@@ -1,0 +1,11 @@
+{
+ "art": "ICON_MILESTONE_DIAMOND_HR_LG",
+ "features": "release/features.md",
+ "name": "Arcade",
+ "version": "1",
+ "order": 80,
+ "description": "Switches that bend the game: faster hits, harder bunts, a swing that aims where the pitch crosses, a hitting cursor that slides to where the pitch crosses, perfect contact, bats that never break, fielders who throw harder, thinner air, lighter gravity, balls that bounce higher, quicker pitches, more spin curve, pitchers who tire slowly and Road to the Show tokens that never run short. All of them start off; switch on the ones you want under CODE MODS and set how much with the dial beside most of them.",
+ "patches": "patches.txt",
+ "set_defaults": true,
+ "card": "release/card.json"
+}

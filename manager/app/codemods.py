@@ -47,7 +47,7 @@ per-set switches; with mod.json "set_defaults": true, as their `set` line's 0/1 
 someone else's ("imported"), and so are .patch files added to "My Code Mods" ("imported_files"): their sets say who
 made them.
 
-Start-up Switches: the game reads BOOT/CONFIG_MAIN_USER.TXT instead of BOOT/CONFIG_MAIN.TXT when it exists, one switch
+Start-up Switches: when BOOT/CONFIG_MAIN_USER.TXT exists, the game uses it in place of BOOT/CONFIG_MAIN.TXT, one switch
 name a line. The ticked ones ("startup") are written to state\\startup\\CONFIG_MAIN_USER.TXT, which the layer puts in
 the game at Play as a file the manager owns (layer.own_parts)."""
 import hashlib
@@ -742,6 +742,34 @@ def description(cs: CodeSet) -> str:
     return cs.description or cs.mod_note
 
 
+NOTES_FILE = Path(__file__).with_name("codenotes.json")
+_notes_cache: dict | None = None
+
+
+def code_notes() -> dict:
+    """app/codenotes.json: {"<mod id>/<set>": one or two plain sentences} for our published mods' sets that have no
+    `#:` line of their own (their folders stay as published). {} when it can't be read."""
+    global _notes_cache
+    if _notes_cache is None:
+        try:
+            data = json.loads(NOTES_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        _notes_cache = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} \
+            if isinstance(data, dict) else {}
+    return _notes_cache
+
+
+def screen_description(cs: CodeSet, notes: dict | None = None) -> str:
+    """What CODE MODS shows under a set's name: its own `#:` line, else the manager's note for it (our own sets
+    only, code_notes), else nothing."""
+    if cs.description:
+        return cs.description
+    if cs.guest:
+        return ""
+    return (code_notes() if notes is None else notes).get(cs.key, "")
+
+
 def default_on(cs: CodeSet) -> bool:
     """Without a stored switch: guest sets start off; our own start on, or as their `set` line says when their mod
     asks for that (mod.json "set_defaults": the Arcade mod, whose sets a player picks one by one)."""
@@ -856,7 +884,9 @@ def startup_text(names) -> str:
 
 def startup_file(settings: Settings) -> Path | None:
     """The file the game gets as BOOT/CONFIG_MAIN_USER.TXT (state\\startup\\, rewritten when the ticks
-    changed), or None when no switch is ticked."""
+    changed), or None when no switch is ticked or SETTINGS' Developer tools is off (the ticks are kept for later)."""
+    if not getattr(settings, "developer_tools", False):
+        return None
     names = startup_names(settings)
     if not names:
         return None
@@ -932,8 +962,8 @@ STARTER = """\
 #       reads at start (letters, digits and _); <default> is 0 or 1 and only counts when the game starts
 #       without the manager.
 #   site <name> <module> <offset> <original> <new word> [<new word> ...]
-#       Puts one or more instructions in place of one. <module> is main or sdk, <offset> is where the
-#       instruction is in that module (hex), <original> is the instruction word there now (hex; the manager
+#       Puts one or more instructions in place of one. <module> names main or sdk, <offset> gives the
+#       place of the instruction in that module (hex), <original> is the instruction word there now (hex; the manager
 #       leaves the code mod out when your game has a different word there), and the new words are ARM64
 #       instructions (hex). Only the last new word may branch, and the new words must leave the CPU's flags as
 #       the original did.

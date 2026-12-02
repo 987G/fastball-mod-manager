@@ -1920,6 +1920,7 @@ class ServerTests(unittest.TestCase):
         self.assertFalse((self.settings.mods / "My Code Mods").exists())
 
     def test_code_startup_tick_and_unknown_refused(self):
+        self.app.settings = dataclasses.replace(self.app.settings, developer_tools=True)
         code, body, _ = self.request("/api/code/startup", {"name": "NoTips", "on": True})
         self.assertEqual(code, 200, body)
         startup = self.request("/api/code")[1]["startup"]

@@ -12,6 +12,7 @@ the editor screens or remove it like any other mod. Making one never touches the
                   guard, sleeve) taken off its players. One mod per club.
   moonshot        a preset (mod.json "code_settings"): while it is on, the Arcade mod's own hit speed, air, gravity
                   and unbreakable-bat sets are on with Moonshot's dials (codemods.load_state); no code of its own
+  juiced          a preset like Moonshot League, milder: Arcade's hit speed, air and bounce sets at Juiced Ball's dials
   bottom-left     layouts/: every theme's scorebug moved to the bottom left corner (move entries)
   style-midnight, style-ballpark   layouts/: every theme's scorebug repainted (colours entries)
   design-slate    layouts/ + designs/: the built-in "Slate Bar" design compiled for every theme
@@ -54,6 +55,10 @@ UNIFORM_PACKS = ("UNIFORM.TEX", "PANTS.TEX", "CAPHELMET.TEX", "DECALS.TEX")
 BALLS = "NSW/OBJECTS/BALLTEXTURES.TEX"
 BALL_NAME = re.compile(r"^ball[a-z_]*-color$", re.IGNORECASE)
 MOONSHOT = {"bat_speed": 1.3, "ball_air": 0.6, "ball_gravity": 0.8, "solid_bats": None}   # Arcade set -> its dial
+# Juiced Ball turns three Arcade dials a little: hits come off the bat a tenth faster, the air holds them back a fifth less and
+# they keep more speed on a bounce
+JUICED = {"bat_speed": 1.1, "ball_air": 0.8, "ball_bounce": 1.2}
+PRESETS = {"moonshot": MOONSHOT, "juiced": JUICED}   # sample id -> its Arcade sets and dials
 FIRE_SEED = 1931
 STYLES = {
     "style-midnight": ("Scorebug Style: Midnight",
@@ -72,6 +77,8 @@ SAMPLES = {
                  "club you want."),
     "moonshot": ("Moonshot League", "While it is on, the Arcade mod's faster hits, thinner air, lighter gravity and "
                  "unbreakable bats are on at Moonshot's settings."),
+    "juiced": ("Juiced Ball", "While it is on, hit balls come off the bat a little faster, carry farther and bounce "
+               "higher, through the Arcade mod at Juiced Ball's settings."),
     "bottom-left": ("Scorebug Bottom Left", "The scorebug sits in the bottom left corner of the screen."),
     "style-midnight": (STYLES["style-midnight"][0], "The scorebug is painted navy, cream and gold."),
     "style-ballpark": (STYLES["style-ballpark"][0], "The scorebug is painted green, cream and brick red."),
@@ -84,6 +91,7 @@ NOTE = {   # a second sentence a sample's description gets
     "big-heads": "Careers already under way keep their own rosters.",
     "old-time": "Careers already under way keep their own rosters.",
     "moonshot": "It needs the Arcade mod switched on too.",
+    "juiced": "It needs the Arcade mod switched on too.",
 }
 MANAGER_ONLY = "Its roster changes work only in Show Mod Manager."
 # Built and tested, but not working in a game: listed with this sentence and not made (unchecked=True makes them for
@@ -148,9 +156,9 @@ def _needs(settings, all_mods: list, sample_id: str, unchecked: bool = False) ->
         if not _has(settings, UNIFORM_LIST):
             return "The game's uniform list (MLBUNIS.JSON) isn't there, so this can't be made."
         return None
-    if sample_id == "moonshot":
+    if sample_id in PRESETS:
         if _arcade(all_mods) is None:
-            return "Moonshot League needs the Arcade mod; add Arcade from GET MODS first."
+            return f"{SAMPLES[sample_id][0]} needs the Arcade mod; add Arcade from GET MODS first."
         return None
     if sample_id in ("bottom-left", "design-slate") or sample_id in STYLES:
         if not any(_has(settings, f"NSW/UI/GAME/{t}.NSW") for t in THEMES):
@@ -165,11 +173,12 @@ def _needs(settings, all_mods: list, sample_id: str, unchecked: bool = False) ->
 
 def listing(settings, all_mods: list) -> dict:
     """Every sample: {id, name, text, made (its folder is there), why (None when it can be made), clubs (Old-Time)}.
-    Moonshot League is listed only when the Arcade mod is in the mods folder (Arcade is held back from releases)."""
+    The Arcade presets (Moonshot League, Juiced Ball) are listed only when the Arcade mod is in the mods folder (Arcade
+    is held back from releases)."""
     root = Path(settings.mods)
     out = []
     for sid, (name, text) in SAMPLES.items():
-        if sid == "moonshot" and _arcade(all_mods) is None:   # Arcade isn't released: no player is sent after it
+        if sid in PRESETS and _arcade(all_mods) is None:   # Arcade isn't released: no player is sent after it
             continue
         row = {"id": sid, "name": name, "text": text, "note": NOTE.get(sid),
                "made": sid != "old-time" and (root / folder_of(name)).exists(),
@@ -387,10 +396,14 @@ def _old_time(settings, _all, folder: Path, opts) -> dict:
     return {"meta": {"description": text + ". " + NOTE["old-time"]}}
 
 
-# ---- Moonshot League ---------------------------------------------------------------------------------------------
+# ---- Moonshot League, Juiced Ball --------------------------------------------------------------------------------
 
-def _moonshot(settings, all_mods, folder: Path, _opts) -> dict:
-    """A preset over the Arcade mod: while this mod is on, Arcade's four sets are on and their dials at Moonshot's
+def _preset(sample_id: str):
+    return lambda settings, all_mods, folder, opts: _arcade_preset(settings, all_mods, sample_id)
+
+
+def _arcade_preset(settings, all_mods, sample_id: str) -> dict:
+    """A preset over the Arcade mod: while this mod is on, its Arcade sets are on and their dials at the preset's
     values (codemods.load_state reads "code_settings"); it has no code of its own, so it needs no build."""
     from . import patchsets
     arcade = _arcade(all_mods)
@@ -401,15 +414,16 @@ def _moonshot(settings, all_mods, folder: Path, _opts) -> dict:
     names = {n for n, _env, _default in patchsets.read_sets(text)}
     dials = patchsets.declared_dials(text)
     sets, values = {}, {}
-    for name, value in MOONSHOT.items():
+    title = SAMPLES[sample_id][0]
+    for name, value in PRESETS[sample_id].items():
         if name not in names:
-            raise SampleError("The Arcade mod in your mods folder doesn't have all the switches Moonshot League uses; "
+            raise SampleError(f"The Arcade mod in your mods folder doesn't have all the switches {title} uses; "
                               "update Arcade first.")
         sets[f"{arcade.id}/{name}"] = True
         if value is not None:
             f = dials.get(name)
             if f is None or not float(f[2]) <= value <= float(f[3]):
-                raise SampleError("The Arcade mod's dials don't reach Moonshot League's settings; update Arcade first.")
+                raise SampleError(f"The Arcade mod's dials don't reach {title}'s settings; update Arcade first.")
             values[f"{arcade.id}/{name}"] = value
     return {"meta": {"needs": [arcade.id], "code_settings": {"sets": sets, "dials": values}}}
 
@@ -618,6 +632,7 @@ def _fireball(settings, _all, folder: Path, opts) -> dict:
     return {}
 
 
-BUILDERS = {"aluminum-bats": _aluminum_bats, "big-heads": _big_heads, "old-time": _old_time, "moonshot": _moonshot,
+BUILDERS = {"aluminum-bats": _aluminum_bats, "big-heads": _big_heads, "old-time": _old_time, "moonshot": _preset("moonshot"),
+            "juiced": _preset("juiced"),
             "bottom-left": _bottom_left, "style-midnight": _style("style-midnight"),
             "style-ballpark": _style("style-ballpark"), "design-slate": _design, "fireball": _fireball}

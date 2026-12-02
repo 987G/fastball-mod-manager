@@ -1,7 +1,7 @@
 """Layout queries: what picks a switch's look, what an overlay copy is handed, what fills a live text.
 
-A query is stored as a list of u32 tokens, last word first; read backwards it is a bracketed phrase in the game's own
-words: `[ SCOREBAR OUT_TAB ]`, `[ UI CAP_TEAM_CLR [ AWAY_TEAM_ID , 1 ] ]`. A token with the top bit set is a word's
+A query is stored as a list of u32 tokens, last word first; read backwards it spells a bracketed phrase made of the
+game's names, e.g. `[ SCOREBAR OUT_TAB ]`, `[ UI CAP_TEAM_CLR [ AWAY_TEAM_ID , 1 ] ]`. A token with the top bit set is a word's
 name hash (brackets, commas and operators are words too), any other token a small number.
 
 The words come from the game itself: every run of letters, digits and underscores in the read-only part of

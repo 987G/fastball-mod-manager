@@ -491,6 +491,21 @@ def load_all(settings: Settings) -> list[Mod]:
     return sorted((_load(f) for f in folders), key=lambda m: (m.order, m.name))
 
 
+DEVELOPER_ID = "developer"   # the Developer mod: shown and used only with SETTINGS' Developer tools on
+
+
+def hidden_ids(settings: Settings) -> set[str]:
+    """The mods the manager keeps out of sight and out of the game: the Developer mod while Developer tools is off.
+    Its line in selection.json is kept, so it comes back as it was when the setting is turned on again."""
+    return set() if getattr(settings, "developer_tools", False) else {DEVELOPER_ID}
+
+
+def visible(all_mods: list, settings: Settings) -> list:
+    """all_mods without the hidden ones (hidden_ids)."""
+    hidden = hidden_ids(settings)
+    return [m for m in all_mods if m.id not in hidden]
+
+
 def expand(value, mod: Mod, settings: Settings, extra: dict | None = None):
     """Replace {mod} {mods} {game} {state} {port} (+ extra keys, e.g. {profile})
     in strings, recursively through lists and dict values. Unknown {..} stay."""

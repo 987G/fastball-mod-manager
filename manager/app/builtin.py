@@ -3,7 +3,8 @@ and puts in the mods folder itself, so a player has them without ticking them in
 
 ensure() runs at manager startup. A built-in mod missing from the mods folder is installed (switched off), once:
 <state>/music/builtin.json remembers each id it has handled (with the version it put there), so a mod the player
-REMOVEs is not put back until the MUSIC+ tab's button asks for it.
+REMOVEs is not put back (Music+ has a button on its tab that asks for it). The built-in mods are Music+ and Developer
+(Developer is out of sight while SETTINGS' Developer tools is off: mods.hidden_ids).
 A built-in mod starts switched OFF (it changes the game's code, so a player who never asks for it is not given a
 combined build). When a new manager carries a newer version of one it installed, only those few files are
 replaced; nothing else in the mod's folder is touched."""

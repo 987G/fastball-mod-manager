@@ -1,0 +1,336 @@
+# Arcade (recomp/patches.py format, with the dial words of the mods runtime, branch mod/code-menu). Game 1.0.20.
+# Each set is a small change to the game's code, off until it is switched on under CODE MODS (mod.json
+# "set_defaults": the 0 at the end of each set line is honoured). A set with a dial reads its number where a site
+# says $<dial>:s<n>; the dial is turned on CODE MODS or in the game's code mod list (F4).
+# Every site was found and read in this game version (1.0.20) and seen working in a game (2026-11-30 and 2026-12-01,
+# test exes from mod/code-menu, CPU-vs-CPU exhibitions at x4 game speed unless said); how each was found and what the
+# game check showed is under the set. Offsets are in main. No two sets of this file may be on at one word unless the
+# comment says which wins: the build runs the first switched-on set of a word.
+
+#group Hitting
+
+# Set bat_speed: hit balls leave the bat faster or slower.
+# The hit is worked out in f_700167bb7c (the function that logs "Broken bat fPowerMult"). Its power in mph sits at
+# hit record (x19) +0x48; the game converts that to the exit speed by times 1.4667 (mph to feet a second,
+# built by mov/movk w9 at 167e580/167e584) and scales the direction at +0x28..+0x30 with it. The site loads the
+# power, multiplies it by the dial and writes it back, so the ball's speed and the exit speed the game shows (read
+# later from +0x48) both follow.
+#   ldr s0, [x19, #0x48]  ->  ldr s0, [x19, #0x48]; s2 = dial; s0 = s2 x s0; str s0, [x19, #0x48]
+# (s2 is not read before the ldp s1, s2 at 167e59c writes it.)
+# Game check: at 1.5 the logged power (AutoHit::m_fPowerMPH) averaged 140 mph over 34 hits against 75-80 without it;
+# in a normal-speed game with graphics at 1.25, the first two hits were 100 and 115 mph, then the dial was turned to
+# 1.5 in the game's list (F4) and the next four were 110, 130, 102 and 166 mph (that run closed cleanly and logged
+# the set's code running 6 times). With these words (2026-12-01): at 1.5 a mean of 140 mph over 22 hits; the dial's
+# ends played normally: 0.5 gave 29-42 mph hits, 2 gave a mean of 155 (top 227).
+#: bat_speed: Hit balls leave the bat faster: the dial multiplies their speed, so 1.5 makes hits about one and a half times as fast.
+#dial bat_speed 1.25 0.5 2 0.05 Speed off the bat x
+set  bat_speed  MLB_ARCADE_BAT_SPEED  0
+site bat_speed  main  167e588  bd404a60  bd404a60 $bat_speed:s2 1e200840 bd004a60
+
+# Sets pci_lock_all and pci_lock: a swing aims where the pitch crosses the plate.
+# f_70003560f0 places the batter's aim (PCI) for a swing: swing record x19, pitch x21 (+0x148 / +0x14c is where the
+# pitch crosses the plate). Every way through it (the player's stick, the computer's aim) ends at 3566d0, which
+# clamps the aim to the zone's surroundings and stores it at 3566f8 (stp s3, s2, [x19, #0x8]). After the store the
+# game moves the aim down or up by the swing's timing ({PCIYAdjustFromTiming}, the bl at 356728), then takes
+# aim - crossing as the aim error ({ErrorMag} in the log) that decides contact.
+# The sites replace the stored aim with the crossing, so the timing still moves it: a swing that is early or late
+# still misses or makes weak contact.
+# Both sets change the same word; pci_lock_all is first, so with both on every batter is locked.
+# pci_lock_all: s3, s2 = the crossing; stp s3, s2, [x19, #0x8].
+# pci_lock only for a player's batter. The function picks the aim by three ways in (x24 = *(x1 + 0x140), x20 = x1):
+# byte x24+0x4a set (356148), word x24+0x44 set (356208), else (356324), where the byte at *(x20 + 0x78) + 0xc
+# with bit 1 cleared is 0 for the computer's own aim (b.eq to 356404 after tst w8, #0xfffffffd at 356338). Counted in
+# game with test-only counter sets: computer swings ran 356324 and 356404 (6 of 6, 24 of 24), the player's swings
+# 356324 only (7 of 7, 10 of 10); the +0x4a / +0x44 ways (other hitting controls, not seen run) are left alone.
+# So the lock is s4 = min(else-flag, 1) x (1 - min(+0x4a + +0x44, 1)): 1 for the player on the else way, 0 for the
+# computer and on the two other ways; the aim moves by s4 x (crossing - aim). Only the else way reads *(x1 + 0x78),
+# so the site reads it null-safe: when the pointer is 0 it reads the swing record (x19) instead (any value: the
+# other-ways factor is 0 there). Without flags (the stp it replaces writes none):
+#   x9 = *(x20+0x78); x8 = (x9 == 0 ? x19 : 0) (clz, lsr #6, neg, and); x9 |= x8; w8 = byte x9+0xc & ~2;
+#   s4 = min(w8, 1.0); s1 = min(byte x24+0x4a + word x24+0x44, 1.0); s4 = s4 - s4 x s1 (fmsub);
+#   s0/s1 = crossing - aim; aim += s4 x that (fmadd); stp s3, s2, [x19, #0x8]
+# (w8, x8, w9, x9, s0, s1, s4, s5 are written again before they are read on every way out of 3566f8; x9 first at
+# 3567ac, or by the bl at 356728.)
+# Game check: pci_lock_all, 40 computer swings: ErrorXY x 0.00 every time, ErrorMag 0.01-0.15 (only the timing move;
+# 0.2-1.7, mean 0.76, without it). With these pci_lock words (2026-12-01): a driven game, the player's 8 swings had
+# ErrorXY x 0.00; a CPU-vs-CPU game with it on, the computer's 10 swings kept their own aim (x -1.06 to 0.39); both
+# sets on, all 25 computer swings x 0.00 (pci_lock_all ran 21 times, pci_lock 0). Seen only with the standard hitting
+# controls (the +0x4a / +0x44 ways never ran) and not in Road to the Show.
+#: pci_lock_all: Every batter's swing aims right where the pitch crosses the plate, the computer's too; only an early or late swing still moves it.
+set  pci_lock_all  MLB_ARCADE_PCI_LOCK_ALL  0
+site pci_lock_all  main  3566f8  2d010a63  bd414aa3 bd414ea2 2d010a63
+#: pci_lock: With the game's standard hitting controls, your batters' swings aim right where the pitch crosses the plate while the computer aims as usual; an early or late swing still moves it.
+set  pci_lock  MLB_ARCADE_PCI_LOCK  0
+site pci_lock  main  3566f8  2d010a63  f9403e89 dac01128 d346fd08 cb0803e8 8a130108 aa080129 39403128 121e7908 1e230104 1e2e1005 1e255884 39412b08 1e230101 b9404708 1e230100 1e202821 1e255821 1f019084 bd414aa0 bd414ea1 1e233800 1e223821 1f000c83 1f010882 2d010a63
+
+# Set pci_follow: while a pitch flies, the hitting cursor slides to where it will cross the plate.
+# f_7000152dd0 (atlas lead ~bat_cursor_position_update) is the per-frame update of the hitting cursor. Its record (x19,
+# the object f_70001520bc returns, *0x7002b143f8) holds the position in feet at +0x18/+0x1c and the same spot relative
+# to the strike zone at +0x10/+0x14 (a fraction of the zone's half size around its middle), which a swing reads for
+# its aim; the function then derives +0xe8/+0xec (0..1) from the feet. Every stick mode of the normal hitting path ends at 153da4
+# (ldr x8, [x22]: the strike zone object, x22 = slot 0x700227e710), right before +0xe8/+0xec are worked out, so a
+# change to +0x10..+0x1c there is drawn the same frame. (The other branch of the function, taken when f_70000aa6c0 is
+# true, returns on its own and is left alone; it never ran in the test games.)
+# The ball is *(*(0x70045c2428) + 8): +0x300 is 1 while a pitch flies, +0x420/+0x424 the spot where it will cross the
+# plate in feet (set at release), +0x418/+0x428 the release and plate distances, *(+0x560)+0x30 its distance now.
+# The site moves both copies of the cursor by k x (target - cursor), where target = the crossing (zone units clamped
+# to +-1.25, then turned back into feet) and k = flag(state == 1) x min(1, max(0, share of the flight flown / dial)).
+# k is worked out from the ball every frame (not from the frame before): in the stick-position modes the game rebuilds
+# the cursor from the stick each frame, so a step-per-frame glide only ever got one step in (seen: stuck at 25%).
+# Zone centre = zone +0x8 / +0xc, half sizes = 0.5 x *(*0x700227e920) wide and 0.5 x zone +0x24 tall.
+#   x8 = zone (the original word); x9 = ball; w10 = state; w10 = (w10 ^ 1 == 0) by eor/clz/lsr #5; s4 = w10;
+#   x10 = *(x9+0x560), null-safe (x11 = x9 when it is 0, by clz/lsr #6/neg/and; orr); s5 = (z now - z release) /
+#   (z plate - z release) / dial, clamped 0..1 (fminnm/fmaxnm); s4 *= s5;
+#   s5 = half width, s6 = half height, s7/s16 = centre; s17/s18 = clamp((crossing - centre) / half, +-1.25);
+#   s7/s16 = centre + s17/s18 x half; +0x10/+0x14 += s4 x (s17/s18 - itself); +0x18/+0x1c += s4 x (s7/s16 - itself)
+# The ball pointer is already read without a check on the way here (ldr w8, [x8, #0x300] at 15321c). Dead registers:
+# x9 is next written at 153e20 (ldr w9) before any read; x10, x11, s4-s7 and s16-s19 are not read again in the
+# function (the rest reads s0-s3 and s8-s10 after writing them, and the epilogue at 152e14 restores only callee-saved
+# registers); x8 ends holding the zone as the original word left it. No word writes flags; nothing branches.
+# A catcher's throw back has its release past the plate distance, so its share is negative and k is 0.
+# The swing copies the cursor, so with this on, the player's swing aims where the cursor has got to (like pci_lock).
+# Game check (2026-12-02, test copies with graphics at normal speed, Brewers at Dodgers, the player batting with the
+# zone hitting interface; cursor and ball read live from outside the game every 3 ms): with it on, on all 55 pitches
+# to the player's batter the cursor went from the middle onto the crossing (36 to within 0.002 zone units, 19 to the
+# +-1.25 edge nearest a crossing outside it), locked by about 40% of the way to the plate; on all 61 pitches the
+# player threw, the hitting cursor never moved and the computer's swings kept their own aims (ErrorXY up to 1.4).
+# Off: the cursor stayed in the middle on all 16 pitches. Swinging with it on, the player's 12 swings had ErrorXY x
+# -0.15 to 0.00 and y +0.15 or less (the timing move). Its code ran 12,562 times in a 30-pitch game (once a frame
+# while the player bats), 0 with it off. Seen with the zone interface only; the other interfaces draw no cursor.
+#: pci_follow: While a pitch is in the air, your batter's plate coverage cursor glides onto the spot where the pitch will cross the plate, and your swing aims where the cursor is.
+#dial pci_follow 0.5 0.1 1 0.05 Locked on by (share of flight)
+set  pci_follow  MLB_ARCADE_PCI_FOLLOW  0
+site pci_follow  main  153da4  f94002c8  f94002c8 f0022369 f9421529 f9400529 b943012a 5200014a 5ac0114a 53057d4a 1e230144 f942b12a dac0114b d346fd6b cb0b03eb 8a09016b aa0b014a bd403145 bd441926 bd442927 1e2638a5 1e2638e7 1e2718a5 $pci_follow:s6 1e2618a5 1e2e1006 1e2678a5 1e2703e6 1e2668a5 1e250884 f001094a f944914a bd400145 1e2c1006 1e2608a5 bd402507 1e2608e6 bd400907 bd400d10 bd442131 bd442532 1e273a31 1e251a31 1e303a52 1e261a52 1e2e9013 1e337a31 1e337a52 1e214273 1e336a31 1e336a52 1f051e27 1f064250 2d421a65 1e253a31 1e263a52 1f041625 1f041a46 2d021a65 2d431a65 1e2538e7 1e263a10 1f0414e5 1f041a06 2d031a65
+
+# Set solid_bats: no bat breaks.
+# f_700035abec computes how likely the bat is to break (from swing speed, contact spot and timing) (it logs "Broken Bat Chance");
+# its caller f_700035a0f8 rolls against it and logs "BATTER BROKEN BAT ELIGIBLE" when the roll is under it. Its
+# last word picks 0 or the chance by a game test (fcsel s0, s13, s8, ne). In its place the site puts 0.0 in s0:
+# a roll of 0 or more is never below 0.0, so no batter is ever marked eligible. The chance is logged before this
+# word, so the log still shows the game's own number.
+#   fcsel s0, s13, s8, ne  ->  movi d0, #0
+# Game check (with a test-only set making the chance 0.5 at the same word, listed after this one): the test set
+# alone gave 11 "BROKEN BAT ELIGIBLE" in 63 pitches; with this set on too, 0 in 62 (its code ran 10 times).
+#: solid_bats: No bat ever breaks on contact.
+set  solid_bats  MLB_ARCADE_SOLID_BATS  0
+site solid_bats  main  35ad4c  1e281da0  2f00e400
+
+
+# Set perfect_contact: every ball put in play counts as the game's best contact.
+# The hit is worked out in f_700167bb7c. It stores two flags in the hit record (x19): +0x4c, the aim was on the
+# pitch (at 167bd9c, strh w8 after cset), and +0x4e, the result of the timing check f_70016794e0 (at 167bdb4, strh w2
+# after and w2, w0, #1); then it logs both ("PERFECT PERFECT %d %d") and, when +0x4e is set, shapes the ball's
+# launch for a barrelled hit. The sites store 1 in both places (mov w8 / mov w2, #1 before the game's own strh), so
+# the log and everything after see a perfect swing. Where the ball goes still follows the swing's aim and timing.
+#   strh w8, [x19, #0x4c]  ->  mov w8, #1; strh w8, [x19, #0x4c]
+#   strh w2, [x19, #0x4e]  ->  mov w2, #1; strh w2, [x19, #0x4e]
+# (w8 is written again by the ldrh at 167bdbc; w2 is the log call's own argument, so the log shows the 1.)
+# Game check (2026-12-01, CPU-vs-CPU at x2, 50 pitches each): with it on, all 17 balls in play logged
+# "PERFECT PERFECT 1 1" (its code ran 34 times, two sites a ball); with it off, 19 of 20 logged "0 0".
+#: perfect_contact: The game rates each batted ball, yours and the computer's, as a perfectly timed hit on the sweet spot and launches it that way.
+set  perfect_contact  MLB_ARCADE_PERFECT_CONTACT  0
+site perfect_contact  main  167bd9c  79009a68  52800028 79009a68
+site perfect_contact  main  167bdb4  79009e62  52800022 79009e62
+
+# Set bunt_power: a bunted ball leaves the bat at a multiple of its own speed.
+# f_7001679cdc starts each batted-ball record. When the swing record (*(x1 + 0x140)) has byte +0x4d or +0x4e set (a
+# bunt) it calls f_7001679d18 instead of the normal hit function f_700167bb7c, so bunts never reach the bat_speed site.
+# f_7001679d18 works out the bunt's direction and speed and hands them to f_7001677ca0 (s0, s1 = angles in degrees,
+# s2 = speed in mph, w3 = 0x13 for a ball in play). For a ball in play that function marks the record a bunt (+0x50 = 1,
+# the byte the hit label function f_7001678e38 answers "Bunt" for), clamps s2 to 0..130 mph (fcsel/fmaxnm at
+# 1677cfc/1677d04), stores it as the power (+0x48) and builds the ball's velocity from it times 1.4667. The site
+# multiplies s2 by the dial just before the clamp, so the bunt's power, its velocity and the logged exit speed all
+# follow, and the game's own 130 mph cap still holds. Normal swings run f_700167bb7c and never come here.
+#   fmov s1, w8  ->  s1 = dial; fmul s2, s2, s1; fmov s1, w8
+# (s1 is written by the fmov s1, w8 that follows; s2 is read only by the fcmp/fcsel and then overwritten by the
+# movi d2 at 1677d00.)
+# Game check (2026-12-02, driven exhibition at x2 with no graphics, our team bunting every CPU pitch with the top face
+# button held from the pitch's launch): with it on at 3, 13 bunts averaged 99 mph (61-130, two at the cap) and its code
+# ran 13 times, once for each bunt; with it off, 13 bunts averaged 34 mph (16-45).
+#: bunt_power: Bunted balls come off the bat faster for every batter, yours and the computer's: 3 makes a bunt about three times as fast. Normal swings are unchanged.
+#dial bunt_power 3 0.5 6 0.1 Bunt speed x
+set  bunt_power  MLB_ARCADE_BUNT_POWER  0
+site bunt_power  main  1677cf4  1e270101  $bunt_power:s1 1e210842 1e270101
+
+#group Ball flight
+
+# Set ball_air: how much the air slows a ball.
+# f_700165c02c works out the air density from the temperature and altitude (ai_autohit_state_update calls it; the
+# log prints it as AutoHit::m_fAirDensity, 0.07-0.08) as a product of two factors; the second is
+# (s10 - 30) / 70 x -0.0066 + 1.0066 (fmadd s1 at 165c144; s10 is one of the two settings the function reads), and
+# 165c148 multiplies the first by it. The site multiplies that factor by the dial, so the density comes out times
+# the dial.
+#   fmadd s1, s1, s3, s2  ->  fmadd s1, s1, s3, s2; s3 = dial; fmul s1, s1, s3   (s3 is not read after it)
+# Game check: at 0.5 the logged density was 0.0369 on every hit (0.0738-0.0739 without it, same stadium).
+# With these words (2026-12-01): 0.0366 at 0.5, 0.0074 at 0.1 and 0.1472 at 2 (the dial's ends played normally).
+#: ball_air: Changes how much the air slows a ball: 0.5 halves it and fly balls carry, above 1 they die sooner.
+#dial ball_air 0.5 0.1 2 0.05 Air thickness x
+set  ball_air  MLB_ARCADE_BALL_AIR  0
+site ball_air  main  165c144  1f030821  1f030821 $ball_air:s3 1e230821
+
+# Set ball_gravity: how hard balls fall.
+# f_7001658448 adds up the forces on a ball for one step (spin, drag, ground). Gravity is the constant -32 (ft/s^2)
+# made by movi v2.2s, #0xc2, lsl #24 at 1658690 and added to the up acceleration (+0x34 of the step record).
+# The site multiplies it by the dial for a hit or thrown ball only. A pitch keeps the game's gravity: pitches are
+# aimed for it (f_7001656fa4 solves a plain arc), and with the dial on pitches too they crossed far from their aim
+# (at 2, 3.4 ft low on average; at 0.2 with pitch_velocity 0.5, 9.9 ft high). The ball (x19) byte +0x2c5 is 1 for a
+# pitch (this function skips the wind for it at 165890c): g = dial x (1 - flag) + flag, without flags:
+#   movi v2 (-32); s4 = dial; w9 = byte x19+0x2c5; s5 = w9; s4 = s4 - s5 x s4 (fmsub); s4 += s5; s2 = s2 x s4
+# The byte is taken as 0 or 1 (the game only tests it for non-zero, cbnz at 1658910, and was seen as 0/1 by the
+# Pitching++ work); another value would scale a pitch's gravity by it, so it is not clamped here.
+# (s4, s5 and w9 are written before they are read on every way on; x8 is live here and left alone.)
+# Hitting++ (mods/hitting-plus, not in the manager yet) also patches this word and 1658638: the manager refuses Play
+# with both switched on.
+# Game check (the ball's live position read from outside the game every few ms): with the first form (pitches too)
+# at 0.5 a flying ball higher than 8 ft fell with a median -16.1 ft/s^2 (-30.1 without it), at 2 with -61.5; this
+# form (pitches keep the game's gravity, 2026-12-01): at 2 hit balls fell at -60.8 while pitch movement stayed
+# 0.87 ft (3.4 with the first form); at 0.2 with pitch_velocity 0.5, -8.9 and 1.84 ft (9.9 with the first form).
+#: ball_gravity: Changes how hard hit and thrown balls fall (0.5 halves it, for both teams); pitches keep the game's own gravity.
+#dial ball_gravity 0.6 0.2 2 0.05 Pull down x
+set  ball_gravity  MLB_ARCADE_BALL_GRAVITY  0
+site ball_gravity  main  1658690  0f066442  0f066442 $ball_gravity:s4 394b1669 1e230125 1f0490a4 1e252884 1e240842
+
+
+# Set ball_bounce: how much of its speed a ball keeps when it bounces.
+# f_700165a5b4 answers a ball's contact with the field (its callers build the ball's path ahead; f_700165b768 adds
+# the next stretch). For a surface type (w21 = *x19) it reads two numbers from tables of floats by type: the
+# restitution from the table at *(70022a3d70) (ldr s1, [x8, x10] at 165a834) and the friction from *(70022a3d78).
+# The restitution is kept in [x29-0x4c]; a player in the way (f_7001769028) or game flag 0x2d7c may replace it, a
+# hard hit on surface 4 or 0x1d scales it down, then it is multiplied by the ball's own number (+0x24) and the speed
+# into the surface is reversed times it. Surface 0x14 takes another way (the speed is quartered or halved) and is
+# not changed here.
+# The site multiplies the surface's restitution by the dial as it is read:
+#   ldr s1, [x8, x10]  ->  ldr s1, [x8, x10]; s3 = dial; fmul s1, s1, s3
+# (s3 is not read before the call at 165a85c / 165a864, which may change it anyway; no flags written.)
+# Game check (2026-12-01, CPU-vs-CPU exhibitions at x6 without graphics, 150 pitches each, the ball's height read from
+# outside the game; a bounce pair = two flights in a row between ground contacts that fit a free-fall arc, the first
+# at least 1 ft high; the number is the second peak over the first): off 0.41 median (21 pairs), 1.3 0.54 (15),
+# 1.5 0.64 (37), 1.8 0.97 (76, a quarter of the bounces rose higher than the one before: the dial stops at 1.6).
+#: ball_bounce: Balls keep more of their speed when they bounce, so each bounce rises higher (at 1.5 about two thirds as high as the one before, against two fifths), for both teams.
+#dial ball_bounce 1.4 1 1.6 0.05 Bounciness
+set  ball_bounce  MLB_ARCADE_BALL_BOUNCE  0
+site ball_bounce  main  165a834  bc6a6901  bc6a6901 $ball_bounce:s3 1e230821
+
+#group Fielding
+
+# Set rocket_arms: fielders' throws fly faster.
+# A fielder's throw is started by f_7000393e20 (lead: applies the throw and catch rings), which hands the ball (its
+# virtual slot +0x50, f_700166b08c) a 0xb0-byte launch record: f_700166b08c keeps the thrower in ball +0x358 and
+# copies the record to ball +0x3e0. The record's +0x74 (and +0x78, used when +0x74 is 0) is the throw speed in mph;
+# f_7001666930 later launches the ball at that speed (times 1.4667 to feet a second, f_7001656fa4 solves the arc to
+# the target), so the throw's flight follows it. Found with a test-only ring of every record handed to f_700166b08c
+# (caller, record fields) read from outside the game: the real ball got records from f_7000393e20 (call return at
+# 7000393ed8 / 7000393f9c, types 1-2, 30-92 mph, byte +0xa0 = 1), from the pitch code (70002ea348, type 4, +0xa0 = 0)
+# and from the catcher's return throw to the pitcher (70002940e4, 57-60 mph, +0xa0 = 0); the copy of the ball the
+# fielders use to plan a throw (ball +0x2b80) got the same throw records from f_70003883e0 (+0xa0 = 1, +0xa1 = 1).
+# Batted balls never came through here. So +0xa0 = 1 marks a fielder's throw.
+# The site is the word after the copy (memcpy returns the destination, ball +0x3e0, in x0). For a throw it multiplies
+# the ball's own copy of the speed by the dial; the caller's record is left alone, so a record handed over twice is
+# not scaled twice:
+#   mov w0, #1  ->  w9 = byte x0+0xa0; s1 = dial; s2 = min(w9, 1.0); s4 = 1 - s2; s1 = s2 x s1 + s4 (fmadd);
+#                   s0 = +0x74 x s1, stored; s0 = +0x78 x s1, stored; mov w0, #1
+# so the factor is the dial for a throw and 1 for anything else (pitches, the return throw to the pitcher).
+# (Only ldp x29, x30 and ret follow, and w0 is set last; w9 and s0-s4 are scratch registers the callers, reached
+# through a virtual call, cannot rely on; no word writes flags.)
+# The planning copy is scaled too, so the fielders plan with the faster ball; its check (f_70003883e0) then trims
+# the record's speed by 1% steps, at most nine (about 9%), when the planned ball arrives well early, so the throw
+# ends up about 0.91 x the dial times the game's speed.
+# Game check (2026-12-02, CPU-vs-CPU exhibitions at x4 without graphics, the ball read from outside the game; a
+# throw = the ball's flight from a fielder's hand, its speed = straight-line ground distance / flight time):
+# off, 100 pitches: 16 throws, median 95.8 ft/s, median flight 1.02 s; at 1.5, 100 pitches: 15 throws, median 131.8
+# ft/s (1.38x), flight 0.58 s, the ball's speed field 1.50x the record on every throw, the set's code ran 366 times;
+# at 3, 80 pitches: 9 throws, median 297.8 ft/s, flight 0.29 s. Pitches kept their speed (ball speed field in
+# flight: median 94.9 / 91.3 / 95.2 mph and top 98.3 / 99.1 / 99.2 off / 1.5 / 3), no throwing errors and no
+# stops in any run.
+#: rocket_arms: Fielders' throws, for both teams, fly faster: 1.5 makes them about 1.4 times as fast; pitches keep their speed.
+#dial rocket_arms 1.5 0.5 3 0.05 Throw speed x
+set  rocket_arms  MLB_ARCADE_ROCKET_ARMS  0
+site rocket_arms  main  166b0ac  52800020  39428009 $rocket_arms:s1 1e230122 1e2e1003 1e237842 1e223864 1f011041 bd407400 1e210800 bd007400 bd407800 1e210800 bd007800 52800020
+
+#group Pitching
+
+# Set pitch_velocity: the speed each pitch reaches the plate at.
+# f_7001666930 starts a ball on its way: a pitch (+0x482 set) takes its speed in mph from +0x454 (or +0x458 when that
+# is 0) by fcsel s0, s0, s1, gt at 16669b0 and calls f_7001656fa4, which aims the ball at the target with that speed
+# (times 1.4667 to feet a second). The site multiplies the speed by the dial; the pitch still goes where it was
+# aimed, it gets there sooner or later. s1 is loaded again by the next word. The speed shown on screen is not
+# changed.
+# Game check (live ball position): at 1.3 a pitch's average speed from release to the plate was 0.944 x its launch
+# mph (0.711 without it): x1.33. The dial's ends (2026-12-01): 2 gave x2.05, 0.5 gave x0.47; games played normally.
+#: pitch_velocity: Pitches reach the plate faster or slower (1.3 made them about a third faster); the speed shown on screen does not change.
+#dial pitch_velocity 1.15 0.5 2 0.05 Pitch pace x
+set  pitch_velocity  MLB_ARCADE_PITCH_VELOCITY  0
+site pitch_velocity  main  16669b0  1e21cc00  1e21cc00 $pitch_velocity:s1 1e210800
+
+# Set spin_break: how much spin curves a ball.
+# In f_7001658448 the spin force is spin x velocity times a lift number, then times 71.86 (built in w9 at
+# 1658630/1658634, moved to s0 at 1658638) and added to the ball's acceleration. The site multiplies 71.86 by the
+# dial, so every spinning ball (pitches most of all) curves more or less. s1 is written by the next word.
+# Also a Hitting++ word (see ball_gravity).
+# Game check: at 2 "Actual Pitch Movement" averaged 1.82 ft over 68 pitches (0.93-0.95 without it); at 3 (with
+# pitch_velocity 2, so less time to curve) 1.62 ft, and the game played normally.
+#: spin_break: Multiplies how far spin curves a ball in flight: at 2, pitches moved about twice as far.
+#dial spin_break 1.5 0 3 0.1 Spin curve x
+set  spin_break  MLB_ARCADE_SPIN_BREAK  0
+site spin_break  main  1658638  1e270120  1e270120 $spin_break:s1 1e210800
+
+# Set tireless_arms: pitchers lose energy more slowly.
+# f_70003c5680 works out how much energy a pitch costs (it can log "Slider settings adjust fatigue"): 2.1 (or 2.1
+# times a factor) times the pitch's effort (s9) at 3c573c, then divided by stamina and scaled by the fatigue slider.
+# The site multiplies it by the dial (s1 is loaded again two words later). The log's "Energy:" per pitch shows it.
+# Game check: at 0.25 a pitcher's energy dropped 0.0021 a pitch on average (0.0084 without it); at 0, 0.
+#: tireless_arms: Each pitch costs a pitcher less energy: at 0.25 a quarter of the usual, and lower still makes them tire even slower.
+#dial tireless_arms 0.25 0 1 0.05 Tiring rate x
+set  tireless_arms  MLB_ARCADE_TIRELESS_ARMS  0
+site tireless_arms  main  3c573c  1e290800  1e290800 $tireless_arms:s1 1e210800
+
+#group Road to the Show
+
+# Set rtts_tokens: Road to the Show tokens never run short.
+# A career's tokens are a u16 at +0x12c0 of the player record (f_700045c724 finds it); f_7000440904 stores a new
+# balance after every buy or refund, and f_700044014c is what the screens that show or spend tokens ask: it returns
+# the u16 (ldrh w0, [x8, #0x12c0] at 44016c). The perk and upgrade screens copy that number, take the cost off the
+# copy and store the copy back. The site makes the answer at least the dial: the stored balance is read as before,
+# then w0 = max(balance, dial) (ucvtf, the dial in s1, fmaxnm, fcvtzu; no flags). So a screen always has at least the
+# dial's tokens to spend, and after a buy the career keeps what was left of them. s0 and s1 are free: the function
+# returns two words later.
+#   ldrh w0, [x8, #0x12c0]  ->  ldrh w0, [x8, #0x12c0]; s0 = w0; s1 = dial; s0 = max(s0, s1); w0 = s0
+# Game check (2026-12-01, a Double-A starting pitcher's career whose save holds 49 tokens, test copy with graphics):
+# with it on at 999, the hub and the pitch screen showed 999; raising the 4-seamer's velocity 74 -> 77 showed 981 while
+# pending (cost 18), the held A bought it, and the screen showed 999 again with velocity 77.
+#: rtts_tokens: Upgrade screens treat your Road to the Show balance as at least the dial's number, and whatever is left after you buy stays in your career even after you switch this off.
+#dial rtts_tokens 999 100 9900 100 Tokens at least
+set  rtts_tokens  MLB_ARCADE_RTTS_TOKENS  0
+site rtts_tokens  main  44016c  79658100  79658100 1e230000 $rtts_tokens:s1 1e216800 1e390000
+
+#group Effects
+
+# Sets fx_fireball, fx_on_fire and fx_fireworks: effects drawn over the game by the mods runtime (mod/code-menu,
+# runtime/gfx/ui/effects.cpp): our own particles in the game's space, drawn by the overlay of the settings menu.
+# All three patch the same word, the first instruction of f_700166b774 (the ball release; it prints
+# "ACTUAL RELEASE MAT %f %f %f" with the ball's place, [x0 + 0x560] + 0xe0): the ball (x0) is stored at patch page
+# +0xff8 for the runtime, then the original instruction runs. x16 is free on a function's first instruction; the
+# words write no flags and branch nowhere. The three sets carry the same words, so whichever is on runs them.
+#   str d8, [sp, #-0x20]!  ->  adrp x16, <page>; str x0, [x16, #0xff8]; str d8, [sp, #-0x20]!
+# The rest comes from the game's own log lines (swings "Miss: 1|0", hits "AutoHit::m_fPowerMPH"). F6 sets off
+# fireworks while fx_fireworks is on.
+# Game check (2026-12-01, test exe from test/effects = test/arcade + mod/code-menu with the Effects, CPU-vs-CPU
+# exhibition at normal speed with graphics, all three on, fx_fireball at 70): the log showed the sets on, the camera
+# getter read ("ldr x0, [x0, #0x30]; ret") and the ball's place every pitch (pitch flag set, 89-96 mph); window
+# shots show the flames, glow and smoke on the pitch from the hand to the catcher's mitt, a marker ring drawn on the
+# ball where the game shows it, "THE PITCHER IS ON FIRE" / "THE LINEUP IS ON FIRE" centred at the top (test switch
+# MLB_FX_TEST_HOT), and F6's sparks over the picture. A real streak (three misses or hard hits in a row) did not come
+# in the short games.
+#: fx_fireball: A pitch thrown at least as fast as the dial is set alight: fire, glowing sparks and a trail of smoke follow it.
+#dial fx_fireball 95 70 105 1 Burns from mph
+#turns fx_fireball fx_fireball
+set  fx_fireball  MLB_ARCADE_FX_FIREBALL  0
+site fx_fireball  main  166b774  fc1e0fe8  @page:x16 f907fe00 fc1e0fe8
+#: fx_on_fire: Three swinging misses in a row set the pitcher on fire and three hard-hit balls in a row set the lineup on fire, until the streak ends or a new pitcher comes in.
+set  fx_on_fire  MLB_ARCADE_FX_ON_FIRE  0
+site fx_on_fire  main  166b774  fc1e0fe8  @page:x16 f907fe00 fc1e0fe8
+#: fx_fireworks: F6 sets off fireworks over the field, where the camera is looking, and so does a ball hit 100 mph or more; the dial sets how many rockets.
+#dial fx_fireworks 5 1 12 1 Rockets
+#turns fx_fireworks fx_fireworks
+set  fx_fireworks  MLB_ARCADE_FX_FIREWORKS  0
+site fx_fireworks  main  166b774  fc1e0fe8  @page:x16 f907fe00 fc1e0fe8

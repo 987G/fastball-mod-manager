@@ -743,9 +743,37 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
 .code-search:focus { border-color: var(--mint); box-shadow: inset 0 0 0 1px var(--mint); }
 .code-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 10px; }
 .code-group { display: flex; flex-direction: column; gap: 8px; }
-.code-group-h {
-  margin: 2px 4px 0; font-family: var(--head); font-weight: 700; font-style: italic; font-size: 17px;
-  letter-spacing: 0.08em; color: var(--mint);
+/* one section per mod: its header (the whole bar opens it) and, when open, its code mods inset under it */
+.code-sec { display: flex; flex-direction: column; gap: 8px; }
+.code-sec-head {
+  display: flex; align-items: center; gap: 12px; padding-right: 14px;
+  background: var(--tile); border: 1px solid var(--tile-line); border-left: 4px solid rgba(255, 255, 255, 0.10);
+}
+.code-sec.lit .code-sec-head { border-left-color: var(--mint); }
+.code-sec-head:hover { border-color: rgba(255, 255, 255, 0.28); }
+.code-sec.lit .code-sec-head:hover { border-left-color: var(--mint); }
+.code-sec-h {
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px;
+  padding: 14px 0 14px 14px; background: none; border: 0; cursor: pointer; outline: none; text-align: left;
+  color: var(--text); font-family: var(--body);
+}
+.code-sec-h:focus-visible .code-sec-name { text-decoration: underline; }
+.code-sec-arrow {
+  flex: none; width: 9px; height: 9px; margin: 0 2px 0 0; border: solid var(--text-dim); border-width: 0 2px 2px 0;
+  transform: rotate(-45deg); transition: transform 0.12s ease;
+}
+.code-sec.open .code-sec-arrow { transform: translateY(-2px) rotate(45deg); }
+.code-sec-h:hover .code-sec-arrow, .code-sec-h:focus-visible .code-sec-arrow { border-color: var(--text); }
+.code-sec-name {
+  font-family: var(--head); font-weight: 700; font-style: italic; font-size: 20px; letter-spacing: 0.08em;
+  color: var(--mint); line-height: 1.1;
+}
+.code-sec-sum { font-size: 14px; color: var(--text-dim); white-space: nowrap; }
+.code-sec-all { flex: none; min-width: 74px; text-align: center; }
+.code-sec-body { display: flex; flex-direction: column; gap: 8px; margin-left: 25px; }   /* row names line up under the mod name */
+.code-sub-h {
+  margin: 4px 4px 0; font-family: var(--head); font-weight: 700; font-size: 14px; letter-spacing: 0.08em;
+  color: var(--text-dim);
 }
 /* CAN'T RUN HERE: one closed section at the bottom of the list; its heading is the button that opens it */
 .code-cant { margin-top: 6px; padding-top: 12px; border-top: 1px solid var(--tile-line); }
@@ -771,7 +799,7 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
 .code-row.off-limits { opacity: 0.85; }
 .code-row .lib-sw { grid-row: 1; grid-column: 2; width: auto; }
 .code-info { grid-row: 1; grid-column: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.code-desc { margin: 0; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.code-desc { margin: 0; font-size: 15px; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
 .code-line { margin: 0; font-size: 13px; line-height: 1.3; color: var(--text-dim); overflow-wrap: anywhere; }
 .code-line.warn { color: var(--warn); }
 .code-dial { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 13px; color: var(--text-dim); }

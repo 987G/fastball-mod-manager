@@ -1,4 +1,5 @@
 """The layer's manager-owned game file: the Start-up Switches as BOOT/CONFIG_MAIN_USER.TXT."""
+import dataclasses
 import json
 import unittest
 
@@ -9,6 +10,10 @@ REL = "BOOT/CONFIG_MAIN_USER.TXT"
 
 
 class StartupLayerTests(PackFixture):
+    def setUp(self):
+        super().setUp()
+        self.settings = dataclasses.replace(self.settings, developer_tools=True)   # SETTINGS' Developer tools on
+
     def sync(self, mods_in_order=()):
         lines = []
         layer.sync(self.settings, list(mods_in_order), lines.append)

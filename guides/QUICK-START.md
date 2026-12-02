@@ -19,7 +19,7 @@ You need Windows 10 or 11, the game installed with Fastball 0.2.1, and Fastball'
   uniforms, a fireball baseball, a scorebug in the corner or in new colours. Each one is an ordinary mod, made
   switched off at the bottom of your list.
 - **CODE MODS** lists every code mod with its own switch: switch on the ones you want and turn their dials. In the
-  game, **F4** opens the same list over the game.
+  game, press **F4** to bring up this list on top of the game.
 
 ## Taking mods out again
 

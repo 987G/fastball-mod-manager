@@ -46,7 +46,8 @@ class Job:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._d = {"kind": None, "running": False, "message": "", "done": 0, "total": 0, "failed": False}
+        self._d = {"kind": None, "running": False, "message": "", "done": 0, "total": 0, "failed": False,
+                   "eta": None, "estimated": False, "over": False}
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -62,7 +63,8 @@ class Job:
         with self._lock:
             if self._d["running"]:
                 raise JobError("A Music+ job is already running; wait for it to finish.", HTTPStatus.CONFLICT)
-            self._d = {"kind": kind, "running": True, "message": first, "done": 0, "total": 0, "failed": False}
+            self._d = {"kind": kind, "running": True, "message": first, "done": 0, "total": 0, "failed": False,
+                        "eta": None, "estimated": False, "over": False}
 
         def run():
             try:
@@ -90,15 +92,46 @@ def find_failed(err) -> str:
     return "Finding start points stopped before it was done; the start points found before it stopped were kept."
 
 
+DEFAULT_PAGES = 225   # walkupdb has no page total; used for the first sync, before one has been counted
+
+
+def left_text(seconds) -> str:
+    """Time left in plain words: "less than a minute left", "about 1 minute left", "about 3 minutes left"."""
+    if seconds is None:
+        return ""
+    if seconds < 60:
+        return "less than a minute left"
+    mins = max(1, round(seconds / 60))
+    return f"about {mins} minute{'' if mins == 1 else 's'} left"
+
+
+def previous_pages(settings) -> int | None:
+    """The page count of the last finished sync (None before the first one)."""
+    got = state.load(settings, "walkupdb-sync", {})
+    pages = got.get("pages") if isinstance(got, dict) else None
+    return pages if isinstance(pages, int) and not isinstance(pages, bool) and pages > 0 else None
+
+
 def sync_work(settings, fetch=None, sleep=None):
     def work(job):
+        prev = previous_pages(settings)
+        expected = prev or DEFAULT_PAGES
+
         def progress(pages, count):
-            job.update(done=pages, message=f"Reading walkupdb: page {pages}, {count} players so far.")
+            pages = max(pages, job.snapshot()["done"])          # never goes backwards
+            if pages > expected:                                # more pages than the estimate: no number, no percent past 100
+                job.update(done=pages, total=pages, over=True, estimated=prev is None, eta=None,
+                           message=f"Reading walkupdb: page {pages}, {count:,} players so far, nearly done.")
+                return
+            eta = (expected - pages) * walkupdb.GAP
+            job.update(done=pages, total=expected, over=False, estimated=prev is None, eta=eta,
+                       message=f"Reading walkupdb: page {pages} of about {expected}, {count:,} players so far, "
+                               f"{left_text(eta)}.")
         got = walkupdb.sync(settings, fetch=fetch or walkupdb._get, sleep=sleep or time.sleep, progress=progress)
         if got["players"]:
-            job.update(message=f"Done: {got['players']} players from walkupdb.")
+            job.update(eta=None, message=f"Done: {got['players']} players from walkupdb.")
         else:
-            job.update(failed=True, message="walkupdb gave no players, so the old list was kept.")
+            job.update(failed=True, eta=None, message="walkupdb gave no players, so the old list was kept.")
     return work
 
 
@@ -147,8 +180,19 @@ def find_work(settings, folder, files, finder):
     def work(job):
         saved = set()
 
+        began = time.monotonic()
+
         def progress(done, total):
-            job.update(done=done, total=total, message=f"Finding start points: {done} of {total} songs.")
+            done = min(max(done, job.snapshot()["done"]), total)   # never backwards, never past the total
+            if done <= 0:
+                job.update(done=0, total=total, eta=None,
+                           message=f"Finding start points: starting on {total} song{'' if total == 1 else 's'}.")
+            elif done >= total:
+                job.update(done=done, total=total, eta=0.0, message=f"Finding start points: song {done} of {total}.")
+            else:
+                eta = (time.monotonic() - began) / done * (total - done)
+                job.update(done=done, total=total, eta=eta,
+                           message=f"Finding start points: song {done} of {total}, {left_text(eta)}.")
 
         def found(path, got):            # each song is saved as soon as it is found, so a stop keeps what was found
             if path not in saved and save_found(settings, folder, path, got):
@@ -161,5 +205,5 @@ def find_work(settings, folder, files, finder):
         for path, got in result.items():
             found(path, got)
         n = len(saved)
-        job.update(message=f"Found start points for {n} song{'' if n == 1 else 's'}.")
+        job.update(eta=None, message=f"Found start points for {n} song{'' if n == 1 else 's'}.")
     return work

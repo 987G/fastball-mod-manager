@@ -1521,6 +1521,8 @@ const FIELDS = [
   ["animations", "Animations and moving smoke", "bool",
     "Untick it to stop everything on the page that moves, the smoke behind it too."],
   ["plain_background", "Plain background", "bool", "Shows a plain dark background instead of the smoke and dots."],
+  ["developer_tools", "Developer tools", "bool",
+    "Shows the Developer mod and the game's start-up switches on CODE MODS; they're for testing and modding."],
 ];
 /** Fields only a developer with a Fastball source clone uses (state.mode "dev"). */
 const DEV_FIELDS = new Set(["theshow", "recomp", "build_wt"]);
@@ -2237,15 +2239,6 @@ function lastGameBox() {
   ];
 }
 
-function codeGroups(sets) {
-  const groups = new Map();
-  for (const s of sets) {
-    if (!groups.has(s.group)) groups.set(s.group, []);
-    groups.get(s.group).push(s);
-  }
-  return groups;
-}
-
 function startupBox(busy) {
   const st = (codeData && codeData.startup) || { switches: [], pending: false };
   return [
@@ -2266,26 +2259,83 @@ function toggleCant() {
   renderCode();
 }
 
+/** Each mod's section starts closed; the ones opened are remembered in this browser. While searching, every section
+ *  with a match is open (closing one lasts until the search changes); clearing the search brings back the ones the
+ *  player had open. */
+const SECTIONS_KEY = "codeOpenSections";
+let openSections = (() => {
+  try { return CodeView.readOpen(localStorage.getItem(SECTIONS_KEY)); } catch (err) { return new Set(); }
+})();
+let searchShut = new Set();
+function toggleSection(id) {
+  if (codeQuery.trim()) {
+    if (searchShut.has(id)) searchShut.delete(id); else searchShut.add(id);
+  } else {
+    if (openSections.has(id)) openSections.delete(id); else openSections.add(id);
+    try { localStorage.setItem(SECTIONS_KEY, JSON.stringify([...openSections])); } catch (err) { /* memory only */ }
+  }
+  renderCode();
+}
+
+/** ALL ON / ALL OFF of one mod: its switches one after another, then the list again. */
+let codeBulkBusy = false;
+async function switchAll(b) {
+  if (codeBulkBusy) return;
+  codeBulkBusy = true;
+  renderCode();
+  try {
+    for (const s of b.targets) {
+      const res = await api("/api/code/switch", { mod: s.mod, name: s.name, on: b.on });
+      if (!res.ok) { toast(res.data.error || "Cannot switch them now.", true); break; }
+    }
+  } finally {
+    codeBulkBusy = false;
+  }
+  await loadCode();
+}
+
+/** One mod's section: a header that opens and closes it (its name, how many code mods it has and how many are on, and
+ *  its ALL ON / ALL OFF), and when open its code mods inset under it. */
+function codeSection(sec, rows, open, index, busy) {
+  const bodyId = "code-sec-body-" + index;
+  const b = CodeView.bulk(sec);
+  return h("div", { class: "code-sec" + (open ? " open" : "") + (sec.on ? " lit" : ""), "data-key": "sec:" + sec.id },
+    h("div", { class: "code-sec-head" },
+      h("button", { class: "code-sec-h", type: "button", "aria-expanded": open ? "true" : "false",
+        "aria-controls": bodyId, "data-key": "sec-toggle:" + sec.id,
+        title: open ? `Hides the code mods in ${sec.name}.` : `Shows the code mods in ${sec.name}.`,
+        onclick: () => toggleSection(sec.id) },
+      h("span", { class: "code-sec-arrow", "aria-hidden": "true" }),
+      h("span", { class: "code-sec-name" }, String(sec.name).toUpperCase()),
+      h("span", { class: "code-sec-sum" }, CodeView.summary(sec))),
+      b ? h("button", { class: "btn ghost small code-sec-all", type: "button", disabled: busy || codeBulkBusy,
+        "data-key": "sec-all:" + sec.id,
+        title: b.on ? `Switches on every code mod in ${sec.name}.` : `Switches off every code mod in ${sec.name}.`,
+        onclick: () => switchAll(b) }, b.label) : null),
+    open ? h("div", { class: "code-sec-body", id: bodyId },
+      CodeView.subgroups(sec, rows).flatMap((g) => [
+        g.group ? h("h4", { class: "code-sub-h" }, String(g.group).toUpperCase()) : null,
+        ...g.sets.map((s) => codeRow(s, busy)),
+      ])) : null);
+}
+
 function renderCode() {
   if (!state || screen !== "code") return;
   const busy = isBusy();
   const data = codeData || { sets: [], startup: { switches: [], pending: false } };
   const sets = data.sets || [];
   const q = codeQuery.trim().toLowerCase();
-  const { main, cant } = CodeView.split(q ? sets.filter((s) => CodeView.matches(s, q)) : sets);
-  const key = JSON.stringify([data, q, busy, cantOpen]);
+  const { main } = CodeView.split(sets);
+  const { cant } = CodeView.split(q ? sets.filter((s) => CodeView.matches(s, q)) : sets);
+  const key = JSON.stringify([data, q, busy, cantOpen, [...openSections], [...searchShut], codeBulkBusy]);
   if (key === lastCodeKey) return;
   lastCodeKey = key;
   $("code-count").textContent = CodeView.countText(sets);
   $("code-error").hidden = !data.error;
   $("code-error").textContent = data.error || "";
   for (const id of ["code-add", "code-start"]) $(id).disabled = busy;
-  const nodes = [];
-  for (const [group, rows] of codeGroups(main)) {
-    nodes.push(h("div", { class: "code-group", "data-key": "group:" + group },
-      h("h3", { class: "code-group-h" }, String(group).toUpperCase()),
-      rows.map((s) => codeRow(s, busy))));
-  }
+  const nodes = CodeView.visible(CodeView.sections(main), q).map(({ sec, rows }, i) =>
+    codeSection(sec, rows, CodeView.isOpen(sec.id, openSections, q, searchShut), i, busy));
   if (cant.length) {   // code mods the manager can't build: out of the way, closed unless opened before
     nodes.push(h("div", { class: "code-group code-cant" + (cantOpen ? " open" : ""), "data-key": "group:cant" },
       h("button", { class: "code-cant-h", type: "button", "aria-expanded": cantOpen ? "true" : "false",
@@ -2296,6 +2346,7 @@ function renderCode() {
   }
   replaceKeyed($("code-list"), nodes.length ? nodes : [h("div", { class: "list-empty" },
     codeData === null ? "READING THE CODE MODS …" : sets.length ? "NO CODE MOD MATCHES" : "NO CODE MODS YET")]);
+  $("startup-box").hidden = !(data.startup && data.startup.shown);   // SETTINGS' Developer tools
   replaceKeyed($("startup-list"), startupBox(busy));
   replaceKeyed($("last-game"), lastGameBox());
 }
@@ -2330,7 +2381,7 @@ $("code-start").addEventListener("click", async () => {
   await poll();
   await loadCode();
 });
-$("code-search").addEventListener("input", (ev) => { codeQuery = ev.target.value; renderCode(); });
+$("code-search").addEventListener("input", (ev) => { codeQuery = ev.target.value; searchShut = new Set(); renderCode(); });
 
 // ---- Mod the Show Manager, and putting the game back -------------------------------------
 async function askThenPost(text, label, path, fallback) {

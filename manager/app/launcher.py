@@ -425,8 +425,9 @@ def apply_only(selected: set[str], settings: Settings, session: Session,
     """Play's steps up to and including applier.apply: put the game files (and file mods) in line
     with `selected`, but build nothing and start nothing. check_needs=False skips the "needs a mod
     that is off" check (putting the game back keeps code-only mods whose file mod went off). Raises
-    what Play stops on (PlayStopped, applier.GameRunning, applier.StepFailed); the caller reports it."""
-    _apply_files(set(selected), settings, session, on_applied, check_needs)
+    what Play stops on (PlayStopped, applier.GameRunning, applier.StepFailed); the caller reports it.
+    A hidden mod (mods.hidden_ids: Developer while Developer tools is off) counts as off."""
+    _apply_files(set(selected) - mods.hidden_ids(settings), settings, session, on_applied, check_needs)
 
 
 def _play(selected: set[str], settings: Settings, session: Session, servers: list,
@@ -506,13 +507,14 @@ def _read_codemods_cfg(selected, all_mods, settings: Settings, session: Session,
 def play(selected: set[str], settings: Settings, session: Session,
          on_applied: Callable[[], None] | None = None) -> None:
     """Run a whole Play synchronously. Never raises: failures end in status error.
-    on_applied() is called right after the file mods were applied (or failed to)."""
+    on_applied() is called right after the file mods were applied (or failed to). A hidden mod (mods.hidden_ids:
+    Developer while Developer tools is off) counts as off, whatever the selection says."""
     session.log_file = Path(settings.state) / "logs" / "manager.log"
     servers: list[subprocess.Popen] = []
     session.servers = servers
     error = None
     try:
-        _play(set(selected), settings, session, servers, on_applied)
+        _play(set(selected) - mods.hidden_ids(settings), settings, session, servers, on_applied)
     except _Stop as err:
         error = str(err)
     except (applier.GameRunning, applier.StepFailed, builder.BuildFailed) as err:

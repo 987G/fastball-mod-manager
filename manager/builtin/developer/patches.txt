@@ -1,0 +1,82 @@
+# Developer (recomp/patches.py format, runtime branch mod/code-menu). Game 1.0.20.
+# What the game's makers left in for themselves: a debug screen and readouts the menus still have, which the game never
+# shows because the byte that would say "show them" is never set. Each set is off until it is switched on under
+# CODE MODS (mod.json "set_defaults"). These are test tools from the game's own development: a screen may be unfinished or do odd
+# things to a save, so try them on a career or franchise you can lose.
+# Every site was found and read in this game version (1.0.20); how each was found and the game check are under the
+# set. Offsets are in main.
+
+#group Developer
+
+# Set debug_menu: the makers' UI test screen, reached from the main menu.
+# The front end keeps two "show" switches by name: f_700049ddf0 fills a two-entry table with SHOW_FRAN_EXP_UI (entry
+# 0) and SHOW_DEBUG_UI (entry 1); a menu script asks for one through the command dispatcher f_700048a500, which calls
+# f_700049de40. That function finds the name's entry (f_7000df0aa0, the entry number comes back in w0), reads the
+# matching byte (entry 0: 7002c9c4b9, entry 1: 7002c9c4ba) into w2 at 49deb4 and hands w2 back at 49dec0. Nothing in
+# main writes either byte, so both stay 0. The menu script also has a condition, key 0x82707864 in the table
+# f_70004aa7a0 fills, answered by f_70004a743c, which reads the same SHOW_DEBUG_UI byte. FRONTEND.NSW names both keys
+# (SHOW_DEBUG_UI hashes to 0xeb556030 with the game's string hash f_70018a38a0) and FRONTEND.LANG_EN has the text
+# "Show UI Debug -> ENABLED ... Highlight the Settings Button and Press ^b2^".
+# The sites change what is read, not the byte: the answer for entry 1 becomes byte | 1 (w0 is still the entry number
+# 0 or 1 at 49deb8, so orr w2, w2, w0 leaves SHOW_FRAN_EXP_UI alone), and the condition returns byte | 1. Nothing is
+# written to memory, so switching it off should take effect at the next read (by design; not tried in a game).
+# No flags are written.
+# Game check (2026-12-01, test copy with graphics, normal speed, a fresh profile, offline): on, the main menu shows
+# "Show UI Debug -> ENABLED" with the Settings hint; Settings highlighted, Y opened the screen DebugUITesting (log
+# "Entering screen: [TitleLoadingScreen->DebugUITesting]", "Team Logos and Colors" test page). Off: no hint, Y does
+# nothing. With a test-only set holding only the 49deb8 site: the hint shows but Y does nothing, so the 4a7444 site
+# (the condition) is what lets Y through.
+#: debug_menu: The main menu says the makers' UI debug is on, and the button it names on Settings opens their UI test screen.
+set  debug_menu  MLB_DEV_DEBUG_MENU  0
+site debug_menu  main  49deb8  aa1303e0  2a000042 aa1303e0
+site debug_menu  main  4a7444  39400100  39400100 32000000
+
+# Set debug_readouts: the numbers the game's makers had on five screens.
+# Five screens ask for a "show debug" value through their own value getter, and each getter reads a byte that nothing
+# in main writes (only these reads touch it):
+#   trades       f_7000d01404 key SHOW_DEBUG_TEXT (entry 0x1b)  byte 7003a8b074  ldrb w2 at d01bac
+#   team editor  f_7000bfa8e4 key IS_DEBUG_MODE (entry 0xc)     byte 7003ad2599  ldrb w8 at bfabd8 (then cset w2)
+#   contracts    f_7000cc848c key SHOW_DEBUG_TEXT (entry 0x22)  byte 7003ae70e1  ldrb w2 at cc8d3c
+#   free agents  f_70004918d0 key SHOW_RUMOR_DEBUG_INFO (0xb)   byte 7003a79010  ldrb w2 at 491da4
+#   player card  byte 7002ca2e93, read by f_70004d4ce0 (SHOW_DEBUG_TEXT, entry 0x26) at 4d541c, f_70004d8f30
+#                (entry 0x31) at 4d9930, and by the card's tab and hit zone lists at 4dae30 and 4d6570
+# Each site reads 1 in place of the byte (mov wN, #1, the same register; no flags). The game's own decisions that
+# read 7003a79010 elsewhere (f_700067a1b0) are left alone.
+# Game check (2026-12-01, the same copy): with it on, a player card (Road to the Show > Team > Roster > X) shows the
+# makers' numbers across its top: Saved 3-yr WAR by year, Perc. Rank, WAR_B / WAR_P, Proj AAV, Exp AAV, Trade Metric,
+# Cached TM, JAWS, Market Adj TM and more, over the card's own header. The other screens were not opened.
+#: debug_readouts: Player cards show the extra numbers the game's makers worked with (WAR, projected salary, trade value), and so do a few franchise screens.
+set  debug_readouts  MLB_DEV_DEBUG_READOUTS  0
+site debug_readouts  main  d01bac  39400102  52800022
+site debug_readouts  main  bfabd8  39400108  52800028
+site debug_readouts  main  cc8d3c  39400102  52800022
+site debug_readouts  main  491da4  39400102  52800022
+site debug_readouts  main  4d541c  39400102  52800022
+site debug_readouts  main  4d9930  39400108  52800028
+site debug_readouts  main  4dae30  39400108  52800028
+site debug_readouts  main  4d6570  39400108  52800028
+
+# Set franchise_extras: two franchise debug readouts the makers left in the menus.
+# The menu scripts ask f_700049de40 (through the dispatcher f_700048a500) for a DEBUG_UI value by its name hash. Read
+# from FRONTEND.NSW, three screens ask: the main menu (SHOW_DEBUG_UI, see debug_menu), the new-franchise team picker
+# franchise\TeamSelect_Franchise (SHOW_FRAN_EXP_UI, hash 0xb20e0d07), which shows a text "Num User Teams: N" across the
+# top while it is 1, and the franchise depth chart franchise\DepthChart (hash 0xaf361b34, SHOW_DC_DEBUG_UI by its
+# hash), which shows a box "Slot 1/2/3: N" on the left while it is 1. f_700049ddf0's two-entry table names only the
+# first two, so the depth-chart name is never found: f_7000df0aa0 returns -1 and the answer stays 0.
+# Site 49de94 (cbz w0 after the name lookup): when the lookup failed (w0 = -1) and the asked name is the depth-chart
+# hash, w0 becomes 0, so that name takes the SHOW_FRAN_EXP_UI way; every other name keeps its w0. Without flags:
+#   w9 = *(x20) (the asked hash); w10 = 0xaf361b34; w9 ^= w10; w10 = w0 + 1; w9 |= w10 (0 only for a failed lookup of
+#   that hash); w9 = (clz(w9) >> 5) - 1 (0 then, else all ones); w0 &= w9; cbz w0, 49deac
+# Site 49deb0 (only on the entry-0 way): add x8 (kept); ldrb w2, [x8]; orr w2, w2, #1; b 49deb8 (the shared ldrb at
+# 49deb4 is skipped). The answer is byte | 1; nothing is written to memory.
+# w9 and w10 are not read again before the bl at 49dec0 or the ret at 49ded0 (both scratch registers); w0 is set
+# again by mov x0, x19 at 49deb8 on the way that uses it. debug_menu's words (49deb8, 4a7444) are other words; with
+# both sets on, its orr at 49deb8 sees w0 = 0 here and changes nothing.
+# Game check (2026-12-02, test copies with graphics at normal speed, offline): on, Franchise > Start New > roster >
+# Take Full Control shows "NUM USER TEAMS: 0" over the team picker, 1 after picking one team, 2 after two, 30 after
+# Select All 30; off, no text. On, Front Office > Depth Chart of a new 30-team franchise shows "SLOT 1: 0 / SLOT 2:
+# 0 / SLOT 3: 0" at the left; off, nothing there. The set's code ran 5576 and 4891 times in the two on games, 0 off.
+#: franchise_extras: Two franchise screens show the makers' debug counters: the new-franchise team picker shows how many teams you control, and the depth chart shows a small "Slot 1-3" box.
+set  franchise_extras  MLB_DEV_FRANCHISE_EXTRAS  0
+site franchise_extras  main  49de94  340000c0  b9400289 5283668a 72b5e6ca 4a0a0129 1100040a 2a0a0129 5ac01129 53057d29 51000529 0a090000 340000c0
+site franchise_extras  main  49deb0  9112e508  9112e508 39400102 32000042 14000002

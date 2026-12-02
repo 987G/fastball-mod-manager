@@ -33,11 +33,12 @@ class Settings:
     text_size: str = "normal"  # the page's text size: small, normal, large or xlarge
     animations: bool = True    # off: the page's animations and the moving smoke stop
     plain_background: bool = False  # on: a plain dark background, no smoke, dots, pattern or streaks
+    developer_tools: bool = False   # on: the Developer mod and CODE MODS' start-up switches are shown and used
     vgmstream: Path | None = None  # vgmstream-cli.exe or its folder (SOUNDS: ATRAC9 and banks); default tools/vgmstream
 
 
 _INT_KEYS = {"port", "packages_port"}
-_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background"}
+_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background", "developer_tools"}
 _TEXT_KEYS = {"release_source"}
 _CHOICE_KEYS = {"text_size": ("small", "normal", "large", "xlarge")}
 _OPTIONAL_PATH_KEYS = {"theshow", "recomp", "setup", "build_wt", "profile_override"}
