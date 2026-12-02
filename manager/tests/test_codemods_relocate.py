@@ -1,6 +1,8 @@
 """Our own code mods follow the game to another version by the code around their sites (codemods + relocate),
 on synthetic NSO modules whose code moved."""
 import json
+import unittest
+from pathlib import Path
 
 from app import codemods, mods, nso, patchsets, relocate
 from tests.nso_fixtures import make_nso, words
@@ -110,6 +112,8 @@ class RelocateTests(CodeModsFixture):
         self.assertEqual(sigs, {relocate.site_key("fly", "main", 0x20, SITE): self.signature()})
 
 
+    @unittest.skipUnless((Path(__file__).resolve().parent.parent / "tools" / "sign_code.py").is_file(),
+                         "tools/sign_code.py is only in the developer copy")
     def test_sign_code_tool_writes_the_sidecar(self):
         import contextlib
         import io

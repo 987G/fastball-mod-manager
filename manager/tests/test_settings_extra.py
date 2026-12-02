@@ -115,8 +115,10 @@ class OpenTests(unittest.TestCase):
                              f"https://github.com/{config.PROJECT_REPO}#readme")
             self.assertEqual(app.open({"what": "report"})["opened"],
                              f"https://github.com/{config.PROJECT_REPO}/issues/new")
-            self.assertEqual(app.open({"what": "guides"})["opened"],   # the copy beside the manager
-                             str(config.MANAGER / "docs" / "public" / "guides"))
+            here = self.root / "guides"   # the copy beside the manager (a release's guides/, the dev tree's docs/public)
+            here.mkdir()
+            with mock.patch("app.server.GUIDES", (here,)):
+                self.assertEqual(app.open({"what": "guides"})["opened"], str(here))
             with mock.patch("app.server.GUIDES", (self.root / "none",)):   # none here: the project's page
                 self.assertEqual(app.open({"what": "guides"})["opened"],
                                  f"https://github.com/{config.PROJECT_REPO}/tree/HEAD/guides#readme")

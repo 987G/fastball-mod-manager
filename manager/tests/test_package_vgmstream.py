@@ -31,6 +31,7 @@ class VgmstreamHookTests(unittest.TestCase):
     names = tp.PackageTests.names
     read = tp.PackageTests.read
 
+    @unittest.skipUnless((TOOLS / "release-config.json").is_file(), "the release config is only in the developer copy")
     def test_vgmstream_off_by_default(self):
         config = json.loads((TOOLS / "release-config.json").read_text(encoding="utf-8"))
         block = config["vgmstream"]
@@ -87,6 +88,7 @@ class VgmstreamHookTests(unittest.TestCase):
         with self.assertRaises(package.PackageError):
             self.run_package(vgmstream=bad, vgmstream_pin=PIN)
 
+    @unittest.skipUnless((TOOLS / "release-config.json").is_file(), "the release config is only in the developer copy")
     def test_main_reads_the_pin_beside_it(self):
         self.assertEqual(package.release_config(TOOLS)["vgmstream"]["include"], False)
         self.assertEqual(REPO.count("/"), 1)

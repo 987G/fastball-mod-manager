@@ -125,7 +125,8 @@ class MusicHelpersTest(unittest.TestCase):
         line = "asks Apple's iTunes store for a short preview of each song to line it up"
         self.assertIn(line, self.out["itunes"])
         self.assertIn("nothing is kept", self.out["itunes"])
-        readme = (WEB.parent / "docs" / "public" / "README.md").read_text(encoding="utf-8")
+        dev = WEB.parent / "docs" / "public" / "README.md"   # the public repository has it at its root
+        readme = (dev if dev.is_file() else WEB.parent.parent / "README.md").read_text(encoding="utf-8")
         self.assertIn(line, readme)
         self.assertIn("installed but switched off", readme)
         self.assertIn("PUT MUSIC+ BACK", readme)

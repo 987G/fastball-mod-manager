@@ -19,6 +19,7 @@ from tests.test_layouts_compile import WORDS, theme
 from tests.test_tex_tx12 import chain, make_pack, rand, spec, stored
 
 REPO = Path(__file__).resolve().parent.parent
+ARCADE = REPO / "mods-src" / "arcade"   # the developer copy only
 BC1, ASTC = 0x0D, 0x59
 CLUB = "AL/SPI"                       # the made-up league's team 0 is "Springfield Isotopes", SPI
 UNIS = {"uniforms": [
@@ -122,7 +123,9 @@ class SamplesTest(unittest.TestCase):
         return next(m for m in self.all_mods() if m.id == samples.folder_of(name))
 
     def add_arcade(self):
-        shutil.copytree(REPO / "mods-src" / "arcade", self.root / "mods" / "arcade")
+        if not ARCADE.is_dir():   # held back from releases, so the public repository has no copy of it
+            self.skipTest("the Arcade mod is not in this copy")
+        shutil.copytree(ARCADE, self.root / "mods" / "arcade")
 
     # ---- the frame ---------------------------------------------------------------------------------------------
     def test_listing_says_what_can_be_made(self):
@@ -488,7 +491,9 @@ class SamplesApiTest(unittest.TestCase):
         self.assertFalse((self.root / "mods" / "Fireball Ball").exists())
 
     def test_code_mods_show_the_preset_locked(self):
-        shutil.copytree(REPO / "mods-src" / "arcade", self.root / "mods" / "arcade")
+        if not ARCADE.is_dir():
+            self.skipTest("the Arcade mod is not in this copy")
+        shutil.copytree(ARCADE, self.root / "mods" / "arcade")
         with mock.patch("app.codemods.dials_supported", return_value=True), \
                 mock.patch("app.builder.builtin_patches", return_value=None):
             self.assertEqual(self.call("/api/samples/make", {"id": "moonshot"})[0], 200)

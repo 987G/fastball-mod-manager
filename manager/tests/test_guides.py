@@ -7,7 +7,10 @@ from pathlib import Path
 from app.layouts import design as dz
 
 REPO = Path(__file__).resolve().parent.parent
-GUIDES = REPO / "docs" / "public" / "guides"
+# the public docs: docs/public in the developer copy, the root of the public repository (the manager is in manager/)
+PUBLIC = REPO / "docs" / "public" if (REPO / "docs" / "public").is_dir() else REPO.parent
+GUIDES = PUBLIC / "guides"
+CONFIG = REPO / "tools" / "release-config.json"   # private: only in the developer copy
 # what a player would be sent after while a mod is held back from the release (tools/release-config.json "hold"):
 # the mod by name and what only it makes possible; ARCADE ROSTERS is the manager's own roster tool, not the mod
 HELD_WORDS = {"arcade": re.compile(r'\bArcade\b|(?i:\bmoonshot\b)|\["arcade"\]|\barcade/'),
@@ -30,12 +33,13 @@ class GuidesTest(unittest.TestCase):
         dz.check(designs[0])
 
 
+    @unittest.skipUnless(CONFIG.is_file(), "the release config is only in the developer copy")
     def test_held_mods_are_never_offered(self):
         """A held mod can't be downloaded, so the public docs and the screens never point a player at it."""
-        config = json.loads((REPO / "tools" / "release-config.json").read_text(encoding="utf-8"))
+        config = json.loads(CONFIG.read_text(encoding="utf-8"))
         held = [m for m, e in config["mods"].items() if e.get("hold")]
         self.assertTrue(held)
-        files = sorted((REPO / "docs" / "public").rglob("*.md")) + sorted((REPO / "web").glob("*.js"))             + sorted((REPO / "web").glob("*.html"))
+        files = sorted(PUBLIC.rglob("*.md")) + sorted((REPO / "web").glob("*.js"))             + sorted((REPO / "web").glob("*.html"))
         found = []
         for mod_id in held:
             words = HELD_WORDS[mod_id]
