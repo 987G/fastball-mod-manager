@@ -770,6 +770,7 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
 }
 .code-sec-sum { font-size: 14px; color: var(--text-dim); white-space: nowrap; }
 .code-sec-all { flex: none; min-width: 74px; text-align: center; }
+.code-sec-sw { flex: none; }   /* the whole mod on or off, as its switch on MODS */
 .code-sec-body { display: flex; flex-direction: column; gap: 8px; margin-left: 25px; }   /* row names line up under the mod name */
 .code-sub-h {
   margin: 4px 4px 0; font-family: var(--head); font-weight: 700; font-size: 14px; letter-spacing: 0.08em;

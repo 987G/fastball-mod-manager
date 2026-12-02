@@ -93,6 +93,16 @@
     };
   }
 
+  /** The section header's own switch: the whole mod on or off, as its switch on MODS does. null when the mod list
+   *  doesn't have it, or its code can't run here (MODS shows no switch for that either). */
+  function modSwitch(sec, mods) {
+    const mod = (mods || []).find((m) => m.id === sec.id);
+    if (!mod || mod.code_cant_run) return null;
+    const on = !!sec.modOn;   // from the code mods' own data, so it redraws with them
+    return { id: mod.id, on, label: on ? "ON" : "OFF",
+      title: `${mod.name} is ${on ? "on" : "off"}: click to switch the whole mod ${on ? "off" : "on"}.` };
+  }
+
   /** Whether a code mod matches the search box (its readable name and its raw name both count). */
   function matches(s, q) {
     return [s.label, s.name, s.description, s.mod_name, s.group, ...(s.tags || [])]
@@ -100,5 +110,5 @@
   }
 
   window.CodeView = { CANT_RUN_MOD, split, countText, cantTitle, sections, summary, subgroups, visible, isOpen,
-    readOpen, bulk, rowWords, matches };
+    readOpen, bulk, modSwitch, rowWords, matches };
 })();

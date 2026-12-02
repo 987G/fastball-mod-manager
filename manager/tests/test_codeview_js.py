@@ -62,6 +62,10 @@ console.log(JSON.stringify({
   bulk: secs.map((s) => { const b = V.bulk(s); return b && [b.label, b.on, names(b.targets)]; }),
   bulkOff: V.bulk({ sets: [sets[0]] }).label,
   bulkNone: V.bulk({ sets: [sets[2], sets[6]] }),
+  modSwitch: [V.modSwitch(secs[0], [{ id: "pitch-types", name: "Pitching++", on: true }]),
+              V.modSwitch(secs[1], [{ id: "coded", name: "Coded", on: false }]),
+              V.modSwitch(secs[1], []),
+              V.modSwitch(secs[1], [{ id: "coded", name: "Coded", on: true, code_cant_run: true }])],
 }));
 """
 
@@ -128,6 +132,15 @@ class CodeViewTest(unittest.TestCase):
                                             ["ALL OFF", False, ["hard", "soft"]]])   # a held switch is left alone
         self.assertEqual(self.out["bulkOff"], "ALL OFF")
         self.assertIsNone(self.out["bulkNone"])   # nothing it could switch: no button
+
+    def test_section_header_switches_the_mod_itself(self):
+        on, off, missing, cant = self.out["modSwitch"]
+        self.assertEqual(on, {"id": "pitch-types", "on": True, "label": "ON",
+                              "title": "Pitching++ is on: click to switch the whole mod off."})
+        self.assertEqual(off, {"id": "coded", "on": False, "label": "OFF",
+                               "title": "Coded is off: click to switch the whole mod on."})
+        self.assertIsNone(missing)   # a mod the list doesn't have: no switch
+        self.assertIsNone(cant)      # a mod whose code can't run here has no switch on MODS either
 
     def test_mods_row_sentence(self):
         self.assertEqual(self.out["sentence"], "None of its code mods can run here now.")

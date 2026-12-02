@@ -19,5 +19,13 @@
  "bug-fixes/debut_audio": "The crowd and announcers no longer go quiet for the rest of your Road to the Show MLB debut. You hear the debut music and the PA intro.",
  "rotation-order/rotation_order": "Your Road to the Show starter gets his playoff starts, and your team's rotation is ordered by OVR and this season's pitching. Other teams are unchanged.",
  "longer-leash/leash_late_reward": "A starter who is pitching well can stay in for the 8th and 9th innings. Tired or struggling starters still come out.",
- "stuff-ovr/stuff_ovr": "A pitcher's OVR counts his stuff: fastball speed and how much his pitches break make up about a quarter of it. The league's average OVR stays the same."
+ "stuff-ovr/stuff_ovr": "A pitcher's OVR counts his stuff: fastball speed and how much his pitches break make up about a quarter of it. The league's average OVR stays the same.",
+ "perks-plusplus/perkspp_push": "Perk parts you earn with feats reach the game: when the game applies a perk, Perks++ adds the rows your feats unlocked.",
+ "perks-plusplus/perkspp_gamelog": "After every finished game, Perks++ checks your line for game, streak and season feats.",
+ "perks-plusplus/perkspp_pitch": "Each pitch you throw is checked for Perks++'s pitch and velocity feats.",
+ "perks-plusplus/perkspp_screen": "The Perks screen shows the feat that unlocks each locked row and which parts your feats already unlocked.",
+ "perks-plusplus/perkspp_bonus": "Every perk bonus you have counts at once, the rows your feats unlocked included.",
+ "perks-plusplus/perkspp_rotation": "With Battle Tested's GOAT feat, your team uses a four-man starting rotation.",
+ "perks-plusplus/perkspp_speed": "A velocity perk's Legendary or GOAT feat raises the game's 105 mph pitch-speed limit to 107 or 109 mph.",
+ "perks-plusplus/perkspp_ratings": "Fielding-type perks add 7.5 rating points a step, 37.5 at a full stack, instead of the game's 75."
 }

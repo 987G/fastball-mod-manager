@@ -2294,11 +2294,13 @@ async function switchAll(b) {
   await loadCode();
 }
 
-/** One mod's section: a header that opens and closes it (its name, how many code mods it has and how many are on, and
- *  its ALL ON / ALL OFF), and when open its code mods inset under it. */
+/** One mod's section: a header that opens and closes it (its name, how many code mods it has and how many are on, its
+ *  ALL ON / ALL OFF, and the mod's own switch, as on MODS), and when open its code mods inset under it. */
 function codeSection(sec, rows, open, index, busy) {
   const bodyId = "code-sec-body-" + index;
   const b = CodeView.bulk(sec);
+  const ms = CodeView.modSwitch(sec, state && state.mods);
+  const mod = ms && (state.mods || []).find((m) => m.id === ms.id);
   return h("div", { class: "code-sec" + (open ? " open" : "") + (sec.on ? " lit" : ""), "data-key": "sec:" + sec.id },
     h("div", { class: "code-sec-head" },
       h("button", { class: "code-sec-h", type: "button", "aria-expanded": open ? "true" : "false",
@@ -2311,7 +2313,12 @@ function codeSection(sec, rows, open, index, busy) {
       b ? h("button", { class: "btn ghost small code-sec-all", type: "button", disabled: busy || codeBulkBusy,
         "data-key": "sec-all:" + sec.id,
         title: b.on ? `Switches on every code mod in ${sec.name}.` : `Switches off every code mod in ${sec.name}.`,
-        onclick: () => switchAll(b) }, b.label) : null),
+        onclick: () => switchAll(b) }, b.label) : null,
+      ms ? h("button", { class: "switch code-sec-sw" + (ms.on ? " on" : ""), type: "button", role: "switch",
+        "aria-checked": ms.on ? "true" : "false", "aria-label": (ms.on ? "Switch off " : "Switch on ") + sec.name,
+        title: ms.title, disabled: busy, "data-key": "sec-sw:" + sec.id,
+        onclick: async () => { await toggleMod(Object.assign({}, mod, { on: ms.on })); await loadCode(); } },
+      h("span", { class: "switch-text" }, ms.label), h("span", { class: "switch-knob" })) : null),
     open ? h("div", { class: "code-sec-body", id: bodyId },
       CodeView.subgroups(sec, rows).flatMap((g) => [
         g.group ? h("h4", { class: "code-sub-h" }, String(g.group).toUpperCase()) : null,
