@@ -21,6 +21,7 @@
 **Umpires**
 - **Real strike zone:** plate umpires call the zone like real 2026 umpires: a bit wider, tighter with two strikes, with rounder corners
 - **ABS challenges:** a challenge is judged against the real 2026 ABS zone
+- **The zone you see:** the pitch history and the outline over the catcher show the same zone ABS challenges use (new in 0.1.1)
 
 **What it gets wrong for now**
 - **Too many home runs:** computer hitters hit home runs more often than MLB hitters do (about 1 in 20 plate appearances, MLB about 1 in 33)

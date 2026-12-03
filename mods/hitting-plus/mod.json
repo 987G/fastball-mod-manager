@@ -1,6 +1,6 @@
 {
  "name": "Hitting++ (Beta)",
- "version": "0.1",
+ "version": "0.1.1",
  "order": 25,
  "art": "ICON_COACH_BATTING_LG",
  "features": "release/features.md",
