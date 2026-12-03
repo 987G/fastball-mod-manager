@@ -53,7 +53,8 @@ const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
 out.steps = [ids(S({})), ids(S({ on: false })), ids(S({ counts: { walkupdb: 5, songs: 0, no_start: 0 } })),
   ids(S({ counts: { walkupdb: 5, songs: 3, no_start: 2 } })), ids(S({ counts: { walkupdb: 5, songs: 3, no_start: 0 } })),
   M.setupSteps(null)];
-out.status = [M.stepStatus("list", S({ counts: { walkupdb: 3310, songs: 0 }, walkupdb_updated: NOW / 1000 - 3600 })),
+// stepStatus reads the real clock, so the list is stamped with the real time (a fixed date only passed on that day)
+out.status = [M.stepStatus("list", S({ counts: { walkupdb: 3310, songs: 0 }, walkupdb_updated: Date.now() / 1000 })),
   M.stepStatus("list", S({})), M.stepStatus("songs", S({ counts: { songs: 1 } })), M.stepStatus("starts", S({ counts: { songs: 4, no_start: 1 } })),
   M.stepStatus("starts", S({ counts: { songs: 4, no_start: 0 } }))];
 out.ago = [M.ago(NOW / 1000 - 60, NOW), M.ago(NOW / 1000 - 86400, NOW), M.ago(NOW / 1000 - 3 * 86400, NOW), M.ago(null, NOW)];
