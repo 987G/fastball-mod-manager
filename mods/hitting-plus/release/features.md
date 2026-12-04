@@ -13,6 +13,9 @@
 - **Real air:** a ball carries farther in thin, warm or damp air, so Coors Field plays like Coors Field
 - **Real weather:** the ball flies in each park's real temperature and wind for the month and time of day; domes and closed roofs keep the game's indoor air
 - **Real bounces:** balls bounce and roll on grass, dirt and turf the way measured baseballs do
+- **Slow rollers keep rolling:** a ball that is already rolling no longer stops short after a few small hops (new in 0.1.2)
+- **Choppers:** balls topped into the dirt in front of the plate hop as high as real ones measured from MLB video, and leave the bat with topspin (new in 0.1.2)
+- **Your PCI after a swing:** the pitch view draws the ball and your PCI in the same place, so a ball on your PCI looks on it (new in 0.1.2)
 
 **Fielders**
 - **Real positions:** outfielders stand as deep as real ones (about 22 feet deeper in left and right, 11 in center), and infielders start where real 2026 infielders do for the situation and the batter; the game still decides when to shift, play in or hold a runner
@@ -27,6 +30,7 @@
 - **Too many home runs:** computer hitters hit home runs more often than MLB hitters do (about 1 in 20 plate appearances, MLB about 1 in 33)
 - **Too many ground-ball hits:** hard ground balls find holes too often, so more balls in play fall for hits than in MLB
 - **Infielders' first step:** how far an infielder reaches and how fast he first moves are still the game's own
+- **Fly balls after they land:** a fly ball that drops in the outfield stops a little sooner than a real one, and hops on grass are a bit low
 - **Park walls:** each park keeps the game's own walls and distances
 - **Scoreboard weather:** the scoreboard, the play-by-play and the game's weather settings still show the game's own weather, while the ball flies in the park's real weather (the scoreboard may say 52 F on a night the ball flies in 84 F)
 - **Wind:** the ball feels the wind at 0.15 times the speed the game shows, because that is how much real wind moved real batted balls; a 15 mph wind blowing out carries a deep fly ball about 10 feet farther
