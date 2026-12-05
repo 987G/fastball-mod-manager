@@ -193,6 +193,69 @@ class DefaultBrowserTests(NoRealDialogs):
         self.assertIsNone(app_main._exe_of("rundll32 something"))
 
 
+class DefaultBrowserLookupTests(unittest.TestCase):
+    """default_browser itself: Windows' own answer wins over a stale registry choice (the Firefox user whose
+    manager opened in Opera: UserChoice still named Opera, Windows 11 kept Firefox under UserChoiceLatest)."""
+
+    def test_windows_answer_comes_first(self):
+        firefox = Path(r"C:\Program Files\Mozilla Firefox\firefox.exe")
+        with mock.patch.object(app_main, "_assoc_exe", return_value=firefox), \
+                mock.patch.object(app_main, "_registry_exe", return_value=Path(r"C:\Opera\launcher.exe")) as reg:
+            self.assertEqual(app_main.default_browser(), firefox)
+        reg.assert_not_called()
+
+    def test_https_before_http_then_the_registry(self):
+        asked = []
+
+        def assoc(protocol):
+            asked.append(("assoc", protocol))
+            return None
+
+        def registry(protocol):
+            asked.append(("registry", protocol))
+            return Path(r"C:\x\chrome.exe") if protocol == "http" else None
+
+        with mock.patch.object(app_main, "_assoc_exe", side_effect=assoc), \
+                mock.patch.object(app_main, "_registry_exe", side_effect=registry):
+            self.assertEqual(app_main.default_browser(), Path(r"C:\x\chrome.exe"))
+        self.assertEqual(asked, [("assoc", "https"), ("assoc", "http"), ("registry", "https"), ("registry", "http")])
+
+    def test_registry_reads_user_choice_latest_before_user_choice(self):
+        keys = {
+            app_main.URL_ASSOCIATIONS + r"\https\UserChoiceLatest": {"ProgId": "FirefoxURL-308046B0AF4A39CB"},
+            app_main.URL_ASSOCIATIONS + r"\https\UserChoice": {"ProgId": "OperaStable"},
+            r"FirefoxURL-308046B0AF4A39CB\shell\open\command": {"": '"C:\\Mozilla Firefox\\firefox.exe" -osint -url "%1"'},
+            r"OperaStable\shell\open\command": {"": '"C:\\Opera\\launcher.exe" -noautoupdate -- "%1"'},
+        }
+
+        class Key:
+            def __init__(self, path):
+                if path not in keys:
+                    raise OSError(path)
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        fake = mock.MagicMock()
+        fake.OpenKey.side_effect = lambda root, path: Key(path)
+        fake.QueryValueEx.side_effect = lambda key, name: (keys[key.path][name], 1)
+        with mock.patch.dict("sys.modules", {"winreg": fake}):
+            self.assertEqual(app_main._registry_exe("https"), Path(r"C:\Mozilla Firefox\firefox.exe"))
+            del keys[app_main.URL_ASSOCIATIONS + r"\https\UserChoiceLatest"]
+            self.assertEqual(app_main._registry_exe("https"), Path(r"C:\Opera\launcher.exe"))
+            self.assertIsNone(app_main._registry_exe("http"))
+
+    def test_assoc_answer_is_an_existing_program_when_windows_has_one(self):
+        exe = app_main._assoc_exe("https")
+        if exe is None:
+            self.skipTest("no https association on this machine")
+        self.assertTrue(exe.is_file(), exe)
+
+
 class _Foreign(http.server.BaseHTTPRequestHandler):
     body = b"<html>someone else</html>"
     status = 200

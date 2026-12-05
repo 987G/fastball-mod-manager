@@ -59,7 +59,7 @@ def message_box(text: str) -> None:
         pass
 
 
-USER_CHOICE = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"
+URL_ASSOCIATIONS = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations"
 # browsers built on Chromium: they all take --app (a window of its own) and --user-data-dir; exe name -> its name
 CHROMIUM = {"chrome.exe": "Chrome", "msedge.exe": "Edge", "brave.exe": "Brave", "vivaldi.exe": "Vivaldi",
             "opera.exe": "Opera", "chromium.exe": "Chromium", "thorium.exe": "Thorium", "yandex.exe": "Yandex"}
@@ -77,18 +77,52 @@ def _exe_of(command: str) -> Path | None:
     return Path(command[:at + 4]) if at > 0 else None
 
 
-def default_browser() -> Path | None:
-    """The program Windows opens web links with (the user's http choice, then its open command), or None when it
-    can't be read (no choice made, a registry error, not Windows)."""
+def _assoc_exe(protocol: str) -> Path | None:
+    """The program Windows itself opens `protocol` links with (shlwapi AssocQueryStringW, ASSOCSTR_EXECUTABLE), or
+    None. It is what a click on a link uses, so it is right on every Windows version, including Windows 11 builds
+    that keep the user's current choice under UserChoiceLatest while UserChoice still names an older browser."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        query = ctypes.windll.shlwapi.AssocQueryStringW
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        # ASSOCF_IS_PROTOCOL = 0x1000, ASSOCSTR_EXECUTABLE = 2; S_OK = 0
+        if query(0x1000, 2, protocol, None, buf, ctypes.byref(size)) != 0 or not buf.value:
+            return None
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+    return Path(os.path.expandvars(buf.value))
+
+
+def _registry_exe(protocol: str) -> Path | None:
+    """The program named by the user's `protocol` choice in the registry (UserChoiceLatest first, then UserChoice)
+    and that ProgId's open command, or None."""
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, USER_CHOICE) as key:
-            prog_id = winreg.QueryValueEx(key, "ProgId")[0]
-        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command") as key:
-            command = winreg.QueryValueEx(key, "")[0]
-    except (ImportError, OSError, TypeError, ValueError):
+    except ImportError:
         return None
-    return _exe_of(command) if isinstance(command, str) else None
+    for choice in ("UserChoiceLatest", "UserChoice"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{URL_ASSOCIATIONS}\{protocol}\{choice}") as key:
+                prog_id = winreg.QueryValueEx(key, "ProgId")[0]
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command") as key:
+                command = winreg.QueryValueEx(key, "")[0]
+        except (OSError, TypeError, ValueError):
+            continue
+        if isinstance(command, str) and (exe := _exe_of(command)) is not None:
+            return exe
+    return None
+
+
+def default_browser() -> Path | None:
+    """The program Windows opens web links with, or None when it can't be read (no choice made, not Windows):
+    Windows' own answer first, then the registry; https before http."""
+    for find in (_assoc_exe, _registry_exe):
+        for protocol in ("https", "http"):
+            if (exe := find(protocol)) is not None:
+                return exe
+    return None
 
 
 def chromium_name(exe: Path) -> str | None:
