@@ -41,7 +41,7 @@ index dad4d96..bd711e1 100644
              + '\n\n'.join(body) + '\n')
  
 diff --git a/recomp/patches.py b/recomp/patches.py
-index 544e508..0e743d3 100644
+index 544e508..e9178e9 100644
 --- a/recomp/patches.py
 +++ b/recomp/patches.py
 @@ -5,6 +5,8 @@ Lifted code cannot be byte-patched when the game runs, so a patch is applied whe
@@ -67,8 +67,8 @@ index 544e508..0e743d3 100644
 +pitch_usage), +3072..3079 the flight-length N and the break display's flight factor (runtime/mlb/shapes.c, set
 +pitcher_shapes), +3584..3591 the pitcher's spot on the rubber for the right- and left-handed paths
 +(runtime/mlb/rubber.c, set rubber_spot), and Hitting++ (mods/hitting-plus/tools/make_patches.py; runtime/mlb/hitting.c
-+writes the per-batter words): +96..203 the whiff-by-difficulty table, +260..427 and +824..923 the launch-angle knots,
-+constants and height curve, +944..1023, +1828..1915, +1360..1407, +1744..1791 and +3788..3835 the exit-speed and
++writes the per-batter words): +96..203 the whiff-by-difficulty table, +260..427, +756..767 and +824..923 the launch-angle knots,
++constants, height curve and its slope by region, +944..1023, +1828..1915, +1360..1407, +1744..1791 and +3788..3835 the exit-speed and
 +angle tables by pitch region, +3132..3291 the timing words and the whiff and exit-speed constants (sets hit_timing,
 +hit_contact), +3428..3439 the timing draw's weights per second of flight (set hit_timing), +3440..3579 the whiff knots
 +and pitch-type classes,
@@ -11248,10 +11248,10 @@ index 01fc0ef..85db493 100644
          if (dl && !strcmp(dl, "game")) gfx_capture_arm(600);
 diff --git a/runtime/mlb/shapes.c b/runtime/mlb/shapes.c
 new file mode 100644
-index 0000000..d8fffc2
+index 0000000..fe9db59
 --- /dev/null
 +++ b/runtime/mlb/shapes.c
-@@ -0,0 +1,837 @@
+@@ -0,0 +1,969 @@
 +// mlbts-native: Pitching++ pitcher shapes. Each pitcher's pitches move like his own.
 +//
 +// MLB_PITCHER_SHAPES=1     the patch set pitcher_shapes (mods/pitch-types/patches.txt, tools/make_patches.py --shapes)
@@ -11354,6 +11354,16 @@ index 0000000..d8fffc2
 +#define SPOT_X_OFF 0xe20     // 19 floats, ft: the CPU's next pitch of each type crosses here (x + toward first base)
 +#define SPOT_Y_OFF 0xe70     // 19 floats, ft: and this high
 +#define SPOT_OK_OFF 0xec0    // float: 1 while the spots stand for the batter and count now, 0 (the site's own aim) else
++#define GUESS_IN_OFF 0x450   // 20 x int8 x, y: the CPU's spot by type when the game wants the pitch in the batter's guessed
++                             // zone, in the location table's units (1/32 half-zone; x + toward first base, the batter's
++                             // side applied; y from the zone's middle)
++#define GUESS_OUT_OFF 0x5d0  // and out of it
++#define GUESS_NOW_OFF 0x7d0  // int32 direction, float margin: the guess judge's own site stores the ones it last used
++#define GUESS_USED_OFF 0x7d8 // int32 direction (-2: none), float margin: the ones the guess spots were judged with
++#define ZONE_K_OFF 0xd54     // the zone constants the landing site makes feet with: 1 / half-width, middle, 1 / half-height
++#define GUESS_CTX 0x7002b143f8ull   // f_70001520bc's object: +0xf8 Guess Pitch location on, +0xfc direction (0..7)
++#define GUESS_BOX 0x70045c3058ull   // the zone box the judge measures from: +8 x middle, +0xc height middle, +0x24 height
++#define GUESS_EDGE 0.5857864f       // the judge's edge: under 45 degrees from the direction is |d - n|^2 < 2 - sqrt 2
 +#define ZONE_HALF_W 0.829f   // the zone as statcast/attack_zones.py measures the game: half-width with the ball's radius,
 +#define ZONE_MID 2.3551f     // middle and half-height (location_check.py's game zone + the ball's radius)
 +#define ZONE_HALF_H 1.0835f
@@ -11641,6 +11651,126 @@ index 0000000..d8fffc2
 +    memcpy(page + REL_Y_OFF, y, sizeof y);
 +}
 +
++// Guess Pitch (2026-12-07: the user saw the guessed location come out swapped). When the batter guesses a location,
++// the game decides per pitch whether it lands in the guessed zone (pitch byte +0x6a) and picks its miss so that the
++// judge f_7000154c9c agrees (f_700024ba80). The landing site moves the CPU's aim to a real spot after that, so for a
++// guess pitch it takes the spot from the right side of the judge's line: one real pitch the judge rules in, one it
++// rules out, per type, drawn here every tick from the same count and side as the usual spot.
++//
++// The judge: the point moved r ft along the direction d = (sin, cos)(dir x 45 deg), in zone-box units ((x - box x) /
++// 0.75, (y - box y) / (height / 2)), lies under 45 degrees from d. r (0.083-0.25 ft) comes from the hitting difficulty;
++// rather than copy that, the judge's own site stores the r and direction it used for this pitch on the page (+0x7d0),
++// and these spots carry the ones they were judged with (+0x7d8): the landing site uses them only when the two agree,
++// and keeps the game's own aim (which the game made right) when they do not (the first guess pitch of a session,
++// before the judge has run; a guess changed in the last 20 ms).
++static int guess_judge(float x, float y, float s, float c, float r, const float box[3]) {
++    float u = (s * r + x - box[0]) / 0.75f, v = (c * r + y - box[1]) / (box[2] * 0.5f);
++    float n = sqrtf(u * u + v * v);
++    if (!(n > 1e-4f)) return -1;
++    float du = s - u / n, dv = c - v / n, q = du * du + dv * dv;
++    if (fabsf(q - GUESS_EDGE) < 1e-3f) return -1;   // too near the edge to be sure of the game's float rounding
++    return q < GUESS_EDGE;
++}
++
++// A spot in the landing site's units, made into feet exactly as it does (scvtf #5, fdiv, fadd).
++static float guess_ft_x(int xq, const float k[3]) { return ((float)xq * (1.0f / 32.0f)) / k[0]; }
++static float guess_ft_y(int yq, const float k[3]) { return ((float)yq * (1.0f / 32.0f)) / k[2] + k[1]; }
++
++// One real pitch of group g against this side that the judge rules `want` (1 in, 0 out), uniformly among the qualifying
++// ones of the count now, else of all the side's counts. 0 when none qualifies.
++static int guess_pick(int g, int side, int c, int mirror, int want, float s, float co, float r, const float box[3],
++                      const float k[3], uint8_t xy[2]) {
++    for (int pass = 0; pass < 2; pass++) {
++        int seen = 0;
++        for (int cc = pass ? 0 : c; cc <= (pass ? 11 : c); cc++)
++            for (int i = 0; i < LOC_N; i++) {
++                const int8_t *v = loc_table[g][side][cc][i];
++                int xq = mirror ? -v[0] : v[0], yq = v[1];
++                if (xq > 127) xq = 127;
++                if (guess_judge(guess_ft_x(xq, k), guess_ft_y(yq, k), s, co, r, box) != want) continue;
++                if (uniform01() * ++seen < 1.0) xy[0] = (uint8_t)(int8_t)xq, xy[1] = (uint8_t)(int8_t)yq;
++            }
++        if (seen) return 1;
++    }
++    return 0;
++}
++
++static int guess_logged = -1;   // the state last logged: -2 off, else the direction
++static void guess_off(char *page) {
++    int32_t none = -2, used;
++    memcpy(&used, page + GUESS_USED_OFF, 4);
++    if (used != none) memcpy(page + GUESS_USED_OFF, &none, 4);
++    if (log_on && guess_logged != -2)
++        rt_log("shapes: Guess Pitch location off (or no zone yet): guess pitches keep the game's aim");
++    guess_logged = -2;
++}
++
++static void put_guess(char *page, int side, int c, int mirror) {
++    uint64_t ctx = 0, box_p = 0;
++    if (mem_guest_readable(GUESS_CTX, 8)) ctx = *(const uint64_t *)(uintptr_t)GUESS_CTX;
++    if (mem_guest_readable(GUESS_BOX, 8)) box_p = *(const uint64_t *)(uintptr_t)GUESS_BOX;
++    if (!ctx || !box_p || !mem_guest_readable(ctx + 0xf8, 8) || !mem_guest_readable(box_p + 8, 0x20)) {
++        guess_off(page);
++        return;
++    }
++    int32_t on = *(const int32_t *)(uintptr_t)(ctx + 0xf8), dir = *(const int32_t *)(uintptr_t)(ctx + 0xfc);
++    float box[3] = {*(const float *)(uintptr_t)(box_p + 8), *(const float *)(uintptr_t)(box_p + 0xc),
++                    *(const float *)(uintptr_t)(box_p + 0x24)}, k[3], r;
++    uint32_t r_bits;
++    memcpy(k, page + ZONE_K_OFF, sizeof k);
++    memcpy(&r_bits, page + GUESS_NOW_OFF + 4, 4);
++    memcpy(&r, &r_bits, 4);
++    if (!on || !(box[2] > 0.5f) || !(k[0] > 0.0f) || !(k[2] > 0.0f) || !(r >= 0.0f && r < 1.0f)) {
++        guess_off(page);
++        return;
++    }
++    float a = (float)dir * 0.7853982f, s = sinf(a), co = cosf(a);
++    uint8_t in[TYPES][2], out[TYPES][2];
++    int ok = 1;
++    for (int t = 0; t < TYPES && ok; t++) {
++        const int g = t == TYPES - 1 ? loc_group_of_type[6] : loc_group_of_type[t];
++        if (t == 7) {   // the judge rules every knuckleball out: "in" is beyond the game too, so both take a plain draw
++            const int8_t *v = loc_table[g][side][c][(int)(uniform01() * LOC_N) % LOC_N];
++            int xq = mirror ? -v[0] : v[0];
++            in[t][0] = out[t][0] = (uint8_t)(int8_t)(xq > 127 ? 127 : xq), in[t][1] = out[t][1] = (uint8_t)v[1];
++            continue;
++        }
++        ok = guess_pick(g, side, c, mirror, 1, s, co, r, box, k, in[t]) &&
++             guess_pick(g, side, c, mirror, 0, s, co, r, box, k, out[t]);
++    }
++    if (!ok) {   // a type with no real pitch on one side of the line (never seen): the game's aim for guess pitches
++        guess_off(page);
++        return;
++    }
++    // Same direction and margin as the spots on the page: new draws only, a pair at a time. Else the landing site is
++    // told "none" while both arrays change. (Read back from the page: a set switched live rewrites its page lines.)
++    int32_t used_dir;
++    uint32_t used_r;
++    memcpy(&used_dir, page + GUESS_USED_OFF, 4), memcpy(&used_r, page + GUESS_USED_OFF + 4, 4);
++    int same = used_dir == dir && used_r == r_bits;
++    if (!same) {
++        int32_t none = -2;
++        memcpy(page + GUESS_USED_OFF, &none, 4);
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    }
++    for (int t = 0; t < TYPES; t++) {
++        uint16_t pi, po;
++        memcpy(&pi, in[t], 2), memcpy(&po, out[t], 2);
++        __atomic_store_n((uint16_t *)(page + GUESS_IN_OFF + 2 * t), pi, __ATOMIC_RELAXED);
++        __atomic_store_n((uint16_t *)(page + GUESS_OUT_OFF + 2 * t), po, __ATOMIC_RELAXED);
++    }
++    if (!same) {
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        memcpy(page + GUESS_USED_OFF + 4, &r_bits, 4);
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        memcpy(page + GUESS_USED_OFF, &dir, 4);
++        if (log_on && (guess_logged != dir || r_bits))
++            rt_log("shapes: Guess Pitch zone %d, margin %.4f ft: the CPU's guess pitches land on real spots on the "
++                   "game's side of its line%s", dir, r, r_bits ? "" : " (margin unknown until the game's first guess pitch)");
++        guess_logged = dir;
++    }
++}
++
 +// The CPU's spots (the user, 2026-11-22: "Ideally I'd like all 39 zones used accurately for each pitch"): for the
 +// batter at the plate (his side against the pitcher's hand) and the count now, each type's next pitch crosses where a
 +// real 2026 pitch of its group crossed in that count against that side (location_table.h: 128 of them, drawn afresh
@@ -11663,6 +11793,7 @@ index 0000000..d8fffc2
 +        }
 +        memcpy(page + SPOT_X_OFF, x, sizeof x);
 +        memcpy(page + SPOT_Y_OFF, y, sizeof y);
++        put_guess(page, side, c, b.side != 'R');
 +        ok = 1.0f;
 +        if (log_on && c != spot_count)
 +            rt_log("shapes: count %d-%d, %s batter (%s side): CPU spots from real pitches in that count", balls, strikes,
@@ -11670,6 +11801,7 @@ index 0000000..d8fffc2
 +        spot_count = c;
 +    } else {
 +        spot_count = -1;
++        guess_off(page);
 +    }
 +    memcpy(page + SPOT_OK_OFF, &ok, sizeof ok);
 +}

@@ -6,7 +6,6 @@
 **Hitters**
 - **Real swing timing:** computer batters time their swings like real 2026 hitters, a little later against faster pitches, so they pull the ball and go the other way as often as real hitters do
 - **Real contact:** computer batters swing and miss, and hit the ball as hard and at the same angles, about as often as real hitters do
-- **Real speed to first:** batters run to first base at their real top speed (the game ran every batter about 1.5 ft/s slower on the way to first)
 
 **Batted balls**
 - **Real flight:** every batted ball, yours too, flies with real spin, air drag and gravity, so it carries as far and hangs as long as real ones; pitches and throws fly as before

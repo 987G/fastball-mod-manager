@@ -471,14 +471,6 @@ page hit_ground ff0 000000000000000000000000   # stash (written while the game r
 #: hit_catch_turn: A fielder loses the time it takes to turn around when he chases a ball, as on the game's other plays.
 set hit_catch_turn MLB_HIT_CATCH_TURN 0
 site hit_catch_turn main eeee0 52800021 52800001   # f_70000eed20: run distance with the turn penalty (w1 1 -> 0, R24 b)
-# hit_run: the batter-runner's top speed takes the game's own runner-on-base range, 16.0..20.6 mph (was
-# 15.4..19.4; Savant 2026 sprint speed, re\runner.md). Fielders and runners already on base are unchanged.
-#: hit_run: Batters run to first base at their real top speed.
-set hit_run MLB_HIT_RUN 0
-site hit_run main 155718 528cccc8 52800008   # f_7000155434 batter-runner: range low end 15.4 -> 16 mph (movz)
-site hit_run main 15571c 72a82ec8 72a83008   # f_7000155434 batter-runner: range low end (movk)
-site hit_run main 155728 52866668 529999a8   # f_7000155434 batter-runner: range high end 19.4 -> 20.6 mph (movz)
-site hit_run main 15572c 72a83368 72a83488   # f_7000155434 batter-runner: range high end (movk)
 # hit_ump: the plate umpire's zone (backlog item 11): MLB 2026's 50 % edges in each batter's ABS frame (inside
 # +1.66 / outside +1.87 in from the plate edge, top +2.07 / bottom +1.67 in from the ABS lines), 10-90 % bands
 # 2.60 / 3.04 / 3.72 / 3.09 in, the count effect (12 counts, page table) and the corners, inside the game's

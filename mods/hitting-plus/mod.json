@@ -1,10 +1,10 @@
 {
  "name": "Hitting++ (Beta)",
- "version": "0.1.2",
+ "version": "0.1.3",
  "order": 25,
  "art": "ICON_COACH_BATTING_LG",
  "features": "release/features.md",
- "description": "A beta: computer hitters swing like their real 2026 selves, and every batted ball flies like a real one: real spin, drag and gravity, farther in thin, warm or damp air, in each park's real weather for the month and time of day, against outfielders and infielders who stand where real ones do, batters who run to first at their real speed, and plate umpires who call the zone like real 2026 umpires. One switch turns all of it on. It is still being tuned: computer hitters hit more home runs and more ground-ball hits than MLB hitters do.",
+ "description": "A beta: computer hitters swing like their real 2026 selves, and every batted ball flies like a real one: real spin, drag and gravity, farther in thin, warm or damp air, in each park's real weather for the month and time of day, against outfielders and infielders who stand where real ones do, and plate umpires who call the zone like real 2026 umpires. One switch turns all of it on. It is still being tuned: computer hitters hit more home runs and more ground-ball hits than MLB hitters do.",
  "patches": "patches.txt",
  "runtime": {
   "branch": "mod/hitting-plus-021",
@@ -18,7 +18,6 @@
    "MLB_HIT_CLIMATE": "1",
    "MLB_HIT_CATCH_TURN": "1",
    "MLB_HIT_GROUND": "1",
-   "MLB_HIT_RUN": "1",
    "MLB_HIT_UMP": "1"
   },
   "env_off": {
@@ -31,7 +30,6 @@
    "MLB_HIT_CLIMATE": "0",
    "MLB_HIT_CATCH_TURN": "0",
    "MLB_HIT_GROUND": "0",
-   "MLB_HIT_RUN": "0",
    "MLB_HIT_UMP": "0"
   }
  },
