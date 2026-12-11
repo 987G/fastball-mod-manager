@@ -1,7 +1,7 @@
 {
  "fastball": "74d3f93e85533fa7952847088bbfd5910820fde7",
  "branches": {
-  "mod/pitch-types": "ec73bebae23914cc8bae137562a77495b5eee30a",
+  "mod/pitch-types": "8e8ce8de069f095de111c30bb028e4d3d0eb7a89",
   "mod/hitting-plus-021": "d3356b92ce66afa4f51d26c7899f62f8534b6609",
   "mod/rtts-quirks": "ccdf8e3d3f97e658f23b55f584d61e745c374446",
   "mod/bug-fixes": "3b91e94c113bf79141ad8985c45e83540913495c",
@@ -9,5 +9,5 @@
   "mod/code-menu": "f00ed31f3006c36db3c2dab22fa96244d37c8734",
   "mod/walkup-music": "72dd609f908309fa22e77adfc2014d84fc2f6d96"
  },
- "manager": "665dc5dc5157551025822a5db4b0db5466257bf5"
+ "manager": "2a0de1738f5e58e147a17f925456a88ba65e00df"
 }
