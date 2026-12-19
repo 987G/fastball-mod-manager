@@ -248,10 +248,11 @@ def _picture(pack, item):
     if data is None:
         data = pack.unpacked(entry)
     if entry.fmt == 0x59:
-        lin = pixels.deswizzle(data[at:], *pixels.layout(entry.fmt, w, h))
+        lin = pixels.deswizzle(data[at:], *pixels.layout(entry.fmt, w, h),
+                               pixels.block_gobs(entry.fmt, h, entry.levels[0].height))
         rgba = np.frombuffer(astc.decode(w, h, lin), np.uint8).reshape(h, w, 4)
     else:
-        rgba = pixels.decode(entry.fmt, w, h, data[at:])
+        rgba = pixels.decode(entry.fmt, w, h, data[at:], top=entry.levels[0].height)
     if smallest and max(w, h) > smallest:
         k = smallest / max(w, h)
         rgba = pixels.resize(np.ascontiguousarray(rgba), max(1, round(w * k)), max(1, round(h * k)))

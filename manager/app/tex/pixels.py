@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from .tx12 import FORMATS, TexError, max_mips, mip_dims
+from .tx12 import block_gobs as tx12_block_gobs
 
 REFUSED = "This texture uses a format the manager can't change yet."
 CODECS = {0x02: "rgba8", 0x05: "bc1", 0x0D: "bc1", 0x06: "bc3", 0x07: "bc3", 0x13: "bc4", 0x16: "bc7"}
@@ -75,25 +76,26 @@ def layout(fmt, w, h):
     return -(-w // f.block_w) * f.block_bytes, -(-h // f.block_h)
 
 
-def _block_gobs(rows):
-    """GOBs per block for a mip of this many rows of blocks: the smallest power of two covering them, at most 16
-    (tx12.mip_size's rule)."""
-    gobs, bh = -(-rows // 8), 1
-    while bh < gobs and bh < 16:
-        bh *= 2
-    return bh
+def block_gobs(fmt, h, top=None):
+    """GOBs per block of an h pixels tall mip of `fmt`: what swizzle and deswizzle take as block_height. top: the
+    height in pixels of the texture's mip 0, for a smaller mip (tx12.block_gobs); without it the mip is a mip 0."""
+    f = FORMATS.get(fmt)
+    if f is None:
+        raise TexError(REFUSED)
+    return tx12_block_gobs(-(-h // f.block_h), top and -(-top // f.block_h))
 
 
 def _shape(width_bytes, rows, bh):
     if width_bytes <= 0 or rows <= 0:
         raise TexError("A texture must be at least one pixel a side.")
-    bh = bh or _block_gobs(rows)
+    bh = bh or tx12_block_gobs(rows)
     return -(-rows // (8 * bh)), bh, -(-width_bytes // 64)
 
 
 def swizzle(linear, width_bytes, rows, block_height=None):
     """Rows of blocks, one after another (rows x width_bytes bytes) -> the game's block-linear bytes, padded to whole
-    blocks of GOBs (tx12.mip_size of the mip)."""
+    blocks of GOBs (tx12.mip_size of the mip). block_height: block_gobs() of the mip; without it the mip is laid out
+    as a mip 0, which is wrong for some smaller mips of a texture whose height is not a power of two."""
     bands, bh, gx = _shape(width_bytes, rows, block_height)
     src = np.frombuffer(linear, np.uint8)
     if src.size != width_bytes * rows:
@@ -317,10 +319,11 @@ def _decode_blocks(codec, b):
     return _bc7_blocks(b)
 
 
-def decode(fmt, w, h, data, linear=False):
+def decode(fmt, w, h, data, linear=False, top=None):
     """One mip of `fmt`, w x h, as an (h, w, 4) uint8 RGBA picture. data: the mip as the game stores it
     (block-linear; anything after it, such as the smaller mips of a chain, is ignored), or with linear=True rows of
     blocks one after another (what encode returns). BC4 comes out grey (its value in red, green and blue) and opaque.
+    top: the height in pixels of the texture's mip 0 when this is a smaller mip (block_gobs).
     Refuses formats it can't change (ASTC, 0x14, 0x15, unknown) like tx12.write does."""
     codec = _codec(fmt)
     width_bytes, rows = layout(fmt, w, h)
@@ -330,7 +333,7 @@ def decode(fmt, w, h, data, linear=False):
             raise TexError("A texture's data is cut short.")
         buf = buf[:width_bytes * rows].reshape(rows, width_bytes)
     else:
-        buf = _deswizzled(data, width_bytes, rows)
+        buf = _deswizzled(data, width_bytes, rows, block_gobs(fmt, h, top))
     if codec == "rgba8":
         return np.ascontiguousarray(buf).reshape(h, w, 4).copy()
     size = FORMATS[fmt].block_bytes

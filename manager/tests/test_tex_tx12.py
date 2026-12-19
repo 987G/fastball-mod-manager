@@ -22,13 +22,22 @@ KIB = 1024
 MIB = 1024 * KIB
 
 
-def mip_size(fmt, w, h):
-    """Tegra block-linear size of one mip: GOBs of 64 bytes x 8 rows, blocks up to 16 GOBs tall."""
+def block_height(rows, top_rows=None):
+    """GOBs per block, written out the way the tegra_swizzle crate has NVN's rule (block_height_mip0, then
+    mip_block_height for a smaller mip)."""
+    top = rows if top_rows is None else top_rows
+    bh = next((b for b, need in ((16, 128), (8, 64), (4, 32), (2, 16)) if top + top // 2 >= need), 1)
+    while rows <= (bh // 2) * 8 and bh > 1:
+        bh //= 2
+    return bh
+
+
+def mip_size(fmt, w, h, top=None):
+    """Tegra block-linear size of one mip: GOBs of 64 bytes x 8 rows, blocks up to 16 GOBs tall. top: mip 0's
+    height, for a smaller mip."""
     bx, by, bpb = BLOCKS[fmt]
     cols, rows = -(-w // bx), -(-h // by)
-    gobs, bh = -(-rows // 8), 1
-    while bh < gobs and bh < 16:
-        bh *= 2
+    bh = block_height(rows, top and -(-top // by))
     return -(-cols * bpb // 64) * -(-rows // (8 * bh)) * bh * 512
 
 
@@ -37,7 +46,7 @@ def dims(w, h, m):
 
 
 def chain(fmt, w, h, mips):
-    return [mip_size(fmt, *dims(w, h, m)) for m in range(mips)]
+    return [mip_size(fmt, *dims(w, h, m), h) for m in range(mips)]
 
 
 def layout_body(fmt, w, h, mips):
@@ -225,6 +234,45 @@ class PackTest(unittest.TestCase):
 
 
 class TestTx12(PackTest):
+    def test_block_height_is_nvns(self):
+        # rows of blocks -> GOBs per block of a mip 0: the thresholds, and the heights the old rule (the smallest
+        # power of two covering the rows) got wrong: 160, 300 and 144 pixels of BC7, 40 pixels, 17 rows of RGBA8
+        for rows, block in ((1, 1), (8, 1), (10, 1), (11, 2), (16, 2), (17, 2), (21, 2), (22, 4), (32, 4), (36, 4),
+                            (40, 4), (42, 4), (43, 8), (64, 8), (75, 8), (85, 8), (86, 16), (128, 16), (512, 16)):
+            with self.subTest(rows=rows):
+                self.assertEqual(tx12.block_gobs(rows), block)
+        # a height that is a power of two keeps what it had, at every mip
+        for top in (4, 8, 16, 32, 64, 128, 256, 512, 1024):
+            for m in range(top.bit_length()):
+                rows = top >> m
+                with self.subTest(top=top, rows=rows):
+                    self.assertEqual(tx12.block_gobs(rows, top), min(16, max(1, rows // 8)))
+        # a smaller mip starts from mip 0's block: 20 rows under a 40-row mip 0 stay at 4 (alone they would get 2)
+        self.assertEqual(tx12.block_gobs(20, 40), 4)
+        self.assertEqual(tx12.block_gobs(20), 2)
+        self.assertEqual([tx12.block_gobs(r, 75) for r in (75, 38, 19, 10, 5, 3, 2, 1)], [8, 8, 4, 2, 1, 1, 1, 1])
+        for top in range(1, 600):
+            for m in range(top.bit_length()):
+                rows = max(1, top >> m)
+                self.assertEqual(tx12.block_gobs(rows, top), block_height(rows, top), (rows, top))
+
+    def test_mip_size_same_bytes_as_before(self):
+        # the block height changes where a mip's bytes go, never how many there are: a pack reads as it did
+        def old(fmt, w, h):
+            bx, by, bpb = BLOCKS[fmt]
+            cols, rows = -(-w // bx), -(-h // by)
+            gobs, bh = -(-rows // 8), 1
+            while bh < gobs and bh < 16:
+                bh *= 2
+            return -(-cols * bpb // 64) * -(-rows // (8 * bh)) * bh * 512
+        for fmt in (0x02, 0x0D, 0x16):
+            for w, h in ((1200, 160), (1600, 300), (1024, 144), (256, 256), (33, 17), (40, 600), (5, 3)):
+                for m in range(max(w, h).bit_length()):
+                    mw, mh = dims(w, h, m)
+                    with self.subTest(fmt=fmt, w=w, h=h, m=m):
+                        self.assertEqual(tx12.mip_size(fmt, mw, mh, h), old(fmt, mw, mh))
+                        self.assertEqual(tx12.mip_size(fmt, mw, mh, h), mip_size(fmt, mw, mh, h))
+
     def test_reads_table_levels_chunks(self):
         path, raw, specs, _ = self.mixed_pack()
         pack = tx12.Pack.read(path)

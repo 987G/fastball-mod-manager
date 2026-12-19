@@ -94,11 +94,12 @@ def _built(entry, rgba, count):
     one and rgba's average colour."""
     from . import pixels
 
-    def stored(pic):
+    def stored(pic, top=None):
         ph, pw = pic.shape[:2]
-        return pixels.swizzle(pixels.encode(entry.fmt, pic), *pixels.layout(entry.fmt, pw, ph))
+        return pixels.swizzle(pixels.encode(entry.fmt, pic), *pixels.layout(entry.fmt, pw, ph),
+                              pixels.block_gobs(entry.fmt, ph, top))
 
-    levels = [(pic.shape[1], pic.shape[0], stored(pic)) for pic in pixels.mips(rgba, count)]
+    levels = [(pic.shape[1], pic.shape[0], stored(pic, rgba.shape[0])) for pic in pixels.mips(rgba, count)]
     preview = None
     if entry.preview is not None:
         pw, ph = entry.preview.width, entry.preview.height
