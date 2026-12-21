@@ -417,10 +417,15 @@ class App:
         cant_run = set((out["build"] or {}).get("code_cant_run") or ())   # only code mods, none can run here
         for m in out["mods"]:
             m["code_cant_run"] = m["id"] in cant_run
+        problem = config.code_problem(self.settings)
+        out["code_problem"] = problem[0] if problem else None
+        ready = launcher.code_ready(set(selected), all_mods, self.settings)   # what Play would start, and why not
+        if ready[2] and not out["play_block"]:
+            out["play_block"] = problem[1]
         out["play_block"] = (out["play_block"] or launcher.missing_needs(set(selected), all_mods, cant_run)
                              or launcher.layer_block(set(selected), all_mods, self.settings))
         out["profile"] = str(profiles.for_selection(set(selected), all_mods, self.settings))
-        out["game_card"] = gamecard.card(self.settings, set(selected), all_mods, self._installed)
+        out["game_card"] = gamecard.card(ready[1], ready[0], all_mods, self._installed)
         return out
 
     def play(self) -> tuple[int, dict]:

@@ -1,6 +1,6 @@
 # Quick start
 
-You need Windows 10 or 11, the game installed with Fastball 0.2.1, and Fastball's setup folder kept where it is.
+You need Windows 10 or 11, the game (with its 1.0.20 update) installed with Fastball 0.2.2, and Fastball's setup folder kept where it is.
 
 1. **Get the manager.** Download `ShowModManager-<version>.zip` from this repository's Releases page, unzip it into a
    folder of its own and start `Show Mod Manager.exe`. The manager opens in a window of its own.

@@ -125,6 +125,22 @@ def _setup_version(settings: Settings) -> str:
                            f"(Setup folder).") from None
 
 
+def _version(release: str) -> tuple[int, ...] | None:
+    """(0, 2, 2) of "0.2.2+4bb5a02"; None for anything else."""
+    parts = str(release).split("+")[0].split(".")
+    return tuple(int(p) for p in parts) if all(p.isdigit() for p in parts) else None
+
+
+def _update_advice(have, want: str) -> str:
+    """The step that brings a player's Fastball and mods back together, or "" when neither is the newer one."""
+    mine, mods = _version(have), _version(want)
+    if mine is None or mods is None or mine == mods:
+        return ""
+    if mine < mods:
+        return " To update Fastball, start Fastball.exe while holding Shift and press Update."
+    return " To get mods for it, press GET MODS, then DOWNLOAD SELECTED (update the manager first if it offers to)."
+
+
 def check_versions(settings: Settings, runtime: dict) -> None:
     """The setup's VERSION and the install's fastball-install.json "release" both equal
     the Fastball release the runtime was made against."""
@@ -132,9 +148,8 @@ def check_versions(settings: Settings, runtime: dict) -> None:
     setup = _setup(settings)
     have = _setup_version(settings)
     if have != want:
-        raise ToolkitError(f"The mods need Fastball {want}; the setup folder {setup} is Fastball "
-                           f"{have}. Choose a Fastball {want} setup in Settings, or get mods made "
-                           f"for {have}.")
+        raise ToolkitError(f"The mods need Fastball {want}, and the setup folder {setup} is Fastball {have}."
+                           + (_update_advice(have, want) or f" Choose a Fastball {want} setup in SETTINGS."))
     install = Path(settings.game) / "fastball-install.json"
     try:
         release = json.loads(install.read_text(encoding="utf-8")).get("release")
@@ -143,9 +158,9 @@ def check_versions(settings: Settings, runtime: dict) -> None:
                            f"unreadable; install Fastball {want} into the game folder with "
                            f"its setup.") from None
     if release != want:
-        raise ToolkitError(f"The mods need Fastball {want}; the game folder {settings.game} has "
-                           f"Fastball {release}. Install Fastball {want} with its setup, or get "
-                           f"mods made for {release}.")
+        raise ToolkitError(f"The mods need Fastball {want}, and the game folder {settings.game} has Fastball "
+                           f"{release}." + (_update_advice(release, want)
+                                            or f" Install Fastball {want} with its setup."))
 
 
 def stamp(settings: Settings, runtime: dict) -> str:

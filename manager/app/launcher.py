@@ -4,6 +4,7 @@ import os
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -211,6 +212,19 @@ def files_block(selected, all_mods: list, settings: Settings) -> str | None:
     except (layer.LayerError, packs.PackError, OSError) as err:
         return applier.layer_text(err)
     return None
+
+
+def code_ready(selected: set[str], all_mods: list, settings: Settings) -> tuple[set[str], Settings, tuple | None]:
+    """(the selection and settings Play decides its exe with, why it can't start or None). Unchanged for a game the
+    mods' code is made for. For another one (config.code_problem), mods whose code can't run here count as off, as
+    HOME shows them, and "always the combined exe" is ignored: Play starts the game's own exe unless a mod that is
+    on still needs a build, which could never work."""
+    problem = config.code_problem(settings)
+    if problem is None:
+        return selected, settings, None
+    selected = selected - codemods.cant_run_ids(settings, all_mods, builder.builtin_patches(settings))
+    settings = replace(settings, always_combined_exe=False)
+    return selected, settings, problem if uses_combined_exe(selected, all_mods, settings) else None
 
 
 def uses_combined_exe(selected: set[str], all_mods: list, settings: Settings) -> bool:
@@ -432,8 +446,12 @@ def apply_only(selected: set[str], settings: Settings, session: Session,
 
 def _play(selected: set[str], settings: Settings, session: Session, servers: list,
           on_applied: Callable[[], None] | None = None) -> None:
+    _, _, problem = code_ready(selected, mods.load_all(settings), settings)
+    if problem:
+        raise _Stop(problem[0])   # before any game file changes
     _code_clash(selected, settings)
     all_mods, profile = _apply_files(selected, settings, session, on_applied)
+    selected, settings, _ = code_ready(selected, all_mods, settings)
 
     exe = exe_for(selected, all_mods, settings)
     if uses_combined_exe(selected, all_mods, settings):

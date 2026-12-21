@@ -1,4 +1,5 @@
 """Manager settings: defaults plus overrides from state/settings.json."""
+import hashlib
 import json
 import os
 import tempfile
@@ -65,6 +66,54 @@ def is_game_folder(path) -> bool:
         return (path / "mlb.exe").is_file() and (path / "game" / "romfs").is_dir()
     except (OSError, ValueError, TypeError):
         return False
+
+
+# The game versions Fastball runs, by the sha256 of game/exefs/main (its tools/data/expected-<version>.json). The mods'
+# code is made for GAME_VERSION only.
+GAME_VERSION = "1.0.20"
+GAME_MAINS = {"0553e7661b20ff1d3628ee044f8e87001d22a16a3bd9367d91ecc83cbc16879d": "1.0.20",
+              "9bbdacf90d2c5a27ee7dc21467476f3448676a738290f94e8aa9d81e14f1270b": "1.0.15"}
+_versions: dict[str, tuple[tuple[int, int], str | None]] = {}  # exefs main -> (its size and time, its version)
+
+
+def game_version(settings: Settings) -> str | None:
+    """The game version of the Game folder's code ("1.0.20", "1.0.15"), or None for code Fastball doesn't know or no
+    code at all. Read again only when the file changes: cheap enough for every state poll. Never raises."""
+    try:
+        path = Path(settings.game) / "game" / "exefs" / "main"
+        st = path.stat()
+        seen = _versions.get(str(path))
+        if seen is None or seen[0] != (st.st_size, st.st_mtime_ns):
+            with open(path, "rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            seen = _versions[str(path)] = ((st.st_size, st.st_mtime_ns), GAME_MAINS.get(digest))
+        return seen[1]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _built_without_avx2(settings: Settings) -> bool:
+    """Whether Fastball's setup (0.2.2 on) built this game for a processor without AVX2 (fastball-install.json)."""
+    try:
+        doc = json.loads((Path(settings.game) / "fastball-install.json").read_text(encoding="utf-8-sig"))
+        return doc["steps"]["build"].get("cpu") == "v2"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def code_problem(settings: Settings) -> tuple[str, str] | None:
+    """Why mods that change the game's code can't be built for this game: (the sentence for HOME, a short one for the
+    line under Play), or None. Play without such mods starts the game's own exe and is not affected."""
+    have = game_version(settings)
+    if have is not None and have != GAME_VERSION:
+        return (f"Your game is on update {have}; to use mods that change its code, run Fastball's setup again with "
+                f"the {GAME_VERSION} update.",
+                f"Your game is on update {have}; the mods need {GAME_VERSION}.")
+    if _built_without_avx2(settings):
+        return ("Fastball built this game for a processor without AVX2, so mods that change the game's code can't be "
+                "used with it.",
+                "This game was built without AVX2; switch off mods that change its code.")
+    return None
 
 
 def game_problem(settings: Settings) -> str | None:

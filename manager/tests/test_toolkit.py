@@ -161,6 +161,19 @@ class VersionTests(_ToolkitCase):
             toolkit.check_versions(self.settings, runtime)
         self.assertIn("VERSION", str(caught.exception))
 
+    def test_the_message_says_which_side_to_update(self):
+        runtime = dict(toolkit.load_runtime(self.settings), fastball="0.2.2+4bb5a02")
+        for have, step in (("0.2.1+74d3f93", "holding Shift and press Update"), ("0.2.10+aaaaaaa", "press GET MODS"),
+                           ("0.2.2+bbbbbbb", "Choose a Fastball 0.2.2+4bb5a02 setup"), ("odd", "Choose a Fastball")):
+            (self.settings.setup / "VERSION").write_text(have, encoding="utf-8")
+            with self.assertRaises(toolkit.ToolkitError) as caught:
+                toolkit.check_versions(self.settings, runtime)
+            self.assertIn(step, str(caught.exception))
+        (self.settings.setup / "VERSION").write_text("0.2.2+4bb5a02", encoding="utf-8")
+        make_install(self.settings.game, "0.2.1+74d3f93")   # the setup updated, its game not rebuilt yet
+        with self.assertRaisesRegex(toolkit.ToolkitError, "holding Shift and press Update"):
+            toolkit.check_versions(self.settings, runtime)
+
     def test_no_setup_chosen_names_the_setting(self):
         runtime = toolkit.load_runtime(self.settings)
         settings = dataclasses.replace(self.settings, setup=None)

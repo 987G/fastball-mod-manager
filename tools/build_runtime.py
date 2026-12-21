@@ -46,6 +46,8 @@ PINS = {
                       "libmlbrt.a": "e66af9ce7b618c152eecc6497178dfa1deccf238bb8f3908d9c0f7f12d938e4e"},
     "0.2.1+74d3f93": {"commit": "74d3f93e85533fa7952847088bbfd5910820fde7",
                       "libmlbrt.a": "f4f1dbdbe1db2237ceda397eec3220e2ba98e776a2cfb9af04b5d217a5875453"},
+    "0.2.2+4bb5a02": {"commit": "4bb5a02ae2e1bdeecfec071887a62c25a84cd7db",
+                      "libmlbrt.a": "908471a4c58b8c191c60815b8992adfeb4eead1004ebcdf70bdf7609fb6aab8e"},
 }
 # ninja: the url and sha256 Fastball's tools/make_release.py pins
 NINJA = ("https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",

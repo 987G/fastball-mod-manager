@@ -21,7 +21,7 @@ from typing import Callable
 from . import codemods, config, mods, patchsets, procs, toolkit
 from .config import MANAGER, Settings, write_json_atomic
 
-GAME_VERSION = "1.0.20"
+GAME_VERSION = config.GAME_VERSION
 TAIL_LINES = 40
 PITCH_BRANCH = "mod/pitch-types"
 # Several mod branches carry the test driver (copied between them, or inherited by a branch cut
@@ -34,6 +34,8 @@ SKIPPED_DLLS = {"sdl3.dll"}  # lower case; tools/build.py puts its own SDL3 besi
 KEPT = ["mlb.cfg", "pipeline-cache.bin", "shader-cache"]  # copied once, then the game's
 CFG = "mlb.cfg"  # then settings the build's copy lacks are added from the install's (merge_cfg)
 PACKAGES = "packages"  # the offline Packages server folder (0.2 runtime), kept in sync
+PACKAGES_CONTENT = "content"  # in it: Diamond Dynasty's downloaded cards and pictures (0.2.2), linked, not copied
+MANY_FILES = 500  # a packages copy of more files than this says so in the log first
 # The modules the installer translates (installer/steps.py; the ExeFS has no subsdk0).
 GEN_MODULES = "main,sdk"
 GEN_KEY = ".gen-key"
@@ -493,22 +495,34 @@ def _remove_link(path) -> None:
         os.unlink(path)
 
 
-def _walk(root: Path):
-    """(path, kind) under root, parents before children, kind "file", "dir" or "link";
-    links (symlinks, junctions, reparse points) are leaves, never descended into."""
+def _scan(root: Path):
+    """(path, kind, stat) under root, parents before children, kind "file", "dir" or "link"; links (symlinks,
+    junctions, reparse points) are leaves, never descended into. The stats come with the folder listing (no call per
+    file: Diamond Dynasty's downloads are thousands of files)."""
     try:
-        entries = sorted(os.scandir(root), key=lambda e: e.name)
+        with os.scandir(root) as listing:
+            entries = sorted(listing, key=lambda e: e.name)
     except FileNotFoundError:
         return
     for entry in entries:
         path = Path(entry.path)
-        if _is_link(path):
-            yield path, "link"
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE_POINT:
+            yield path, "link", st
         elif entry.is_dir(follow_symlinks=False):
-            yield path, "dir"
-            yield from _walk(path)
+            yield path, "dir", st
+            yield from _scan(path)
         elif entry.is_file(follow_symlinks=False):
-            yield path, "file"
+            yield path, "file", st
+
+
+def _walk(root: Path):
+    """_scan's (path, kind)."""
+    for path, kind, _ in _scan(root):
+        yield path, kind
 
 
 def _remove_tree(path: Path) -> None:
@@ -536,6 +550,28 @@ def _real_dir(path: Path, root: Path) -> None:
             os.mkdir(part)
 
 
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """dst becomes src's file: a hard link (no second copy on disk), or a copy where links can't be made
+    (another drive, a file system without them). Swapped in, so a file that was at dst is never written to."""
+    try:
+        os.link(src, dst)   # the usual case: nothing at dst yet
+        return
+    except OSError:
+        pass
+    tmp = dst.with_name(dst.name + ".new")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    try:
+        os.replace(tmp, dst)
+    except OSError as err:   # dst is open (a server still running): name it, not the temporary file
+        tmp.unlink(missing_ok=True)
+        err.filename, err.filename2 = str(dst), None
+        raise
+
+
 def sync_packages(src: Path, dst: Path, log: Callable[[str], None]) -> tuple[int, int]:
     """Make dst (build_out\\packages) hold src's files (the install's packages folder, the
     offline Packages server the runtime starts): missing or different (size/mtime) ones
@@ -549,19 +585,22 @@ def sync_packages(src: Path, dst: Path, log: Callable[[str], None]) -> tuple[int
     path = dst
     try:
         files, dirs = {}, set()
-        for path, kind in _walk(src):
+        for path, kind, st in _scan(src):
             rel = path.relative_to(src)
             if kind == "link":
                 log(f"stage: {path} is a link; skipped")
             elif kind == "dir":
                 dirs.add(rel)
             else:
-                files[rel] = path
+                files[rel] = path, (st.st_size, st.st_mtime_ns)
         path = dst
         _real_dir(dst, dst)
         # links first, then files gone from src: afterwards dst holds no link at all
-        for path, kind in list(_walk(dst)):
+        have = {}   # what dst holds under real folders: rel -> (size, mtime)
+        for path, kind, st in list(_scan(dst)):
             rel = path.relative_to(dst)
+            if kind == "file":
+                have[rel] = st.st_size, st.st_mtime_ns
             if "__pycache__" in rel.parts and kind != "link":
                 continue
             if kind == "link":
@@ -570,16 +609,23 @@ def sync_packages(src: Path, dst: Path, log: Callable[[str], None]) -> tuple[int
             elif kind == "file" and rel not in files:
                 os.unlink(path)
                 removed += 1
-        for rel, s in files.items():
+        todo = [(rel, s) for rel, (s, st) in files.items() if have.get(rel) != st]
+        if len(todo) > MANY_FILES:
+            log(f"stage: getting {len(todo)} files of the packages folder ready (the first time takes a moment)")
+        parents = set()   # checked once each
+        for rel, s in todo:
             d = path = dst / rel
-            _real_dir(d.parent, dst)
+            if d.parent not in parents:
+                _real_dir(d.parent, dst)
+                parents.add(d.parent)
             if _is_link(d):
                 _remove_link(d)
             elif d.is_dir():
                 _remove_tree(d)
-            if _same_stat(s, d):
-                continue
-            shutil.copy2(s, d)
+            if rel.parts[0] == PACKAGES_CONTENT:
+                _link_or_copy(s, d)
+            else:
+                shutil.copy2(s, d)
             copied += 1
         for path, kind in sorted(_walk(dst), key=lambda pk: len(pk[0].parts), reverse=True):
             if kind == "dir" and path.relative_to(dst) not in dirs and not any(path.iterdir()):
@@ -1036,6 +1082,9 @@ def build(branches: list[str], settings: Settings, log: Callable[[str], None],
     if inside:
         names = ", ".join(f"PID {g['pid']} ({g['exe']})" for g in inside)
         raise BuildFailed(f"the game is running from the build folder, close it first: {names}")
+    problem = config.code_problem(settings)
+    if problem:
+        raise BuildFailed(problem[0])
     if " " in str(out) and not player:  # player mode: checked relative to the toolkit
         raise BuildFailed(f"the build output folder must not contain spaces: {out}")
 

@@ -386,7 +386,7 @@ index 544e508..e9178e9 100644
 +                 f'X({i}, {_c_string(g)}, {_c_string(d)}, {k})' for i, (g, d, k) in enumerate(info)), '']
      return '\n'.join(lines)
 diff --git a/runtime/core/fs_host.c b/runtime/core/fs_host.c
-index 729632d..a3bab90 100644
+index 7d09323..159419a 100644
 --- a/runtime/core/fs_host.c
 +++ b/runtime/core/fs_host.c
 @@ -52,7 +52,7 @@ enum { M_FREE, M_SAVE, M_TEMP, M_CACHE, M_SAVE_RO, M_ROM };   // M_SAVE: the wor
@@ -402,8 +402,8 @@ index 729632d..a3bab90 100644
      plat_mutex_lock(&lock);
      for (int i = 0; i < NFILES; i++)
          if (!files[i].h) {
--            files[i] = (File){f, mode, save_writer, (rt_trace & RT_TRACE_FS) && path ? _strdup(path) : NULL, 0, 0};
-+            files[i] = (File){f, mode, save_writer, (rt_trace & RT_TRACE_FS) && path ? _strdup(path) : NULL, 0, 0,
+-            files[i] = (File){f, mode, save_writer, (rt_trace & RT_TRACE_FS) && path ? strdup(path) : NULL, 0, 0};
++            files[i] = (File){f, mode, save_writer, (rt_trace & RT_TRACE_FS) && path ? strdup(path) : NULL, 0, 0,
 +                              path && strstr(path, "AUDIO/MUSIC.SKX") != NULL};
              *out = FILE_BASE + (uint64_t)i;
              plat_mutex_unlock(&lock);
@@ -1520,7 +1520,7 @@ index 0000000..047a647
 +
 +}  // namespace fx
 diff --git a/runtime/gfx/ui/menu.cpp b/runtime/gfx/ui/menu.cpp
-index 31a224e..ddb8593 100644
+index a13957d..1000745 100644
 --- a/runtime/gfx/ui/menu.cpp
 +++ b/runtime/gfx/ui/menu.cpp
 @@ -30,6 +30,7 @@
@@ -1571,7 +1571,7 @@ index 31a224e..ddb8593 100644
  
  // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
  enum { EV_KEY, EV_POS, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_MAX = 256 };
-@@ -1277,10 +1306,20 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
+@@ -1325,10 +1354,20 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
              test_at = e && *e ? strtol(e, &end, 10) : -1;
              if (test_at >= 0 && *end == ':') g_tab_request = atoi(end + 1) % TAB_COUNT;
          }
@@ -1593,7 +1593,7 @@ index 31a224e..ddb8593 100644
              return 0;
          }
      }
-@@ -1323,8 +1362,13 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
+@@ -1371,8 +1410,13 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
      }
      ImGui_ImplVulkan_NewFrame();
      ImGui::NewFrame();
@@ -8376,10 +8376,10 @@ index 0000000..858fae1
 +  },
 +};
 diff --git a/runtime/mlb/main.c b/runtime/mlb/main.c
-index e844e0e..5422a33 100644
+index 0bc4e2e..2b1f498 100644
 --- a/runtime/mlb/main.c
 +++ b/runtime/mlb/main.c
-@@ -145,8 +145,70 @@ static int fn_peek_value(uint64_t x0, uint32_t *out) {
+@@ -157,8 +157,70 @@ static int fn_peek_value(uint64_t x0, uint32_t *out) {
          p = *(const uint64_t *)(uintptr_t)a;
      }
      return 0;
@@ -8451,7 +8451,7 @@ index e844e0e..5422a33 100644
      if (addr >= fn_lo && addr < fn_hi) {
          static uint64_t first[65536];
          for (unsigned j = 0, h = (unsigned)((addr * 0x9e3779b97f4a7c15ull) >> 48); j < 65536; j++, h = (h + 1) & 65535) {
-@@ -173,8 +235,9 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
+@@ -185,8 +247,9 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
              unsigned h = (unsigned)((x0 * 0x9e3779b97f4a7c15ull) >> 58);
              if (last_x0[h] != x0 || last_v[h] != peek) {
                  last_x0[h] = x0, last_v[h] = peek;
@@ -8463,7 +8463,7 @@ index e844e0e..5422a33 100644
              }
              return;
          }
-@@ -247,9 +310,19 @@ void rt_udf(Cpu *c, uint64_t pc) {
+@@ -259,9 +322,19 @@ void rt_udf(Cpu *c, uint64_t pc) {
  }
  
  // CNTPCT_EL0: the Switch counter runs at 19.2 MHz.
@@ -8485,7 +8485,7 @@ index e844e0e..5422a33 100644
  
  // ---- crash reporter
  typedef struct { uintptr_t host; uint64_t guest; } FnRev;
-@@ -507,6 +580,7 @@ int main(int argc, char **argv) {
+@@ -539,6 +612,7 @@ int main(int argc, char **argv) {
      // defaults in the table)
      parse_trace();
      parse_fntrace();

@@ -722,9 +722,10 @@ $("newer-update").addEventListener("click", updateManager);
 $("newer-restart").addEventListener("click", restartToUpdate);
 $("settings-update").addEventListener("click", () => ((state.update || {}).ready ? restartToUpdate() : updateManager()));
 
-/** The line above the mod list when the Game folder holds no game (state.game_problem; drawn as text). */
+/** The line above the mod list when the Game folder holds no game (state.game_problem), or a game the mods' code
+ *  isn't made for (state.code_problem: another update, a processor without AVX2); drawn as text. */
 function renderGameProblem() {
-  const p = state.game_problem;
+  const p = state.game_problem || state.code_problem;
   $("game-problem").hidden = !p;
   $("game-problem-text").textContent = p || "";
 }

@@ -9,7 +9,9 @@ folders, code mods, roster files, scorebugs, textures, sounds and models.
 ## What you need
 
 - Windows 10 or 11 (64-bit).
-- Fastball 0.2.1, with the game installed by it on this PC.
+- Fastball 0.2.2, with the game installed by it on this PC, and the game's 1.0.20 update (the mods are made for that
+  update; the manager says so when your game is on 1.0.15).
+- A processor with AVX2 for the mods that change the game's code (Intel Haswell, AMD Zen or newer).
 - Fastball's setup folder (the folder with `Fastball.exe`), kept where it is: the manager builds the game with your
   mods using the tools in it.
 
