@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from collections import namedtuple
 from pathlib import Path
 from typing import Callable
@@ -61,6 +62,7 @@ Log = Callable[[str], None]
 # dynasty: whether the game that PLAY starts has them on; the options: whether the setup has them in the game folder (a 0
 # in mlb.cfg only pauses them)
 _Have = namedtuple("_Have", "items owned packages packages_option dynasty dynasty_option")
+NEW = 2_000_000_000   # nanoseconds: a file changed since may change once more and keep its time
 _looked: dict = {}   # (file, how it is read) -> (its time and size, what was read)
 
 
@@ -74,7 +76,8 @@ class Stopped(ExtrasError):
 
 # --- the state ---------------------------------------------------------------------------------
 def _read(path: Path, parse: Callable):
-    """parse(the text of `path`), "" for one that is not there; read again only when its time or size changed. A file
+    """parse(the text of `path`), "" for one that is not there; read again only when its time or size changed, or
+    when it was that new at the last look: a 1 made a 0 keeps the size, and two quick writes can get one time. A file
     that is held for a moment gives its last answer."""
     times, last = fastball._times(path)[0], _looked.get((path, parse))
     if last and last[0] == times:
@@ -85,7 +88,7 @@ def _read(path: Path, parse: Callable):
         answer = parse(path.read_text(encoding="utf-8-sig", errors="replace"))
     except OSError:
         return last[1] if last else parse("")
-    _looked[path, parse] = (times, answer)
+    _looked[path, parse] = (times if time.time_ns() - times[0] > NEW else "too new to tell", answer)
     return answer
 
 

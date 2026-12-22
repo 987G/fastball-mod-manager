@@ -325,6 +325,8 @@ class StateTests(ExtrasFixture):
     def test_it_reads_a_file_again_only_when_it_changed(self):
         self.items(3, 0)
         self.settings.setup = None   # its VERSION, a few bytes, is read each time
+        for path in filter(Path.is_file, list(self.game.rglob("*"))):   # as files are that nobody has just written
+            os.utime(path, ns=(path.stat().st_mtime_ns - 5 * extras.NEW,) * 2)
         self.state()
         with mock.patch.object(Path, "read_text", side_effect=AssertionError("read again")):
             self.assertEqual(self.state(), ("game", False))
@@ -823,6 +825,26 @@ class BuildTests(ExtrasFixture):
         self.assertIn("MLB_OFFLINE_PACKAGES=0  # mine\n", (self.settings.build_out / "mlb.cfg").read_text())
         self.stage()
         self.assertFalse(extras._have(self.settings).packages)
+
+
+class ReadAgainTests(ExtrasFixture):
+    def test_a_file_changed_twice_within_one_clock_step_is_read_again(self):
+        """Windows can give two quick writes the same time, and 1 and 0 are the same size (seen on GitHub's PCs)."""
+        path = self.game / "mlb.cfg"
+        self.cfg("MLB_OFFLINE_PACKAGES=1")
+        then = path.stat().st_mtime_ns
+        self.assertEqual(extras._read(path, extras._settings), {"OFFLINE_PACKAGES": "1"})
+        self.cfg("MLB_OFFLINE_PACKAGES=0")
+        os.utime(path, ns=(then, then))
+        self.assertEqual(extras._read(path, extras._settings), {"OFFLINE_PACKAGES": "0"})
+
+    def test_a_file_that_is_no_longer_new_is_read_once(self):
+        path, reads = self.game / "mlb.cfg", []
+        then = path.stat().st_mtime_ns - 5 * extras.NEW
+        os.utime(path, ns=(then, then))
+        for _ in range(3):
+            extras._read(path, reads.append)
+        self.assertEqual(len(reads), 1)
 
 
 class CardServerTests(ExtrasFixture):

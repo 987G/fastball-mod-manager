@@ -58,6 +58,9 @@ import clipdiff  # noqa: E402
 DEFAULT_GAME = Path(r'C:\Games\MLB The Show 26')
 PACK = HERE.parent / 'deliveries' / 'ship' / 'deliveries_2026.pack'
 SLIDES = HERE.parent / 'deliveries' / 'ship' / 'slides_2026.pack'
+LOCAL = HERE.parent / 'deliveries' / 'ship_local'   # this PC's own packs, never in a release: used instead when both are there
+if (LOCAL / 'deliveries.pack').exists() and (LOCAL / 'slides.pack').exists():
+    PACK, SLIDES = LOCAL / 'deliveries.pack', LOCAL / 'slides.pack'
 REL = {'xbn': 'PS4/ANIMATION/MLBPITCHINGCORE.XBN', 'bbs': 'PS4/ANIMATION/PITCHERSTREAM.BBS'}
 SLIDE_REL = 'PS4/ANIMATION/PITCHERSLIDE.XBN'   # new file: not in the shipped game, so no .orig
 MARK = 25000   # the first new style id: installed <=> the BBS has it
@@ -359,7 +362,7 @@ def status(game):
     with open(p['xbn'], 'rb') as fh:
         xcount = struct.unpack('<II', fh.read(8))[1]
     head = pack_head(PACK)   # the copies' style ids (without the pack: the id range they use)
-    ids = {st['style'] for st in head['styles']} if head else set(range(MARK, MARK + 1000))
+    ids = {st['style'] for st in head['styles']} if head else set(range(MARK, MARK + 2000))
     top = new_clip_top(bbs, ids)
     have = {'styles': bbs_installed(bbs), 'clips': bool(top) and xcount >= top}
     sh = pack_head(SLIDES)

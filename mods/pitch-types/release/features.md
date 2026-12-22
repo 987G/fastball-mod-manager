@@ -1,17 +1,23 @@
-**Every pitcher is their real self**
+**Every pitcher moves like their real self**
+- **Real motion:** set position, leg lift, stride, throw and follow-through come from each pitcher's own MLB 3D tracking
+- **Real release point:** the ball leaves where it really does, and no longer jumps out of the hand
+- **Real tempo:** windups and stretches take as long as the real ones
+- **Their own slide step:** from their own quick deliveries where they really use one
+- **Real spot on the rubber:** they stand where they really do
+- **Triple-A pitchers too:** pitchers without MLB tracking get their real arm angle, release point and extension
+- **Kept, not swapped:** each pitcher keeps the delivery they already have in the game, with their own motion edited in
+- **Player editor:** every pitcher's delivery is listed there, so you can give it to any player
+- **Hop-Step:** a new delivery in the player editor list, "Hop-Step (Pitching++)": a Carter Capps style hop off the rubber before the front foot lands, releasing about 8 ft out
+
+**Every pitcher throws their real pitches**
 - **Their real pitches:** each pitcher throws the pitches they really throw, and how often by batter side and count
 - **Their real shapes:** each pitch has their own break as seen from their hand, scaled to real MLB movement
-- **MLB locations:** pitch locations follow where MLB pitchers really throw
+- **Their real speeds:** the hardest pitches are no longer held back by the game's 99 cap. Created and Road to the Show players keep the speeds they have
 - Based on each pitcher's real 2026 season
 
-**Their own delivery**
-- **Real motion:** leg lift, stride, arm swing and glove arm follow MLB's 3D tracking of each pitcher
-- **Real release point:** they let go of the ball where they really do (within about 0.1 ft side to side and up and down in testing, and about 0.3 ft front to back)
-- **Real spot on the rubber:** they stand where they really do
-- **Their own slide step:** every 2026 pitcher gets one built from their own motion, in place of the game's four shared ones
-- **Kept, not swapped:** each pitcher keeps the delivery they already have, with their own motion and release edited in
-- **Player editor:** every pitcher's edited delivery is listed there, so you can give it to any player
-- **Hop-Step:** a new delivery in the player editor list, "Hop-Step (Pitching++)": a Carter Capps style hop off the rubber before the front foot lands, releasing about 8 ft out
+**CPU pitchers aim like themselves**
+- **Their own spots:** each CPU pitcher works the parts of the zone they really work, by pitch and batter side
+- **Control counts:** a good walk rating means smaller misses, tiredness bigger ones, and the CPU's control slider works on both
 
 **Ratings and perceived speed**
 - **Ratings still count:** movement ratings follow real MLB movement, so ratings changes in franchise modes still matter

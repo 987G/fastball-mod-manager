@@ -2,16 +2,16 @@
  "tagline": "Every pitcher pitches like their real self",
  "highlights": [
   [
+   "Real motion",
+   "from each pitcher's own 3D tracking"
+  ],
+  [
    "Real pitches",
-   "their mix by batter side and count"
+   "mix, break and speed"
   ],
   [
-   "Real delivery",
-   "release point and rubber spot"
-  ],
-  [
-   "Real speed",
-   "Pitch Speed sliders reach MLB speed at +5"
+   "Real aim",
+   "CPU pitchers work their own spots"
   ]
  ],
  "note": "Pitcher deliveries are editable in the player editor."
