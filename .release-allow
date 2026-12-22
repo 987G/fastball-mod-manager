@@ -1,5 +1,5 @@
 # Files allowed over 2 MB: <sha256>  <path> (a changed file must be approved again with its new sha256),
 # or text  <path> for a text file regenerated each release (exempt from the size rule only).
-f9c4017ed887ef58bb5bdc60511a04220acd2f670835804bf34e2a8e54c00fbc  mods/pitch-types/deliveries/ship/deliveries_2026.pack
-72bcba978eebf5a92788bcc318d0fc228acd2a2e3529874202f78219565db0d9  mods/pitch-types/deliveries/ship/slides_2026.pack
+c3a7525ac8386d4507a40899ce4f6c3c8fbd77945f987e907314a729b76e6f21  mods/pitch-types/deliveries/ship/deliveries_2026.pack
+c43b5e9becc01eccefbfd3b87401d5cc57c8a8f8a7ada911483a8c62ddce7544  mods/pitch-types/deliveries/ship/slides_2026.pack
 text  runtime/mods.patch

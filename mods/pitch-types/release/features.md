@@ -5,10 +5,11 @@
 - Based on each pitcher's real 2026 season
 
 **Their own delivery**
-- **Real release point:** they let go of the ball where they really do (within about 0.1 ft in testing)
+- **Real motion:** leg lift, stride, arm swing and glove arm follow MLB's 3D tracking of each pitcher
+- **Real release point:** they let go of the ball where they really do (within about 0.1 ft side to side and up and down in testing, and about 0.3 ft front to back)
 - **Real spot on the rubber:** they stand where they really do
-- **Their own slide step:** every 2026 pitcher gets one, in place of the game's four shared ones
-- **Kept, not swapped:** each pitcher keeps the delivery they already have, with their own release edited in
+- **Their own slide step:** every 2026 pitcher gets one built from their own motion, in place of the game's four shared ones
+- **Kept, not swapped:** each pitcher keeps the delivery they already have, with their own motion and release edited in
 - **Player editor:** every pitcher's edited delivery is listed there, so you can give it to any player
 - **Hop-Step:** a new delivery in the player editor list, "Hop-Step (Pitching++)": a Carter Capps style hop off the rubber before the front foot lands, releasing about 8 ft out
 
