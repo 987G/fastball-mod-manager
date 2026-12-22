@@ -3,6 +3,7 @@ r"""Release assets from an exported tree (tools/export.py) and a built runtime (
     python -I tools/package.py --tree <export> --runtime <built runtime folder> --version <tag>
                                --repo <owner/name> --out <new or empty folder>
                                [--launcher "Show Mod Manager.exe"] [--cache <downloads folder>]
+                               [--config tools/release-config.json]
 
 Writes into --out:
   ShowModManager-<tag>.zip   the exported manager, python/ (python.org's embeddable Python, pinned below, its ._pth
@@ -19,7 +20,9 @@ Writes into --out:
                              for the ShowModManager zip: the manager updates itself from it}, "mods": [{"id", "name",
                              "version", "description", "art", "card", "features", "parts", "file", "sha256",
                              "size"}]}: what the manager's mod picker shows, read by the exported manager's own loader
-                             ("version" is the mod's own from its mod.json, else the release tag)
+                             ("version" is the mod's own from its mod.json, else the release tag); and
+                             "fastball_setup" {"version", "file", "url", "size", "sha256"}, copied from the release
+                             config (--config), the Fastball setup the manager updates a player's Fastball to
 
 Mods, the runtime listing and every check come from the exported manager's own code (app.mods, app.toolkit,
 app.releases), so the release holds what the manager reads. Before --out is filled, each zip is unpacked and checked
@@ -125,8 +128,12 @@ def fetch(url: str, sha256: str, cache: Path = CACHE) -> Path:
 # -- vgmstream (the SOUNDS screen's decoder for ATRAC9 and banks) ------------------------------------------
 def release_config(tools: Path) -> dict:
     """tools/release-config.json beside this file ({} when it is not there)."""
+    return _read_config(Path(tools) / "release-config.json")
+
+
+def _read_config(path: Path) -> dict:
     try:
-        return json.loads((Path(tools) / "release-config.json").read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as err:
@@ -425,9 +432,11 @@ def _verify(app, folder: Path, index: dict, manager_zip: str) -> None:
 
 
 def package(tree: Path, runtime: Path, version: str, repo: str, out: Path, embed: Path,
-            launcher: Path | None = None, vgmstream: Path | None = None, vgmstream_pin: dict | None = None) -> dict:
+            launcher: Path | None = None, vgmstream: Path | None = None, vgmstream_pin: dict | None = None,
+            fastball_setup: dict | None = None) -> dict:
     """Write the release into `out` (new or empty) and return its index; PackageError, `out` untouched,
-    when a check fails. `embed` is the embeddable Python zip (fetch(*EMBED) in main)."""
+    when a check fails. `embed` is the embeddable Python zip (fetch(*EMBED) in main); `fastball_setup` is the
+    release config's entry, checked by _verify as the manager checks it."""
     tree, out = Path(tree), Path(out).absolute()
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise PackageError(f"{out} is not empty; package into a new or empty folder")
@@ -442,6 +451,8 @@ def package(tree: Path, runtime: Path, version: str, repo: str, out: Path, embed
         index = {"release": plan["tag"], "fastball": plan["fastball"], "runtime": written[plan["runtime"]],
                  "manager": written[f"ShowModManager-{plan['tag']}.zip"],
                  "mods": [dict(entry, **written[name]) for name, entry in plan["mods"]]}
+        if fastball_setup is not None:
+            index["fastball_setup"] = fastball_setup
         (stage / INDEX).write_text(json.dumps(index, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         _verify(app, stage, index, f"ShowModManager-{plan['tag']}.zip")
         if out.exists():
@@ -466,12 +477,18 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="a new or empty folder")
     parser.add_argument("--launcher", type=Path, help=f"{LAUNCHER} (launcher/build.py)")
     parser.add_argument("--cache", type=Path, default=CACHE, help="where downloads are kept")
+    parser.add_argument("--config", type=Path, help="the release config (default: release-config.json beside this "
+                                                    "file, when there is one)")
     args = parser.parse_args(argv)
     try:
         embed = fetch(*EMBED, cache=args.cache)
-        pin = vgmstream_pin(release_config(Path(__file__).resolve().parent))
+        if args.config is not None and not args.config.is_file():
+            raise PackageError(f"the release config {args.config} is missing")
+        config = _read_config(args.config) if args.config else release_config(Path(__file__).resolve().parent)
+        pin = vgmstream_pin(config)
         vgm = fetch(pin["url"], pin["sha256"], cache=args.cache) if pin else None
-        index = package(args.tree, args.runtime, args.version, args.repo, args.out, embed, args.launcher, vgm, pin)
+        index = package(args.tree, args.runtime, args.version, args.repo, args.out, embed, args.launcher, vgm, pin,
+                        config.get("fastball_setup"))
     except PackageError as err:
         print(f"package refused: {err}", file=sys.stderr)
         return 1

@@ -12,11 +12,12 @@ from dataclasses import fields, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import (actions, applier, builder, codemods, config, display, gamecard, lastgame, launcher, layer, library,
-               mods, mtsm, packs, patchsets, procs, profiles, releases, rosters, selfupdate, share, shared,
-               transfer)
+from . import (actions, applier, builder, codemods, config, display, extras, fastball, gamecard, lastgame, launcher,
+               layer, library, mods, mtsm, packs, patchsets, procs, profiles, progress, releases, rosters, selfupdate,
+               share, shared, transfer, updateall)
 from . import features as feature_list
 from . import musicapi   # the MUSIC+ tab: every /api/music/ request
 from . import createapi   # GAME FILES and TEXTURES screens: every /api/create/ request
@@ -168,7 +169,13 @@ class SelectionError(Exception):
 # errors whose first line is already a plain sentence for the player (no class name in front)
 PLAIN_ERRORS = (releases.ReleaseError, applier.GameRunning, applier.StepFailed, _Stopped,
                 SelectionError, launcher.PlayStopped, layer.LayerError, transfer.TransferError,
-                mtsm.MtsmError, codemods.CodeModError)
+                mtsm.MtsmError, codemods.CodeModError, updateall.UpdateFailed, extras.ExtrasError)
+
+
+def _error_text(err: Exception) -> str:
+    """An error as the player reads it; its first line becomes the status line."""
+    text = str(err).strip() or type(err).__name__
+    return text if isinstance(err, PLAIN_ERRORS) else f"{type(err).__name__}: {text}"
 
 
 class App:
@@ -190,6 +197,11 @@ class App:
         self._wins: dict[str, dict[str, int]] = {}  # winner id -> {loser name: files it wins}
         self._mtsm: dict | None = None  # what Mod the Show Manager left in the game folder
         self._newer: dict | None = None  # the last check's newer release (/api/state)
+        self._index: dict | None = None  # the newest release's list as that check read it (updateall.offer)
+        self.updating: updateall.Run | None = None  # UPDATE EVERYTHING while it runs
+        self.changing: threading.Event | None = None  # a change of OFFLINE EXTRAS while it runs; set: it is to stop
+        self._extras_failed: str | None = None  # the line the last such change ended with, when it failed
+        self._extras_seen: dict | None = None  # extras.state's last answer
         self._newer_at: float | None = None  # when that check started (time.monotonic)
         self._newer_wait = NEWER_EVERY  # seconds before the next check: NEWER_RETRY after a failure
         self.httpd: ThreadingHTTPServer | None = None  # set by make_server
@@ -311,7 +323,7 @@ class App:
             info = None
         if info is None or config.mode(settings) == "dev" or settings.release_source:
             with self._lock:
-                self._newer = None
+                self._newer = self._index = None
             return
         source = self._newer_source(settings)
         with self._lock:
@@ -321,7 +333,8 @@ class App:
                 return
             self._newer_at, self._newer_wait = now, NEWER_EVERY  # stamped first: one check at a time
         failed = object()  # newer_release answers `last` when the check fails
-        newer = releases.newer_release(settings, info, last=failed)
+        lists = []
+        newer = releases.newer_release(settings, info, last=failed, seen=lists.append)
         with self._lock:
             if self._newer_source(self.settings) != source:
                 # Release source or the Fastball clone changed while it ran: its answer is stale,
@@ -330,7 +343,7 @@ class App:
             if newer is failed:
                 self._newer_wait = NEWER_RETRY
             else:
-                self._newer = newer
+                self._newer, self._index = newer, lists[0] if lists else None
 
     @staticmethod
     def _newer_source(settings: Settings) -> tuple:
@@ -354,17 +367,20 @@ class App:
             self.refresh_installed()
         session = self.session.snapshot()
         out = {"session": {"status": session["status"], "message": session["message"],
-                           "last_line": session["log"][-1] if session["log"] else None},
+                           "last_line": session["log"][-1] if session["log"] else None,
+                           "progress": session["progress"]},
                "games_running": self._games_running(), "mode": config.mode(self.settings),
                "newer_release": self._newer, "game_problem": config.game_problem(self.settings),
-               "update": {"cannot": selfupdate.can_update(self.settings), "ready": selfupdate.ready(self.settings)}}
+               "update": {"cannot": selfupdate.can_update(self.settings), "ready": selfupdate.ready(self.settings)},
+               "extras": self._extras()}
         block, beside = launcher.play_gate(out["games_running"], self.settings)
         out["play_block"] = config.NO_GAME_PLAY if out["game_problem"] else block
         out["play_note"] = launcher.play_note(beside)
         try:   # a hidden mod (mods.hidden_ids) has no row, is not counted and is not in "selected"
             all_mods = mods.visible(mods.load_all(self.settings), self.settings)
         except (mods.ManifestError, OSError) as err:
-            return dict(out, mods=[], selected=[], build=None, profile=None, error=str(err))
+            return dict(out, mods=[], selected=[], build=None, profile=None, error=str(err),
+                        update_all=self._update_offer(None))
         try:
             selected = self.selected(all_mods)
         except SelectionError as err:
@@ -414,6 +430,7 @@ class App:
             out["build"] = builder.state(self.settings)
         except builder.BuildFailed as err:
             out["build"] = {"error": str(err)}
+        out["update_all"] = self._update_offer(out["build"])
         cant_run = set((out["build"] or {}).get("code_cant_run") or ())   # only code mods, none can run here
         for m in out["mods"]:
             m["code_cant_run"] = m["id"] in cant_run
@@ -429,8 +446,13 @@ class App:
         return out
 
     def play(self) -> tuple[int, dict]:
+        busy = self._busy("play") if self.updating or self.changing else None   # None: that job ended just now
+        if busy:
+            return busy
         if config.game_problem(self.settings):
             return HTTPStatus.CONFLICT, {"error": config.NO_GAME_PLAY}
+        if self.session.status not in launcher.BUSY:
+            self._take_over()
         try:
             selected = set(self.selected(mods.visible(mods.load_all(self.settings), self.settings)))
         except SelectionError as err:
@@ -443,6 +465,9 @@ class App:
         return HTTPStatus.ACCEPTED, {"status": snap["status"], "message": snap["message"]}
 
     def build(self) -> tuple[int, dict]:
+        busy = self._busy("build") if self.updating or self.changing else None
+        if busy:
+            return busy
         settings = self.settings
         all_mods = mods.visible(mods.load_all(settings), settings)
         branches, optional = launcher.build_branches(set(self._selected_or_none(all_mods)),
@@ -470,10 +495,22 @@ class App:
     def _busy(self, what: str) -> tuple[int, dict] | None:
         """A 409 answer for `what` while a Play/build is under way, else None."""
         status = self.session.status
+        if self.updating:
+            return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while {self.doing(status)}; wait for it to finish, or "
+                                                  "press STOP UPDATING."}
+        if self.changing:
+            return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while {self.doing(status)}; wait for it to finish, "
+                                                  "or press STOP in SETTINGS > OFFLINE EXTRAS."}
         if status in launcher.BUSY:
             return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while {status}; wait for it "
                                                   "to finish."}
         return None
+
+    def doing(self, status: str) -> str:
+        """The busy session in words: "the game is being built"."""
+        if self.updating:
+            return "everything is being updated"
+        return "the offline extras are being changed" if self.changing else BUSY_WORDS.get(status, status)
 
     # release mods: the picker's list, Get mods, Remove ------------------------------
     def catalog(self) -> tuple[int, dict]:
@@ -496,7 +533,8 @@ class App:
         here, on = {m.id: m.version for m in all_mods}, set(self._selected_or_none(all_mods))
         release, hidden = index["release"], mods.hidden_ids(settings)
         return HTTPStatus.OK, {"release": release, "mods": [
-            catalog_mod(m, records, here, on, release) for m in index["mods"] if m.get("id") not in hidden]}
+            catalog_mod(m, records, here, on, release) for m in index["mods"]
+            if m.get("id") not in hidden and m.get("id") not in releases.RETIRED]}
 
     def get_mods(self, body) -> tuple[int, dict]:
         ids = body.get("ids") if isinstance(body, dict) else None
@@ -505,6 +543,9 @@ class App:
         hidden = mods.hidden_ids(self.settings)   # GET MODS never offers them
         if ids and all(i in hidden for i in ids):
             raise BadRequest("That mod is not offered here.")
+        retired = next((i for i in ids if i in releases.RETIRED), None)
+        if retired is not None:
+            raise BadRequest(releases.RETIRED_TEXT.format(releases.RETIRED[retired]))
         ids = [i for i in ids if i not in hidden]
         refused = self._refused("download mods")
         if refused:
@@ -539,7 +580,7 @@ class App:
         if not self.session.claim():
             status = self.session.status
             return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while "
-                                                  f"{BUSY_WORDS.get(status, status)}; wait for "
+                                                  f"{self.doing(status)}; wait for "
                                                   "that to finish, then try again."}
         return None
 
@@ -555,10 +596,7 @@ class App:
             try:
                 done = work(settings, *args)
             except Exception as err:  # every failure ends the session with its message
-                text = str(err).strip() or type(err).__name__
-                if not isinstance(err, PLAIN_ERRORS):
-                    text = f"{type(err).__name__}: {text}"
-                lines = text.splitlines()
+                lines = _error_text(err).splitlines()
                 for line in lines[1:]:
                     self.session.add(line)
                 self.session.set("error", lines[0])
@@ -592,7 +630,7 @@ class App:
         pending = {mod_id for _, mod_id in applier.pending_from_journal(settings)}
         steps, names, layer_ids = [], {}, set()
         for mod in all_mods:
-            if not mod.has_files or records.get(mod.id) in (None, release):
+            if not mod.has_files or records.get(mod.id) in (None, release) or mod.id in releases.RETIRED:
                 continue
             layered = mods.is_layer_mod(mod)
             if (layered or mod.id not in pending) and not self._files_in_game(
@@ -869,8 +907,8 @@ class App:
         return {"order": order}
 
     def library_all(self, body) -> dict:
-        """Every mod on (but the ones that cannot be switched on) or every mod off. A hidden mod (mods.hidden_ids)
-        keeps its line in selection.json as it was."""
+        """Every mod on (but the ones that cannot be switched on) or every mod off. A mod that is not listed
+        (mods.visible) keeps its line in selection.json as it was."""
         if not isinstance(body, dict) or type(body.get("on")) is not bool:
             raise BadRequest('expected {"on": bool}')
         everything = mods.load_all(self.settings)
@@ -878,7 +916,7 @@ class App:
         cant_run = (codemods.cant_run_ids(self.settings, all_mods, builder.builtin_patches(self.settings))
                     if body["on"] else set())   # no switch on MODS: ALL ON leaves it off
         chosen = {m.id for m in all_mods if body["on"] and not mods.unavailable_reason(m) and m.id not in cant_run}
-        chosen |= set(self._selected_or_none(everything)) & mods.hidden_ids(self.settings)
+        chosen |= set(self._selected_or_none(everything)) - {m.id for m in all_mods}
         ids = [m.id for m in everything if m.id in chosen]
         with self._lock:
             config.write_json_atomic(self._selection_path(), ids)
@@ -1240,7 +1278,10 @@ class App:
                                      [m.id for m in all_mods if m.id in keep])
         for name in codemods.startup_names(settings):   # its file is out of the game now: untick them too
             codemods.set_startup(settings, name, False)
-        return "The game is back to its original files."
+        found = extras.state(settings)
+        if found["equipment"] == "game" and not found["unfinished"]:
+            return "The game is back to its original files."
+        return "The game is back to its original files, except for what you chose in SETTINGS > OFFLINE EXTRAS."
 
     # CODE MODS ----------------------------------------------------------------------------------
     def code_screen(self) -> dict:
@@ -1435,7 +1476,7 @@ class App:
             return HTTPStatus.CONFLICT, {"error": "There is no newer release of the manager."}
         if not self.session.claim():
             status = self.session.status
-            return HTTPStatus.CONFLICT, {"error": f"Cannot update the manager while {BUSY_WORDS.get(status, status)}; "
+            return HTTPStatus.CONFLICT, {"error": f"Cannot update the manager while {self.doing(status)}; "
                                                   "wait for that to finish, then try again."}
         return self._run_session("downloading", f"Downloading release {newer['release']} of the manager ...",
                                  lambda settings: selfupdate.download(settings, newer, self.session.add))
@@ -1450,6 +1491,158 @@ class App:
         except releases.ReleaseError as err:
             return HTTPStatus.CONFLICT, {"error": str(err)}
         return HTTPStatus.OK, {"status": "updating"}
+
+    # UPDATE EVERYTHING ------------------------------------------------------------------------
+    def _update_offer(self, build: dict | None) -> dict | None:
+        """"update_all" in /api/state: updateall.offer's answer, or the running update's state()."""
+        run = self.updating
+        if run is not None:
+            return run.state()
+        idle = self.session.status not in launcher.BUSY   # asked first: a job that starts now keeps its journal
+        found = updateall.offer(self.settings, self._index, self._newer, build, tidy=idle)
+        return found and dict(found, running=False, stopping=False, restarting=False)
+
+    def update_all(self) -> tuple[int, dict]:
+        """Update the manager, Fastball, the mods and the game build, or go on with an update that was not finished.
+        Refused, with nothing begun, when something has to be done first (updateall.offer's "cannot") or closed."""
+        if self.updating:
+            return HTTPStatus.CONFLICT, {"error": "Everything is being updated already."}
+        status = self.session.status
+        if status in launcher.BUSY:
+            return HTTPStatus.CONFLICT, {"error": f"Cannot update everything while {self.doing(status)}; wait for that "
+                                                  "to finish, then try again."}
+        found = updateall.offer(self.settings, self._index, self._newer)
+        if found is None:
+            return HTTPStatus.CONFLICT, {"error": "There is nothing to update."}
+        why = found["cannot"] or (fastball.running(self.settings) if found["steps"] != ["manager"] else None)
+        if why:
+            return HTTPStatus.CONFLICT, {"error": why}
+        return self._begin_update()
+
+    def _begin_update(self, also: Callable[[], str] = str) -> tuple[int, dict]:
+        """`also`: what the start had to say, asked for when the update ends and put after its own last sentence."""
+        if not self.session.claim():
+            return HTTPStatus.CONFLICT, {"error": f"Cannot update everything while {self.doing(self.session.status)}; "
+                                                  "wait for that to finish, then try again."}
+        try:
+            run = updateall.Run(self.settings, self.session, self._newer, self._take_out_before_update,
+                                self.finish_quit, plain=(_Stopped,))
+        except Exception as err:
+            self.session.set("error", str(err).splitlines()[0] if str(err) else type(err).__name__)
+            raise
+        self.updating = run
+
+        def work(settings: Settings) -> str:
+            try:
+                return f"{run(settings)} {also()}".rstrip()
+            except updateall.UpdateFailed as err:
+                first, *rest = str(err).split("\n")   # the first line is the status, the rest goes to the log
+                raise updateall.UpdateFailed("\n".join([f"{first} {also()}".rstrip(), *rest])) from err
+            finally:
+                self.updating = None
+        return self._run_session("downloading", "Updating everything ...", work)
+
+    def update_all_stop(self) -> tuple[int, dict]:
+        """End the running update as soon as that is safe ("stopping"), or forget one that was not finished."""
+        run = self.updating
+        if run is not None:
+            run.stop()
+            return HTTPStatus.OK, {"status": "stopping"}
+        line = updateall.forget(self.settings)
+        if line and self.session.status not in launcher.BUSY:
+            self.session.set("idle", line)
+        return HTTPStatus.OK, {"status": "stopped"}
+
+    def go_on_updating(self, updated: str | None, also: Callable[[], str] = str) -> None:
+        """At start, with what the updater said: an update that was begun goes on by itself when this is the new manager
+        it put in place; else the page says that it is not finished. `also()` is what else the start had to say ("" for
+        nothing): it stays readable after that. Never raises: the manager starts either way."""
+        try:
+            action, line = updateall.at_start(self.settings, updated)
+            if action == "go on":
+                self._begin_update(also)
+            elif action is not None and self.session.status not in ("error", *launcher.BUSY):
+                self.session.set(action, f"{line} {also()}".rstrip())
+        except Exception as err:
+            self.session.set("error", f"The update could not go on ({type(err).__name__}: {err}).")
+
+    # SETTINGS > OFFLINE EXTRAS ----------------------------------------------------------------
+    def _extras(self) -> dict:
+        """"extras" in /api/state: extras.state's answer, whether a change runs, whether it is about to stop, and why the
+        last one failed ("failed", while the session still ends with that; null for another job's error). While a
+        job may be writing the game's files it is the answer from before the job: a file that is being read cannot be
+        replaced (Windows), and half a change is no state to show."""
+        job = self.changing
+        if self._extras_seen is None or self.session.status not in launcher.BUSY - {"running"}:
+            self._extras_seen = extras.state(self.settings)
+        session = self.session.snapshot()
+        failed = self._extras_failed if (session["status"], session["message"]) == ("error", self._extras_failed) else None
+        return dict(self._extras_seen, failed=failed, running=job is not None, stopping=job is not None and job.is_set())
+
+    def _take_over(self) -> None:
+        """extras.take_over once more, before PLAY or a change: at the start something may have been in the way. Never
+        raises: the old mod is not used any more either way."""
+        log = lambda line: actions.note(self.settings, line)  # noqa: E731
+        with self._lock:   # it changes the selection and the settings
+            try:
+                extras.take_over(self.settings, log, self.settings_path)
+            except Exception as err:
+                log(f"The All Equipment mod could not be put away ({type(err).__name__}: {err}).")
+
+    def change_extras(self, body) -> tuple[int, dict]:
+        """Change the equipment and Diamond Dynasty offline, as a session job. Refused, with nothing begun, while
+        anything else runs, when something has to be put right or closed first, and when nothing would change: neither
+        the game nor what the next PLAY does with the equipment."""
+        equipment, dd = (body.get("equipment"), body.get("diamond_dynasty")) if isinstance(body, dict) else (None, None)
+        if equipment not in extras.EQUIPMENT or type(dd) is not bool:
+            raise BadRequest('expected {"equipment": "game" | "owned" | "packs", "diamond_dynasty": bool}')
+        status, busy = self.session.status, ("Cannot change the offline extras while {}; wait for that to finish, then "
+                                             "try again.")
+        if self.changing:
+            return HTTPStatus.CONFLICT, {"error": "The offline extras are being changed already."}
+        if status in launcher.BUSY:
+            return HTTPStatus.CONFLICT, {"error": busy.format(self.doing(status))}
+        try:
+            extras.options(equipment, dd)
+        except extras.ExtrasError as err:
+            return HTTPStatus.CONFLICT, {"error": str(err)}
+        self._take_over()   # before the player's choice, which counts for more than the old mod
+        now = extras.state(self.settings)
+        if (now["equipment"], now["diamond_dynasty"]) == (equipment, dd) and not (
+                now["unlocks_at_play"] or now["unfinished"]):
+            return HTTPStatus.CONFLICT, {"error": "That is how the game is set already, so there is nothing to change."}
+        why = now["cannot"] or fastball.running(self.settings)
+        if why:
+            return HTTPStatus.CONFLICT, {"error": why}
+        with self._lock:   # a change of the settings is finished first, and none starts from here on
+            if not self.session.claim():
+                return HTTPStatus.CONFLICT, {"error": busy.format(self.doing(self.session.status))}
+            self._extras_seen = now
+            job = self.changing = threading.Event()
+        bar = self.session.progress = progress.Progress(1)
+
+        def work(settings: Settings) -> str:
+            try:
+                return extras.done_text(equipment, dd, extras.change(
+                    settings, equipment, dd, self.session.add, bar, self.settings_path, job.is_set))
+            except extras.Stopped as err:   # the player asked for it: no error
+                return str(err)
+            except Exception as err:
+                self._extras_failed = _error_text(err).splitlines()[0]
+                raise
+            finally:
+                self.changing = None
+        # Diamond Dynasty downloads for half an hour: Music+ may be changed meanwhile, as during any download
+        return self._run_session("downloading" if dd else "applying", "Changing the offline extras ...", work)
+
+    def stop_extras(self) -> tuple[int, dict]:
+        """End the running change as soon as that is safe ("stopping"); "stopped" when none runs."""
+        job = self.changing
+        if job is None:
+            return HTTPStatus.OK, {"status": "stopped"}
+        job.set()   # first: the job may not have come to its fastball.begin() yet
+        fastball.stop()
+        return HTTPStatus.OK, {"status": "stopping"}
 
     def request_quit(self) -> tuple[int, dict]:
         return self._busy("quit") or (HTTPStatus.OK, {"status": "quitting"})
@@ -1549,7 +1742,7 @@ class App:
             self.settings = config.with_found_game(config.load(self.settings_path), self.settings_path, found)
             if self._newer_source(old) != self._newer_source(self.settings):
                 # the newer-release line was found for the old ones: drop it, and check afresh
-                self._newer, self._newer_at = None, None
+                self._newer, self._newer_at, self._index = None, None, None
             game_changed = old.game != self.settings.game
         if game_changed:  # the mods' installed answers were for the old folder
             self.refresh_in_background()
@@ -1733,6 +1926,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(*app.display_set(body))
             if method == "POST" and url.path == "/api/update/download":
                 return self._json(*app.update_download())
+            if method == "POST" and url.path == "/api/update/all":
+                return self._json(*app.update_all())
+            if method == "POST" and url.path == "/api/update/all/stop":
+                return self._json(*app.update_all_stop())
+            if method == "POST" and url.path == "/api/extras":
+                return self._json(*app.change_extras(body))
+            if method == "POST" and url.path == "/api/extras/stop":
+                return self._json(*app.stop_extras())
             if method == "POST" and url.path in ("/api/quit", "/api/update/apply"):
                 code, reply = app.request_quit() if url.path == "/api/quit" else app.update_apply()
                 self._json(code, reply)
@@ -1907,6 +2108,7 @@ def _byte_range(header, size: int):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False  # on Windows SO_REUSEADDR would let a second manager bind
+    request_queue_size = 64      # a page opens many connections at once; with Python's 5 some were refused
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

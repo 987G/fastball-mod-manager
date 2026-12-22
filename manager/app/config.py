@@ -11,6 +11,7 @@ from pathlib import Path
 MANAGER = Path(__file__).resolve().parent.parent
 GAME = Path(r"C:\Games\MLB The Show 26")
 PROJECT_REPO = "987G/fastball-mod-manager"   # the public repo: releases, shared mods, issues
+UPDATE_ALL = "update-all.json"   # in state while UPDATE EVERYTHING is not finished (app/updateall.py)
 
 
 @dataclass
@@ -35,11 +36,12 @@ class Settings:
     animations: bool = True    # off: the page's animations and the moving smoke stop
     plain_background: bool = False  # on: a plain dark background, no smoke, dots, pattern or streaks
     developer_tools: bool = False   # on: the Developer mod and CODE MODS' start-up switches are shown and used
+    keep_equipment_unlocked: bool = False   # PLAY unlocks it again (app/extras.py put_back)
     vgmstream: Path | None = None  # vgmstream-cli.exe or its folder (SOUNDS: ATRAC9 and banks); default tools/vgmstream
 
 
 _INT_KEYS = {"port", "packages_port"}
-_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background", "developer_tools"}
+_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background", "developer_tools", "keep_equipment_unlocked"}
 _TEXT_KEYS = {"release_source"}
 _CHOICE_KEYS = {"text_size": ("small", "normal", "large", "xlarge")}
 _OPTIONAL_PATH_KEYS = {"theshow", "recomp", "setup", "build_wt", "profile_override"}
@@ -163,8 +165,9 @@ def find_game(settings: Settings) -> Path | None:
 def game_to_adopt(settings: Settings) -> Path | None:
     """The game folder to switch Game folder to, or None to leave it: the folder it names
     holds a game (never changed), or its drive is missing (an unplugged USB drive: the
-    setting stays and the problem is shown), or no game is found."""
-    if is_game_folder(settings.game):
+    setting stays and the problem is shown), or no game is found, or UPDATE EVERYTHING is not
+    finished (it may have been stopped while mlb.exe was made again; it goes on in that folder)."""
+    if is_game_folder(settings.game) or (Path(settings.state) / UPDATE_ALL).exists():
         return None
     try:
         anchor = Path(settings.game).anchor
@@ -260,11 +263,22 @@ def find_setup(settings: Settings) -> Path | None:
         return None
 
 
+def update_was_cut_short(setup) -> bool:
+    """Whether a Setup folder holds the replaced files of an update (.update/old-<time>, installer/update.py): one that
+    lacks its Python or its VERSION then is that setup, half updated, and not a wrong folder. Never raises."""
+    try:
+        return any(p.name.startswith("old-") and p.is_dir() for p in (Path(setup) / ".update").iterdir())
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def with_found_setup(settings: Settings, path: Path) -> Settings:
     """`settings` with Setup folder set to the one find_setup finds (saved to `path`, one log line) when it is
-    unset or names no setup folder on a drive that is there. A working Setup folder is never changed."""
+    unset or names no setup folder on a drive that is there. A working Setup folder is never changed, nor one whose
+    update was cut short: UPDATE EVERYTHING goes on with that one."""
     if settings.setup is not None:
-        if is_setup_folder(settings.setup):
+        if (is_setup_folder(settings.setup) or update_was_cut_short(settings.setup)
+                or (Path(settings.state) / UPDATE_ALL).exists()):
             return settings
         anchor = Path(settings.setup).anchor
         if anchor and not Path(anchor).exists():

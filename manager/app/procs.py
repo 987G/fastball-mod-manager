@@ -1,8 +1,12 @@
-"""Process and port queries (tasklist / wmic / netstat), with pure text parsers."""
+"""Process and port queries (tasklist / wmic / netstat), with pure text parsers; and Job, a program that ends
+together with everything it started."""
 import csv
+import ctypes
 import subprocess
 import sys
 from pathlib import Path
+
+from . import updater
 
 GAME_IMAGE = "mlb.exe"
 _LOCAL_HOSTS = {"127.0.0.1", "0.0.0.0", "[::]", "[::1]"}
@@ -127,6 +131,80 @@ def running_games() -> list[dict]:
     exes = parse_wmic(_run(["wmic", "process", "where", f"name='{GAME_IMAGE}'",
                             "get", "ProcessId,ExecutablePath"]))
     return [{"pid": pid, "exe": exes.get(pid, "")} for pid in pids]
+
+
+def running_programs(names: set[str]) -> list[dict]:
+    """Every running program with one of these file names (lower case) as {"pid": int, "name": the file name in lower
+    case, "exe": its full path, "" when it cannot be asked}."""
+    out = []
+    for row in csv.reader(_run(["tasklist", "/FO", "CSV", "/NH"]).splitlines()):
+        if len(row) >= 2 and row[0].lower() in names and row[1].strip().isdigit():
+            pid = int(row[1])
+            out.append({"pid": pid, "name": row[0].lower(), "exe": updater.image(pid) or ""})
+    return out
+
+
+class Job:
+    """One program and every program it starts, ended together (a Windows job object): by end(), by close(), and by
+    Windows when this manager itself ends, so no compiler is left working on its own."""
+
+    def __init__(self):
+        from ctypes import wintypes
+
+        class Limits(ctypes.Structure):   # JOBOBJECT_EXTENDED_LIMIT_INFORMATION; only LimitFlags is set
+            _fields_ = [("times", ctypes.c_int64 * 2), ("LimitFlags", wintypes.DWORD),
+                        ("working_set", ctypes.c_size_t * 2), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("classes", wintypes.DWORD * 2),
+                        ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.restype = kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._kernel, self.ended = kernel, False
+        self._job = kernel.CreateJobObjectW(None, None)
+        limits = Limits(LimitFlags=0x2000)   # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self._job or not kernel.SetInformationJobObject(self._job, 9, ctypes.byref(limits),
+                                                               ctypes.sizeof(limits)):
+            err = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise err
+
+    def popen(self, argv: list[str], **kwargs) -> subprocess.Popen:
+        """Start argv in the job (it is added right after its start, before a Python has read its first line).
+        OSError when it cannot be started or added: a program that could not be ended is not left running."""
+        proc = subprocess.Popen(argv, **kwargs)
+        handle = self._kernel.OpenProcess(0x0101, False, proc.pid)   # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        added = bool(handle) and bool(self._kernel.AssignProcessToJobObject(self._job, handle))
+        err = ctypes.WinError(ctypes.get_last_error())
+        if handle:
+            self._kernel.CloseHandle(handle)
+        if not added:
+            try:
+                proc.wait(timeout=1)   # already over: it can't be added, and its output is still there to read
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
+                raise err from None
+        return proc
+
+    def end(self) -> None:
+        """End every program of the job now."""
+        self.ended = True
+        if self._job:
+            self._kernel.TerminateJobObject(self._job, 1)
+
+    def close(self) -> None:
+        """Let the job go; whatever of it still runs ends."""
+        if self._job:
+            self._kernel.CloseHandle(self._job)
+            self._job = None
 
 
 def port_owner(port: int) -> int | None:

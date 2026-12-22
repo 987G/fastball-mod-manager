@@ -102,8 +102,25 @@ def read(settings: Settings, exe_dir: Path) -> dict:
     return out
 
 
-def set_values(data: bytes, values: dict[str, str]) -> bytes:
-    """mlb.cfg bytes with each setting in `values` ({runtime name: value}) set."""
+def _take_out(lines: list, names: set, notes: tuple) -> list:
+    """`lines` ([text, ending] each) without those that set `names`, the comment lines right above such a line that begin
+    with one of `notes`, and the empty line above all that when another one, or the end of the file, follows."""
+    out = []
+    for i, entry in enumerate(lines):
+        setting = builder._cfg_setting(entry[0])
+        if not setting or builder._cfg_name(setting[0]) not in names:
+            out.append(entry)
+            continue
+        while notes and out and out[-1][0].strip().startswith(notes):
+            out.pop()
+        if out and not out[-1][0].strip() and (i + 1 == len(lines) or not lines[i + 1][0].strip()):
+            out.pop()
+    return out
+
+
+def set_values(data: bytes, values: dict[str, str | None], heading: bytes = HEADING, notes: tuple = ()) -> bytes:
+    """mlb.cfg bytes with each setting in `values` ({runtime name: value}) set; new lines go under `heading`. A setting
+    whose value is None is taken out, with the comments above it that begin with one of `notes`."""
     bom = codecs.BOM_UTF8 if data.startswith(codecs.BOM_UTF8) else b""
     body = data[len(bom):]
     nl = b"\r\n" if b"\r\n" in body else b"\n"
@@ -111,6 +128,10 @@ def set_values(data: bytes, values: dict[str, str]) -> bytes:
     for raw in body.splitlines(keepends=True):
         text = raw.rstrip(b"\r\n")
         lines.append([text, raw[len(text):]])
+    gone = {name for name, value in values.items() if value is None}
+    if gone:
+        lines = _take_out(lines, gone, notes)
+        values = {name: value for name, value in values.items() if value is not None}
     left = dict(values)
     for entry in lines:
         line = entry[0]
@@ -132,7 +153,7 @@ def set_values(data: bytes, values: dict[str, str]) -> bytes:
             lines[-1][1] = nl
         if lines and lines[-1][0].strip():
             lines.append([b"", nl])
-        lines.append([HEADING, nl])
+        lines.append([heading, nl])
         lines += [[f"MLB_{name}={value}".encode("utf-8"), nl] for name, value in left.items()]
     return bom + b"".join(text + ending for text, ending in lines)
 
@@ -151,6 +172,17 @@ def write(settings: Settings, changes, log=None) -> list[str]:
         games = builder._games_in(folder, unknown=True)
         if games:
             raise DisplayError("Close the game first: it keeps its own display settings while it runs.")
+    written = write_values(targets, values)
+    if log:
+        for path in written:
+            log("Game display: " + ", ".join(f"{k}={v}" for k, v in values.items()) + f" in {path}")
+    return written
+
+
+def write_values(targets: list[Path], values: dict[str, str | None], heading: bytes = HEADING,
+                 notes: tuple = ()) -> list[str]:
+    """Set `values` in each file (as set_values); the files written. DisplayError for a link or a file that cannot be
+    read (nothing written) or written. The caller has made sure that no game runs from their folders."""
     planned = []
     for path in targets:
         if builder._is_link(path):
@@ -159,7 +191,7 @@ def write(settings: Settings, changes, log=None) -> list[str]:
             data = path.read_bytes() if path.exists() else b""
         except OSError as err:
             raise DisplayError(f"Cannot read {path} ({err}).") from None
-        planned.append((path, set_values(data, values)))
+        planned.append((path, set_values(data, values, heading, notes)))
     written = []
     for path, data in planned:
         tmp = path.with_name(path.name + ".manager.tmp")
@@ -174,6 +206,4 @@ def write(settings: Settings, changes, log=None) -> list[str]:
             raise DisplayError(f"Cannot write {path} ({err})" + ("; the files before it were changed." if written
                                                                   else ".")) from None
         written.append(str(path))
-        if log:
-            log("Game display: " + ", ".join(f"{k}={v}" for k, v in values.items()) + f" in {path}")
     return written

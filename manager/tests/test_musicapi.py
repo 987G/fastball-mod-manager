@@ -306,6 +306,15 @@ class WriteTests(Harness):
                 code, out = self.call("/api/music/" + path, {})
                 self.assertEqual(code, 409, (status, path))
                 self.assertIn("Cannot change Music+", out["error"])
+        for job, words in (("changing", "the offline extras are being changed"), ("updating", "everything is being updated"),
+                           (None, "mods are being downloaded")):
+            with self.subTest(job):
+                self.app.changing = self.app.updating = None
+                if job:
+                    setattr(self.app, job, threading.Event())
+                self.app.session.status = "downloading"
+                self.assertEqual(self.call("/api/music/switch-on", {})[1]["error"],
+                                 f"Cannot change Music+ while {words}; wait for it to finish.")
         self.app.session.status = "downloading"            # picks do not touch the mods folder
         self.mp3("a.mp3")
         self.assertEqual(self.call("/api/music/start", {"file": "a.mp3", "seconds": 1})[0], 200)

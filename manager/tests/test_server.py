@@ -1,6 +1,7 @@
 import dataclasses
 import http.client
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,8 @@ from pathlib import Path
 from unittest import mock
 
 from app import __main__ as app_main
-from app import builder, config, launcher, mods, server
-from tests import make_game
+from app import builder, config, extras, fastball, launcher, mods, server
+from tests import make_game, test_extras
 
 REAL_BUILD_STATE = builder.state
 
@@ -113,7 +114,8 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(beta["has_server"])
         self.assertFalse(beta["has_files"])
         self.assertEqual(body["selected"], ["alpha", "beta"])
-        self.assertEqual(body["session"], {"status": "idle", "message": "", "last_line": None})
+        self.assertEqual(body["session"], {"status": "idle", "message": "", "last_line": None,
+                                           "progress": None})
         self.assertEqual(body["build"], BUILD_STATE)
         self.assertEqual(body["profile"], str(self.game / "profile-alpha"))
         self.assertEqual(body["games_running"], [])
@@ -947,6 +949,43 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((alpha["card_text"], alpha["features"], alpha["art_url"]),
                          (None, None, None))
 
+    def test_a_retired_mod_is_not_offered_nor_downloaded(self):
+        index = self._release()
+        index["mods"].append(dict(index["mods"][0], id="all-equipment", name="All Equipment"))
+        self._write_index(index)
+        code, body, _ = self.request("/api/catalog")
+        self.assertEqual(code, 200)
+        self.assertNotIn("all-equipment", [m["id"] for m in body["mods"]])
+        for ids in (["all-equipment"], ["alpha", "all-equipment"]):
+            code, body, _ = self.request("/api/get-mods", {"ids": ids})
+            self.assertEqual((code, body), (400, {"error": "That mod is part of the manager now: see SETTINGS > "
+                                                           "OFFLINE EXTRAS."}))
+
+    def test_updating_the_mods_does_not_take_a_retired_mod_out(self):
+        # its uninstall step would lock the equipment again
+        folder = self.settings.mods / "all-equipment"
+        folder.mkdir()
+        (folder / "mod.json").write_text(json.dumps(dict(ALPHA, name="All Equipment")), encoding="utf-8")
+        self._downloaded({"all-equipment": "2026.11.1"})
+        with mock.patch("app.applier.apply") as apply:
+            self.app._take_out_before_update({"release": "2026.11.2"}, self.settings, lambda line: None)
+        apply.assert_not_called()
+
+    def test_a_retired_mod_has_no_row_and_keeps_its_line(self):
+        """Its folder may still be there (a game or a download was in the way): it is in no list, and whether it was on
+        stays on file until extras.take_over() has read it."""
+        folder = self.settings.mods / "all-equipment"
+        folder.mkdir()
+        (folder / "mod.json").write_text(json.dumps(dict(ALPHA, name="All Equipment")), encoding="utf-8")
+        for body in ({"on": False}, {"on": True}):
+            config.write_json_atomic(self.settings.state / "selection.json", ["all-equipment"])
+            self.app.library_all(body)
+            self.assertIn("all-equipment", json.loads((self.settings.state / "selection.json").read_text("utf-8")))
+        state = self.request("/api/state")[1]
+        self.assertNotIn("all-equipment", [m["id"] for m in state["mods"]])
+        self.assertNotIn("all-equipment", state["selected"])
+        self.assertEqual(self.request("/api/select", {"id": "all-equipment", "on": True})[0], 400)
+
     def test_catalog_error_is_plain(self):
         self.app.settings.release_source = str(Path(self._tmp.name) / "no-such-release")
         code, body, _ = self.request("/api/catalog")
@@ -1135,7 +1174,7 @@ class ServerTests(unittest.TestCase):
     def check(self, answer):
         """App.check_newer with release.json present and newer_release answering `answer`: a dict
         or None (a good check), or "fail" (it hands back the `last` it was given)."""
-        def newer_release(settings, info, last):
+        def newer_release(settings, info, last, seen):
             self.calls.append(last)
             return last if answer == "fail" else answer
         with mock.patch("app.releases.release_info", return_value=self.INFO), \
@@ -1230,7 +1269,7 @@ class ServerTests(unittest.TestCase):
         self.app._newer_wait = server.NEWER_EVERY
         fetching, go = threading.Event(), threading.Event()
 
-        def newer_release(settings, info, last):
+        def newer_release(settings, info, last, seen):
             fetching.set()
             go.wait(10)
             return self.NEWER if answer == "found" else last
@@ -1989,6 +2028,14 @@ class ServerTests(unittest.TestCase):
         bin_.assert_not_called()
 
 
+class QueueTests(unittest.TestCase):
+    def test_a_page_load_is_never_refused_while_the_server_is_busy(self):
+        httpd = server.make_server(mock.Mock(), 0)   # it accepts nothing yet: every connection waits in the queue
+        self.addCleanup(httpd.server_close)
+        for _ in range(40):
+            self.addCleanup(socket.create_connection(httpd.server_address, timeout=5).close)
+
+
 class StartupTests(unittest.TestCase):
     """python -m app: an unfinished mod download is put back before the page is served."""
 
@@ -2108,6 +2155,287 @@ class LogRotationTests(unittest.TestCase):
 
     def test_limit_is_5_mb(self):
         self.assertEqual(app_main.LOG_LIMIT, 5 * 1024 * 1024)
+
+
+class ExtrasApiTests(test_extras.ExtrasFixture):
+    """SETTINGS > OFFLINE EXTRAS over HTTP, on test_extras' fake game and setup."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings_path = self.tmp / "manager" / "settings.json"
+        self.app = server.App(self.settings, self.settings_path, web=self.tmp)
+        self.httpd = server.make_server(self.app, 0)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        for name in ("refresh_in_background", "finish_quit"):
+            patch = mock.patch.object(self.app, name)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def request(self, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body),
+                         {} if body is None else {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def ask(self, equipment, dd):
+        return self.request("/api/extras", {"equipment": equipment, "diamond_dynasty": dd})
+
+    def shown(self) -> tuple:
+        body = self.request("/api/state")[1]
+        return body["extras"], body["session"]
+
+    def wait(self) -> None:
+        deadline = time.monotonic() + 30
+        while self.app.session.status in launcher.BUSY or self.app.changing:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+
+    def until(self, there) -> None:
+        deadline = time.monotonic() + 30
+        while not there():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+
+    def slow_download(self) -> None:
+        """Diamond Dynasty's downloads get one picture, then wait for the file "go"."""
+        self.put(self.setup_dir / "fake-dd.py", '''
+content = dest / "packages" / "content"
+content.mkdir(exist_ok=True)
+(content / "one.webp").write_text("picture")
+say("progress", text="Downloading the card pictures (about half an hour the first time)")
+while not (ROOT / "go").exists():
+    time.sleep(0.02)
+''')
+        self.addCleanup(lambda: self.put(self.setup_dir / "go", ""))
+
+    def begin_download(self) -> None:
+        self.slow_download()
+        self.assertEqual(self.ask("owned", True)[0], 202)
+        self.until(lambda: (self.app.session.snapshot()["progress"] or {}).get("title") == "Downloading the card pictures")
+
+    IDLE = {"equipment": "game", "diamond_dynasty": False, "cannot": None, "unlocks_at_play": False, "unfinished": False,
+            "failed": None, "running": False, "stopping": False}
+
+    def test_a_change_from_begin_to_end(self):
+        self.assertEqual(self.shown()[0], self.IDLE)
+        self.slow_download()
+        self.assertEqual(self.ask("owned", True),
+                         (202, {"status": "downloading", "message": "Changing the offline extras ..."}))
+        self.until(lambda: "one.webp" in str(list((self.game / "packages").rglob("*"))))
+        self.until(lambda: (self.app.session.snapshot()["progress"] or {}).get("step") == 3)
+        # the equipment is still what it was before the change began: half-way states are not shown
+        found, session = self.shown()
+        self.assertEqual(found, dict(self.IDLE, running=True))
+        self.assertEqual(session["progress"]["title"], "Downloading the card pictures")
+        self.put(self.setup_dir / "go", "")
+        self.wait()
+        found, session = self.shown()
+        self.assertEqual(found, dict(self.IDLE, equipment="owned", diamond_dynasty=True))
+        self.assertEqual((session["status"], session["message"], session["progress"]),
+                         ("idle", "All the equipment is unlocked, and Diamond Dynasty offline is on.", None))
+        self.assertTrue(self.app.settings.keep_equipment_unlocked)
+        self.assertTrue(config.load(self.settings_path).keep_equipment_unlocked)
+
+    def test_a_change_without_diamond_dynasty(self):
+        self.assertEqual(self.ask("packs", False)[1]["status"], "applying")
+        self.wait()
+        self.assertEqual(self.app.session.message, "The equipment is earned from packs, and Diamond Dynasty offline is off.")
+        self.ask("game", False)
+        self.wait()
+        self.assertEqual(self.app.session.message, "The equipment is as the game has it, and Diamond Dynasty offline is off.")
+
+    def test_the_setups_warnings_are_shown(self):
+        self.put(self.setup_dir / "fake-dd.py", 'say("warning", text="Some card pictures failed.")')
+        self.ask("packs", True)
+        self.wait()
+        self.assertEqual((self.app.session.status, self.app.session.message),
+                         ("idle", "The equipment is earned from packs, and Diamond Dynasty offline is on. Not everything "
+                                  "went well: Some card pictures failed."))
+
+    def test_bad_values(self):
+        for body in ({}, [], {"equipment": "owned"}, {"diamond_dynasty": True},
+                     {"equipment": "all", "diamond_dynasty": False}, {"equipment": None, "diamond_dynasty": False},
+                     {"equipment": ["owned"], "diamond_dynasty": False}, {"equipment": "owned", "diamond_dynasty": 1}):
+            with self.subTest(body):
+                code, answer = self.request("/api/extras", body)
+                self.assertEqual(code, 400)
+                self.assertIn("equipment", answer["error"])
+        self.assertEqual(self.runs(), [])
+
+    def test_refused_with_nothing_begun(self):
+        before = self.snapshot()
+
+        def refused(*choice) -> str:
+            code, answer = self.ask(*choice)
+            self.assertEqual(code, 409, answer)
+            return answer["error"]
+        self.assertIn("Diamond Dynasty offline needs the added equipment", refused("game", True))
+        self.assertEqual(refused("game", False), "That is how the game is set already, so there is nothing to change.")
+        self.games = [{"pid": 8, "exe": str(self.game / "mlb.exe")}]
+        self.assertEqual(refused("owned", False), "MLB The Show 26 is running; close the game, then try again.")
+        self.games = []
+        self.programs = [{"pid": 9, "name": "pythonw.exe", "exe": str(self.setup_dir / "python" / "pythonw.exe")}]
+        self.assertEqual(refused("owned", False), "Fastball is open; close Fastball's window, then try again.")
+        self.programs = []
+        self.app.settings.setup = None
+        why = "Choose the Fastball setup folder in SETTINGS (Setup folder) first; it makes these changes."
+        self.assertEqual(refused("owned", False), why)
+        self.assertEqual(self.shown()[0], dict(self.IDLE, cannot=why))
+        self.app.settings.setup = self.setup_dir
+        for status, doing in (("building", "the game is being built"), ("running", "the game is running"),
+                              ("downloading", "mods are being downloaded")):
+            with self.subTest(status):
+                self.app.session.set(status, "x")
+                self.assertEqual(refused("owned", False), f"Cannot change the offline extras while {doing}; wait for that "
+                                                          "to finish, then try again.")
+        self.app.session.set("idle", "")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_half_taken_out_equipment_can_be_finished(self):
+        self.originals()
+        self.items(3, 0)   # listed and locked, without packages: a stop between two steps of the setup
+        self.assertEqual(self.shown()[0], dict(self.IDLE, unfinished=True))
+        self.assertEqual(self.ask("game", False)[0], 202)
+        self.wait()
+        self.assertEqual(self.shown()[0], self.IDLE)
+        self.assertEqual(self.ask("game", False)[0], 409)
+
+    def old_mod(self) -> Path:
+        """The All Equipment mod, downloaded and on, whose folder the start could not put away."""
+        folder = self.app.settings.mods / "all-equipment"
+        self.put(folder / "mod.json", '{"name": "All Equipment"}')
+        self.put(self.app.settings.state / "installed.json", '{"all-equipment": "2026.12.11"}')
+        self.put(self.app.settings.state / "selection.json", '["all-equipment"]')
+        return folder
+
+    def test_the_old_mod_is_put_away_before_a_change(self):
+        folder = self.old_mod()
+        self.assertEqual(self.ask("packs", False)[0], 202)
+        self.wait()
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.shown()[0], dict(self.IDLE, equipment="packs"))   # the player's choice, not the mod's
+        self.assertFalse(config.load(self.settings_path).keep_equipment_unlocked)
+
+    def test_the_old_mod_is_put_away_before_play(self):
+        folder, seen = self.old_mod(), []
+        with mock.patch.object(launcher, "start", side_effect=lambda selected, settings, *args, **kwargs: seen.append(
+                (folder.exists(), selected, settings.keep_equipment_unlocked))):
+            self.app.play()
+        self.assertEqual(seen, [(False, set(), True)])
+        self.assertTrue(config.load(self.settings_path).keep_equipment_unlocked)
+
+    def test_a_take_over_that_goes_wrong_stops_neither(self):
+        with mock.patch.object(extras, "take_over", side_effect=RuntimeError("odd")):
+            self.assertEqual(self.ask("packs", False)[0], 202)
+            self.wait()
+        self.assertEqual(self.shown()[0], dict(self.IDLE, equipment="packs"))
+
+    def test_items_that_wait_for_the_next_play(self):
+        """The All Equipment mod was on and never played. The page says that PLAY unlocks the items, and the state that
+        the files show is a real choice then: it keeps them from being unlocked."""
+        self.app.settings.keep_equipment_unlocked = True
+        self.assertEqual(self.shown()[0], dict(self.IDLE, unlocks_at_play=True))
+        self.assertEqual(self.ask("game", False)[0], 202)
+        self.wait()
+        self.assertEqual(self.shown()[0], self.IDLE)
+        self.assertEqual(self.app.session.message, "The equipment is as the game has it, and Diamond Dynasty offline is off.")
+        self.assertFalse(config.load(self.settings_path).keep_equipment_unlocked)
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.ask("game", False)[0], 409)
+        self.app.settings.keep_equipment_unlocked = True
+        self.assertEqual(self.ask("owned", False)[0], 202)   # at once instead of at PLAY
+        self.wait()
+        self.assertEqual(self.shown()[0], dict(self.IDLE, equipment="owned"))
+
+    def test_everything_else_waits_and_stop_keeps_the_downloads(self):
+        self.begin_download()
+        for path, sent in (("/api/play", {}), ("/api/build", {}), ("/api/get-mods", {"ids": []}),
+                           ("/api/settings", {"port": 8700}), ("/api/remove-mod", {"id": "alpha"}), ("/api/quit", {}),
+                           ("/api/update/all", {}), ("/api/update/download", {}), ("/api/update/apply", {}),
+                           ("/api/restore", {}), ("/api/backup-profile", {}),
+                           ("/api/extras", {"equipment": "packs", "diamond_dynasty": False})):
+            with self.subTest(path), mock.patch.object(server.selfupdate, "can_update", return_value=None):
+                self.app._newer = {"release": "2026.12.99"} if path == "/api/update/download" else None
+                code, answer = self.request(path, sent)
+                self.assertEqual(code, 409, answer)
+                self.assertIn("the offline extras are being changed", answer["error"].lower())
+        self.app._newer = None
+        self.assertFalse(self.app.quit.is_set())
+        self.assertFalse(self.settings_path.exists())
+        with mock.patch.object(fastball, "stop") as stop:   # the page sees "stopping" before the setup has ended
+            self.assertEqual(self.request("/api/extras/stop", {}), (200, {"status": "stopping"}))
+            stop.assert_called_once_with()
+            self.assertEqual(self.shown()[0], dict(self.IDLE, running=True, stopping=True))
+        self.assertEqual(self.request("/api/extras/stop", {}), (200, {"status": "stopping"}))
+        self.wait()
+        found, session = self.shown()
+        self.assertEqual(found, dict(self.IDLE, equipment="packs"))   # what the setup had finished
+        self.assertEqual((session["status"], session["progress"]), ("idle", None))
+        self.assertIn("stopped", session["message"])
+        self.assertIn("kept", session["message"])
+        self.assertTrue((self.game / "packages" / "content" / "one.webp").exists())
+        self.assertFalse(self.app.settings.keep_equipment_unlocked)
+        self.assertEqual(self.request("/api/extras/stop", {}), (200, {"status": "stopped"}))   # nothing runs
+        self.assertFalse(fastball._cancelled and self.app.changing)
+        self.put(self.setup_dir / "go", "")
+        self.assertEqual(self.ask("owned", True)[0], 202)   # the next try goes on
+        self.wait()
+        self.assertEqual(self.shown()[0], dict(self.IDLE, equipment="owned", diamond_dynasty=True))
+
+    def test_stop_before_the_jobs_thread_has_begun(self):
+        real = extras.change
+
+        def change(*args, **kwargs):
+            self.assertEqual(self.app.stop_extras(), (200, {"status": "stopping"}))
+            return real(*args, **kwargs)
+        with mock.patch.object(extras, "change", change):
+            self.ask("owned", False)
+            self.wait()
+        self.assertEqual(self.app.session.status, "idle")
+        self.assertIn("stopped", self.app.session.message)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_failure_is_shown_as_it_is(self):
+        self.put(self.setup_dir / "fake-dd.py", 'say("error", text="The card list could not be downloaded.");'
+                                                'say("end", result="failed"); sys.exit(1)')
+        self.ask("owned", True)
+        self.wait()
+        found, session = self.shown()
+        said = "The card list could not be downloaded. For now the equipment is earned from packs."
+        self.assertEqual(found, dict(self.IDLE, equipment="packs", failed=said))
+        self.assertEqual((session["status"], session["message"]), ("error", said))
+        self.app.session.set("error", "Another job's error.")   # the page shows only its own
+        self.assertIsNone(self.shown()[0]["failed"])
+        self.app.session.set("idle", said)
+        self.assertIsNone(self.shown()[0]["failed"])
+
+    def test_the_games_files_are_not_read_while_a_job_changes_them(self):
+        self.shown()
+        with mock.patch.object(extras, "state", side_effect=AssertionError("read")):
+            for status in ("applying", "building", "downloading"):
+                self.app.session.set(status, "x")
+                self.assertEqual(self.shown()[0], self.IDLE)
+        self.app.session.set("running", "x")   # the game's menu (F1) may change it now
+        self.items(3, 3)
+        self.assertEqual(self.shown()[0]["equipment"], "owned")
+
+    def test_the_state_is_there_when_the_mods_cannot_be_read(self):
+        self.put(self.settings.mods / "bad" / "mod.json", "{")
+        self.assertEqual(self.shown()[0], self.IDLE)
+
+    def test_stop_leaves_another_job_alone(self):
+        with mock.patch.object(fastball, "stop") as stop:
+            self.app.session.set("building", "x")
+            self.assertEqual(self.request("/api/extras/stop", {}), (200, {"status": "stopped"}))
+        stop.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -97,7 +97,7 @@ the same game file, the game gets the version from the mod lower in the list. A 
   whose game files are missing says so and nothing is made.
 - **ALL ON** and **ALL OFF** switch every mod on or off at once.
 - **PUT THE GAME BACK TO HOW IT WAS** (under **SETTINGS**) switches off every mod that changes game files and puts
-  every original file back; your mods stay in the list.
+  every original file back; your mods stay in the list, and **OFFLINE EXTRAS** stays as you chose it.
 
 Two roster mods that change different parts of the same roster file are combined, and only a spot both change goes to
 the mod lower in the list.
@@ -347,6 +347,13 @@ bring its mods in, press it, then switch on the mods you want here.
   off everything that moves, the smoke behind the page included. Press **SAVE**.
 - **Developer tools** shows the Developer mod (it comes with the manager, switched off) and the game's Start-up
   Switches on CODE MODS. They are for testing and modding. While it is off, your next Play leaves both out of the game.
+- **OFFLINE EXTRAS** changes what Fastball adds to the game, without opening Fastball's window. Choose, then press
+  **CHANGE**: the manager says what will happen and does it at once, with a progress bar. Close the game first.
+  - **Road to the Show equipment**: *As the game has it*, *Everything unlocked* (every item is yours in every save) or
+    *Earn it from packs* (the items start locked, and you get them from packs you earn by playing).
+  - **Diamond Dynasty offline**: *Off* or *On*. The first time, it downloads about 1 GB, which takes about 40 minutes;
+    **STOP** keeps what is downloaded, and the next try goes on from there. Turning it off keeps your team and the
+    downloads. It works with *Everything unlocked* and with *Earn it from packs*.
 - **GAME DISPLAY** sets full screen, the frame rate counter, render scale and sharpness. They are written into the
   game's `mlb.cfg` and the manager's build, and the game reads them when it starts; close the game first.
 - **FOLDERS AND HELP** opens your mods folder, the backups of the game's original files, the manager's log, the
@@ -362,13 +369,39 @@ that replace the same file can't be on together, and a career you already starte
 ## Updating
 
 The manager checks GitHub for a newer release when it starts and when you open **GET MODS**, and shows a line on
-HOME when there is one. **UPDATE THE MANAGER** downloads it; then **RESTART TO UPDATE** closes the manager, puts the
-new release in place and opens it again. Your settings, mods and saves stay as they are, and if anything goes wrong
-the old files are put back. **OPEN DOWNLOAD PAGE** opens that release's page in your browser instead.
+HOME when there is one. The line also shows when your mods need another version of Fastball than the one you have.
 
-To update by hand: close the manager (**SETTINGS**, **QUIT MANAGER**), download the new
-`ShowModManager-<version>.zip` from the Releases page and unzip it over the old manager folder, replacing the files
-there. Start the manager again and press **GET MODS**: it offers an update for each mod you have.
+**UPDATE EVERYTHING** (on HOME and in **SETTINGS**) does what is needed, in this order:
+
+1. **The manager**: it downloads the new release, closes, puts it in place and opens again by itself.
+2. **Fastball**: it downloads the version your mods need, which is not always the newest one, and builds the game
+   again with it. This can take 10 to 20 minutes.
+3. **Your mods**: it downloads the new versions of the mods you have.
+4. **The game with your mods**: it builds the game again when your mods change its code, which takes a few minutes.
+
+Close the game and Fastball's window first. Before it starts, the manager lists the steps it will do; HOME then shows
+each one with a progress bar. **STOP UPDATING** ends it as soon as that is safe and keeps the finished steps. If a step
+fails, HOME says why, and **GO ON UPDATING** goes on from there. Your saves, settings and mod choices stay as they are.
+
+The **All Equipment** mod is a part of the manager now, in **SETTINGS** > **OFFLINE EXTRAS**, and GET MODS no longer
+lists it. If you have it, the manager moves its folder to `state\backups` the first time it starts without the game
+running. If it was switched on, everything stays unlocked: when an update of Fastball locks the equipment again, your next
+Play unlocks it, until you choose something else there.
+
+### Updating an older manager, or by hand
+
+An older manager has **UPDATE THE MANAGER** instead of UPDATE EVERYTHING. It updates the manager only:
+
+1. Press **UPDATE THE MANAGER**, then **RESTART TO UPDATE**: the manager closes, puts the new release in place and opens
+   again. If anything goes wrong the old files are put back. You can also do it by hand: close the manager
+   (**SETTINGS**, **QUIT MANAGER**), download the new `ShowModManager-<version>.zip` from the Releases page
+   (**OPEN DOWNLOAD PAGE** on HOME opens it), unzip it over the old manager folder, replacing the files there, and start
+   the manager again.
+2. If HOME now shows **UPDATE EVERYTHING**, press it: it does the rest, and you are done.
+3. If not, and the manager says your mods need a newer Fastball: close the game, start `Fastball.exe` while holding
+   Shift, and press **Update**.
+4. Press **GET MODS**: it offers an update for each mod you have. Then press **PLAY**, which builds the game with your
+   mods again when that is needed.
 
 ## Stop using the manager
 

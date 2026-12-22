@@ -50,6 +50,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import queue
 import subprocess
@@ -1620,6 +1621,40 @@ def _ours(entry: dict) -> set:
     return {entry["original"], entry["built"], entry.get("pending")}
 
 
+# Fastball's Diamond Dynasty server writes one block of items into the game's item list at each start of the game, before
+# the line of its last </items>, and takes its old one out first (tools/packages/dd_cosmetics.py install_catalog). Of the
+# files in romfs it changes only this one (and the list's size in the index, which sync_index sets too).
+SERVER_FILE = packs.key("FRONTEND/RTTS/INVENTORYDATA.XML")
+_SERVER_BLOCK = re.compile(rb"^[ \t]*<!-- diamond-dynasty-equipment start -->\r?\n(?:[ \t]*<item [^\r\n]*/>\r?\n)*"
+                           rb"[ \t]*<!-- diamond-dynasty-equipment end -->\r?\n", re.M)
+_without_block: dict[str, str | None] = {}   # hash of such a file -> its hash without the one block, None: it has none
+
+
+def _known_hash(path: Path, rel: str, ours: set, fresh: bool = False) -> str | None:
+    """packs.file_hash() of a game file, but when it is one of `ours` with the server's block added, that one's. So the
+    server's change counts as none: the block may stay, and the server puts it back in at each start. Any other
+    difference shows."""
+    now = packs.file_hash(path, fresh)
+    if now is None or now in ours or packs.key(rel) != SERVER_FILE:
+        return now
+    rest = _without_block.get(now, "")
+    if rest == "":
+        data = path.read_bytes()
+        if packs.sha256_bytes(data) != now:   # written meanwhile
+            return now
+        data, blocks = _SERVER_BLOCK.subn(b"", data)
+        rest = packs.sha256_bytes(data) if blocks == 1 else None
+        if len(_without_block) > 20:
+            _without_block.clear()
+        _without_block[now] = rest
+    return rest if rest is not None and rest in ours else now   # `ours` may hold a None (no "pending")
+
+
+def _game_hash(settings, entry: dict, fresh: bool = False) -> str | None:
+    """The hash of a recorded file in the game (_known_hash)."""
+    return _known_hash(_inside(packs.romfs_root(settings), entry["path"]), entry["path"], _ours(entry), fresh)
+
+
 def _to_restore(entry: dict, now: str | None) -> bool:
     """Whether the game's file (hash `now`, None when missing) must change to be the original again."""
     if entry["original"] == ABSENT:
@@ -1745,7 +1780,7 @@ def foreign_files(settings, mod_id: str) -> list[str]:
     for entry in _read_layer(settings).values():
         if mod_id not in entry.get("from", []):
             continue
-        now = packs.file_hash(_inside(romfs, entry["path"]))
+        now = _game_hash(settings, entry)
         if now is not None and now not in _ours(entry):
             out.append(entry["path"])
     return out
@@ -1778,7 +1813,7 @@ def needs_sync(settings, mods_in_order: list[Mod]) -> bool:
     for k, target in plan.items():
         entry = record[k]
         if (entry.get("inputs") != input_hash(target) or entry.get("from") != _from(target)
-                or packs.file_hash(romfs / entry["path"]) != entry["built"]):
+                or _game_hash(settings, entry) != entry["built"]):
             return True
     return False
 
@@ -1811,7 +1846,8 @@ def sync(settings, mods_in_order: list[Mod], log: Callable[[str], None],
             who = target.parts[-1].mod_id
             raise LayerError(f"{names.get(who, who)} replaces {target.rel}, which this game does not "
                              "have, so it was not switched on.")
-        now = packs.file_hash(game, fresh=True)   # None: a recorded file that went missing
+        # None: a recorded file that went missing
+        now = packs.file_hash(game, fresh=True) if entry is None else _game_hash(settings, entry, fresh=True)
         if entry is not None:
             if now is not None and now not in _ours(entry):
                 raise LayerError(_foreign_text(target.rel))
@@ -1832,7 +1868,7 @@ def sync(settings, mods_in_order: list[Mod], log: Callable[[str], None],
         if k in plan:
             continue
         game = _inside(romfs, entry["path"])
-        now = packs.file_hash(game, fresh=True)
+        now = _game_hash(settings, entry, fresh=True)
         if now is not None and now not in _ours(entry):
             raise LayerError(_foreign_text(entry["path"]))
         if _to_restore(entry, now) and entry["original"] != ABSENT:   # needed only when the original goes back
@@ -1938,7 +1974,7 @@ def sync(settings, mods_in_order: list[Mod], log: Callable[[str], None],
 
     final = {}
     for r in rows:   # what the game really holds now is what is recorded as built
-        held = r["held"] if "held" in r else packs.file_hash(r["game"], fresh=True)
+        held = r["held"] if "held" in r else _known_hash(r["game"], r["target"].rel, {r["built_hash"]}, fresh=True)
         final[r["k"]] = {"path": entries[r["k"]]["path"], "original": entries[r["k"]]["original"],
                          "built": held if held is not None else r["built_hash"], "inputs": r["inputs"],
                          "from": _from(r["target"])}
@@ -1978,7 +2014,7 @@ def mod_state(settings, mod: Mod, mods_in_order: list[Mod]) -> str:
     romfs, current = packs.romfs_root(settings), 0
     for k, target in mine.items():
         entry = record[k]
-        if packs.file_hash(romfs / entry["path"]) != entry["built"]:
+        if _game_hash(settings, entry) != entry["built"]:
             return "partly"
         current += entry.get("inputs") == input_hash(target) and entry.get("from") == _from(target)
     return "on" if current == len(mine) else "older"
@@ -2008,13 +2044,13 @@ def migrate_pack_backups(settings, all_mods: list[Mod], log: Callable[[str], Non
             if packs.file_hash(backup, fresh=True) != e["original"]:
                 raise LayerError(f"The backup of {e['path']} in {f} is missing or damaged, so it was "
                                  "not moved. Nothing was changed.")
-            now = packs.file_hash(game, fresh=True)
-            if now is None:
-                raise LayerError(f"{e['path']} is gone from the game, so the backup in {f} was not "
-                                 "moved. Nothing was changed.")
             allowed = {e["original"], e["pack"]}   # stock, or what that pack put there
             if k in pack:   # the pack as it is now (it may have been updated since)
                 allowed.add(packs.file_hash(pack[k], fresh=True))
+            now = _known_hash(game, e["path"], allowed, fresh=True)
+            if now is None:
+                raise LayerError(f"{e['path']} is gone from the game, so the backup in {f} was not "
+                                 "moved. Nothing was changed.")
             if now not in allowed:
                 raise LayerError(_foreign_text(e["path"]))
             old = entries.get(k)
@@ -2052,7 +2088,7 @@ def restore_all(settings, log: Callable[[str], None], all_mods: list[Mod] | None
     todo = []
     for entry in record.values():
         game = _inside(romfs, entry["path"])
-        now = packs.file_hash(game, fresh=True)
+        now = _game_hash(settings, entry, fresh=True)
         if now is not None and now not in _ours(entry):
             raise LayerError(_foreign_text(entry["path"]))
         backup = (_check_backup(settings, entry) if _to_restore(entry, now) and entry["original"] != ABSENT

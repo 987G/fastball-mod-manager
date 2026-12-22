@@ -2,6 +2,7 @@
 
 Published with the tree (manager/tests/ there, the tools at the tree's root tools/), so it finds the tools folder in
 either layout, and the manager's app/ beside this tests folder in both."""
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 
 def _tools() -> Path:
@@ -149,6 +151,41 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(sorted(self.names("runtime-0.2.0-74a6525.zip")),
                          ["THIRD_PARTY_NOTICES.md", "recomp/patches.py", "runtime.json", "runtime/core/patches.c",
                           "runtime/libmlbrt.a"])
+
+    # -- the pinned Fastball setup -----------------------------------------------------------------
+    SETUP = {"version": "0.2.0", "file": "Fastball-0.2.0-windows.zip", "size": 5, "sha256": "e" * 64,
+             "url": "https://github.com/sam110411/fastball/releases/download/v0.2.0/Fastball-0.2.0-windows.zip"}
+
+    def test_the_index_has_the_pinned_fastball_setup(self):
+        self.run_package()
+        self.assertNotIn("fastball_setup", json.loads((self.out / "index.json").read_text(encoding="utf-8")))
+        shutil.rmtree(self.out)
+        self.run_package(fastball_setup=self.SETUP)
+        self.assertEqual(json.loads((self.out / "index.json").read_text(encoding="utf-8"))["fastball_setup"],
+                         self.SETUP)
+
+    def test_refuses_a_fastball_setup_of_another_release(self):
+        name = "Fastball-0.2.2-windows.zip"
+        with self.assertRaises(package.PackageError) as caught:
+            self.run_package(fastball_setup={
+                **self.SETUP, "version": "0.2.2", "file": name,
+                "url": f"https://github.com/sam110411/fastball/releases/download/v0.2.2/{name}"})
+        self.assertIn("0.2.2", str(caught.exception))
+        self.assertFalse(self.out.exists())
+
+    def test_main_takes_the_config_it_is_given(self):
+        # the exported tree has no release-config.json beside package.py: tools/release.py names its own
+        config = put(self.tmp / "pins" / "release-config.json", json.dumps({"fastball_setup": self.SETUP}))
+        argv = ["--tree", str(self.tree), "--runtime", str(self.runtime), "--version", TAG, "--repo", REPO,
+                "--out", str(self.out), "--config", str(config)]
+        with mock.patch.object(package, "fetch", lambda *_args, **_kw: self.embed), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(package.main(argv), 0)
+        self.assertEqual(json.loads((self.out / "index.json").read_text(encoding="utf-8"))["fastball_setup"],
+                         self.SETUP)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(package.main(argv[:-1] + [str(self.tmp / "none.json")]), 1)
+        self.assertIn("none.json", err.getvalue())
 
     def test_manager_zip_has_release_json_and_pth(self):
         self.run_package()

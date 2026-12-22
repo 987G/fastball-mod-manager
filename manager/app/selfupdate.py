@@ -23,6 +23,8 @@ UPDATER_PID = "updater.pid"          # in UPDATER_DIR: the updater's process id,
 PART = ".update-new.part"
 MANAGER_ZIP = "ShowModManager-{tag}.zip"
 UNDO_FAILED = "The last update could not be undone by itself"
+STILL_UPDATING = ("The manager's update is still being put in place; wait a minute, then close the manager and "
+                  "start it again.")
 NO_CHECKED_ZIP = "This release has no checked manager download; use OPEN DOWNLOAD PAGE to update by hand."
 
 
@@ -30,6 +32,8 @@ def can_update(settings: Settings, manager: Path | None = None) -> str | None:
     """Why this manager cannot update itself, or None when it can."""
     manager = Path(manager or config.MANAGER)
     if (Path(settings.state) / updater.JOURNAL).exists():   # a roll back still needs .update-new: never replace it
+        if _updater_running(Path(settings.state)):
+            return STILL_UPDATING
         return f"{UNDO_FAILED}; your old files are in {manager / updater.OLD}."
     try:
         info = releases.release_info(manager)
@@ -43,9 +47,10 @@ def can_update(settings: Settings, manager: Path | None = None) -> str | None:
     return None
 
 
-def download(settings: Settings, newer: dict, log, manager: Path | None = None) -> str:
+def download(settings: Settings, newer: dict, log, manager: Path | None = None, progress=None) -> str:
     """Download and unpack release `newer["release"]` of the manager next to it; the status line when done.
-    ReleaseError (nothing kept) on any failure."""
+    ReleaseError (nothing kept) on any failure. progress(text, done, total) follows it, in bytes; what it raises
+    ends it, with nothing kept."""
     manager = Path(manager or config.MANAGER)
     why = can_update(settings, manager)
     if why:
@@ -57,7 +62,7 @@ def download(settings: Settings, newer: dict, log, manager: Path | None = None) 
     target = dict(info, tag=tag)
     src = releases.GITHUB.format(repo=info["repo"], tag=tag)
     log(f"Getting the list of release {tag} ...")
-    index = releases.fetch_index(dataclasses.replace(settings, release_source=""), target)
+    index = releases.fetch_index(dataclasses.replace(settings, release_source=""), target, setup=False)
     if index["release"] != tag:
         raise releases.ReleaseError(f"The list of release {tag} names release {index['release']}; try again later.")
     name = MANAGER_ZIP.format(tag=tag)
@@ -73,8 +78,11 @@ def download(settings: Settings, newer: dict, log, manager: Path | None = None) 
     work.mkdir(parents=True)
     try:
         zip_path = work / name
-        releases._fetch(src, name, zip_path, entry["sha256"], entry["size"], log)
+        tell = progress or (lambda *_args: None)
+        releases._fetch(src, name, zip_path, entry["sha256"], entry["size"], log,
+                        lambda done, total: tell(f"Downloading release {tag} of the manager", done, total))
         log(f"Unpacking {name} ...")
+        tell(f"Unpacking release {tag} of the manager", None, None)
         releases._unpack(zip_path, part, name)
         try:
             updater.check_new(part)
@@ -146,21 +154,28 @@ def _is_updater(pid: int, folder: Path) -> bool:
     return os.path.normcase(os.path.abspath(path)) in wanted
 
 
+def _updater_running(state: Path) -> int:
+    """The process id of an updater that is still at work, or 0."""
+    folder = state / UPDATER_DIR
+    try:
+        pid = int((folder / UPDATER_PID).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+    return pid if pid and updater.alive(pid) and _is_updater(pid, folder) else 0
+
+
 def recover(settings: Settings, log, manager: Path | None = None) -> str | None:
     """At start: put back an update that was cut short, tidy what an update left, and return what the last
-    update said (once), or None. Nothing is touched while the updater still runs. When the roll back cannot
+    update said (once), or None. Nothing is touched while the updater still runs (STILL_UPDATING when it is moving
+    files). When the roll back cannot
     finish (or its record cannot be read), .update-old and .update-new are kept, as the only copies of those
     files, and the answer says where the old ones are."""
     manager = Path(manager or config.MANAGER)
     state = Path(settings.state)
-    pid_file = state / UPDATER_DIR / UPDATER_PID
-    try:
-        pid = int(pid_file.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pid = 0
-    if pid and updater.alive(pid) and _is_updater(pid, state / UPDATER_DIR):
+    pid = _updater_running(state)
+    if pid:
         log(f"The updater (PID {pid}) is still running; its files are left for the next start.")
-        return None
+        return STILL_UPDATING if (state / updater.JOURNAL).exists() else None
     try:
         updater.roll_back(state, log)
     except OSError as err:

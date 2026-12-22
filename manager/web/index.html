@@ -42,6 +42,35 @@
   <section class="screen" id="screen-home">
     <!-- the game's state (state.game_card): its files, Fastball, play time, the exe Play starts -->
     <section class="game-card" id="game-card" aria-label="Your game" hidden></section>
+    <!-- UPDATE EVERYTHING (state.update_all): the offer, the running update with its bar (progress.js), or its failure -->
+    <section class="update-box" id="update-box" aria-label="Update everything" tabindex="-1" hidden>
+      <div class="update-main" id="update-main">
+        <p class="update-text" id="update-text"></p>
+        <p class="update-warn" id="update-warn"></p>
+        <p class="update-note" id="update-note"></p>
+      </div>
+      <div class="update-actions">
+        <button class="btn mint small" type="button" id="update-go" data-key="update-go">UPDATE EVERYTHING</button>
+        <button class="btn ghost small" type="button" id="update-stop" data-key="update-stop">STOP UPDATING</button>
+        <button class="btn ghost small" type="button" id="update-open" data-key="update-open"
+          title="Opens the release's page in your browser.">OPEN DOWNLOAD PAGE</button>
+      </div>
+    </section>
+    <!-- OFFLINE EXTRAS (state.extras): a change that runs, with its bar, or why the last one failed; the choices are in
+         SETTINGS -->
+    <section class="update-box" id="extras-box" aria-label="Offline extras" tabindex="-1" hidden>
+      <div class="update-main">
+        <p class="update-text" id="extras-home-text"></p>
+        <p class="update-warn" id="extras-home-warn"></p>
+        <p class="update-note" id="extras-home-note"></p>
+      </div>
+      <div class="update-actions">
+        <button class="btn ghost small" type="button" id="extras-home-stop" data-key="extras-home-stop"
+          title="Stops the change; what is downloaded is kept.">STOP</button>
+        <button class="btn ghost small" type="button" id="extras-open" data-key="extras-open"
+          title="Shows OFFLINE EXTRAS in SETTINGS, where you can try again.">OPEN OFFLINE EXTRAS</button>
+      </div>
+    </section>
     <div class="home-grid">
       <section class="panel mod-panel" aria-labelledby="mods-title">
         <div class="panel-head">
@@ -153,9 +182,8 @@
             of them was meant for players, and some may do nothing. Ticked ones go into the game at your next Play.</p>
           <div id="startup-list"></div>
         </div>
-        <p class="panel-note" id="equipment-note">Unlock All Equipment: Fastball's setup already gives you every Road
-          to the Show equipment item (its "Road to the Show equipment offline" option, or ADD in its launcher window),
-          so there is no code mod for it.</p>
+        <p class="panel-note" id="equipment-note">Unlock All Equipment is not a code mod: it is in SETTINGS, under OFFLINE
+          EXTRAS, where you choose whether every Road to the Show equipment item is yours.</p>
       </aside>
     </div>
   </section>
@@ -209,6 +237,26 @@
           <button class="btn mint" type="submit" id="save">SAVE</button>
         </div>
       </form>
+      <!-- the equipment and Diamond Dynasty offline, which Fastball's setup adds (state.extras); app.js adds the choices -->
+      <form class="set-box" id="extras-form" autocomplete="off" aria-labelledby="extras-title" tabindex="-1">
+        <h3 class="card-title" id="extras-title">OFFLINE EXTRAS</h3>
+        <p class="panel-note">CHANGE puts your choice into the game at once, not at the next PLAY. Close the game before you
+          press it.</p>
+        <div id="extras-rows"></div>
+        <p class="update-warn" id="extras-warn" hidden></p>
+        <!-- a change that runs, as in HOME's box -->
+        <div class="extras-run" id="extras-run" hidden>
+          <div class="update-main"><p class="update-note" id="extras-note" hidden></p></div>
+          <div class="update-actions">
+            <button class="btn ghost small" type="button" id="extras-stop"
+              title="Stops the change; what is downloaded is kept.">STOP</button>
+          </div>
+        </div>
+        <div class="form-foot" id="extras-foot">
+          <div class="form-msg" id="extras-msg" role="status"></div>
+          <button class="btn mint" type="submit" id="extras-change" disabled>CHANGE</button>
+        </div>
+      </form>
       <!-- the game's own display settings, written into its mlb.cfg and the build's -->
       <form class="set-box" id="display-form" autocomplete="off">
         <h3 class="card-title">GAME DISPLAY</h3>
@@ -235,6 +283,7 @@
             title="Opens a new problem report on GitHub in your browser; nothing is sent until you send it.">REPORT A PROBLEM</button>
           <button class="btn mint" type="button" id="settings-update" hidden>UPDATE THE MANAGER</button>
         </div>
+        <p class="update-warn" id="settings-update-warn" hidden></p>
       </section>
       </div>
       <aside class="side-panel">
@@ -278,6 +327,9 @@
   </div>
 </div>
 <script src="codeview.js"></script>
+<script src="progress.js"></script>
+<script src="updateview.js"></script>
+<script src="extrasview.js"></script>
 <script src="app.js"></script>
 <script src="rosters.js"></script>
 <script src="smoke.js"></script>

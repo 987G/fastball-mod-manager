@@ -2009,6 +2009,14 @@ class CfgMergeTests(unittest.TestCase):
         self._stage(game=game, own=b"MLB_DLSS=dlss\n")
         self.assertEqual(self.own_cfg.read_bytes(), b"MLB_DLSS=dlss\n; first\n  # second\nMLB_NEW=7\n")
 
+    def test_a_zero_is_not_copied_for_what_is_off_without_a_line(self):
+        """It would outlive a later 1 in the install's file, which Fastball's own window writes."""
+        self._stage(game=b"# note\nMLB_OFFLINE_PACKAGES=0\nDIAMOND_DYNASTY = 0\nMLB_NEW=0\n", own=b"MLB_DLSS=dlss\n")
+        self.assertEqual(self.own_cfg.read_bytes(), b"MLB_DLSS=dlss\nMLB_NEW=0\n")
+        self._stage(game=b"MLB_OFFLINE_PACKAGES=1\nMLB_DIAMOND_DYNASTY=1\n", own=None)
+        self.assertEqual(self.own_cfg.read_bytes(),
+                         b"MLB_DLSS=dlss\nMLB_NEW=0\nMLB_OFFLINE_PACKAGES=1\nMLB_DIAMOND_DYNASTY=1\n")
+
     def test_existing_key_with_another_value_is_kept(self):
         self._stage()
         text = self.own_cfg.read_bytes()

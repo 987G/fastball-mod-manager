@@ -28,10 +28,14 @@ class Session:
         self.log: list[str] = []
         self.log_file: Path | None = None
         self.servers: list[subprocess.Popen] = []  # mod servers of the current Play
+        self.progress = None  # the bar of a job that has one (progress.Progress); gone when it ends
+        self.warning = ""  # what the current Play could not do before it started the game, for its status lines
 
     def set(self, status: str, message: str = "") -> None:
         with self._lock:
             self.status, self.message = status, message
+            if status not in BUSY:
+                self.progress = None
         self.add(f"[{status}] {message}" if message else f"[{status}]")
 
     def add(self, line: str) -> None:
@@ -57,7 +61,8 @@ class Session:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"status": self.status, "message": self.message, "log": list(self.log)}
+            return {"status": self.status, "message": self.message, "log": list(self.log),
+                    "progress": self.progress.snapshot() if self.progress is not None else None}
 
 
 class PlayStopped(Exception):
@@ -304,6 +309,11 @@ def launch_env(selected: set[str], all_mods: list, settings: Settings, profile) 
     return env
 
 
+def with_warning(text: str, session: Session) -> str:
+    """A status line of Play with the session's warning after it, when there is one."""
+    return f"{text} {session.warning}".rstrip()
+
+
 def _game_argv(exe: Path) -> list[str]:
     return [str(exe)]
 
@@ -386,7 +396,7 @@ def _run_game(exe: Path, env: dict, settings: Settings, session: Session) -> int
                                     creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError as err:
             raise _Stop(f"Cannot launch {exe}: {err}") from err
-        session.set("running", f"The game is running (PID {game.pid}).")
+        session.set("running", with_warning(f"The game is running (PID {game.pid}).", session))
         return game.wait()
 
 
@@ -450,6 +460,10 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
     if problem:
         raise _Stop(problem[0])   # before any game file changes
     _code_clash(selected, settings)
+    from . import extras   # here: extras uses this module
+    if extras.unlocks_at_play(settings):   # the first time it can take some minutes
+        session.set("applying", "Unlocking the Road to the Show equipment ...")
+    session.warning = extras.unlock_again(settings, session.add)   # before the mods' files go on top of its files
     all_mods, profile = _apply_files(selected, settings, session, on_applied)
     selected, settings, _ = code_ready(selected, all_mods, settings)
 
@@ -461,6 +475,7 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
             builder.build(branches, settings, session.add, optional=optional)
         builder.stage_runtime(settings, session.add)
 
+    session.warning = f"{session.warning} {extras.tell_server(settings, exe, profile, session.add)}".strip()
     env = launch_env(selected, all_mods, settings, profile)
     _write_music_lookup(selected, all_mods, settings, session)
     cfg = _write_codemods_cfg(selected, all_mods, settings, session, exe, env)
@@ -529,7 +544,7 @@ def play(selected: set[str], settings: Settings, session: Session,
     Developer while Developer tools is off) counts as off, whatever the selection says."""
     session.log_file = Path(settings.state) / "logs" / "manager.log"
     servers: list[subprocess.Popen] = []
-    session.servers = servers
+    session.servers, session.warning = servers, ""
     error = None
     try:
         _play(set(selected) - mods.hidden_ids(settings), settings, session, servers, on_applied)
@@ -551,7 +566,7 @@ def play(selected: set[str], settings: Settings, session: Session,
             session.add(line)
         session.set("error", lines[0])
     else:
-        session.set("idle", "The game has exited.")
+        session.set("idle", with_warning("The game has exited.", session))
 
 
 def shutdown(session: Session) -> None:

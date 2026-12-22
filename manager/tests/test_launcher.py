@@ -287,6 +287,17 @@ class PlayTests(unittest.TestCase):
     def _launched(self):
         return [c for c in self.calls if isinstance(c, tuple) and c[0] == "launch"]
 
+    def test_play_gives_the_card_server_the_settings_of_the_game_it_starts(self):
+        out = Path(self.settings.build_out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "mlb.cfg").write_text("MLB_DIAMOND_DYNASTY=1\nMLB_DD_MAX_STUBS=1\n", encoding="utf-8")
+        launcher._play({"pitch-types"}, self.settings, self.session, [])
+        self.assertEqual(self._launched()[0][1].parent, out)
+        text = (self.game / "mlb.cfg").read_text(encoding="utf-8")
+        self.assertIn("MLB_DIAMOND_DYNASTY=1", text)
+        self.assertIn("MLB_DD_MAX_STUBS=1", text)
+        self.assertEqual(self.session.warning, "")
+
     def _face(self):
         self.bundle.name = "RTTS Equipment & Packages"
         return mods.Mod(

@@ -7,6 +7,8 @@ const BUSY = new Set(["applying", "building", "starting", "running", "downloadin
 const SCREENS = ["home", "mods", "code", "builds", "settings"];
 let state = null;          // last GET /api/state
 let pollTimer = null;
+let closing = false;       // the UPDATING screen is up: the manager is going away, so nothing polls it any more
+let reloadWhenBack = false;   // the manager went away during its own update: the next one brings its own page
 let screen = "home";
 
 const $ = (id) => document.getElementById(id);
@@ -112,10 +114,14 @@ const gamesText = (games) => games.map((g) => `PID ${g.pid}${g.exe ? ` (${g.exe}
 async function poll() {
   clearTimeout(pollTimer);
   const res = await api("/api/state");
+  if (closing) return;
   if (res.ok) {
+    if (reloadWhenBack) { location.reload(); return; }
     state = res.data;
+    if (state.update_all && state.update_all.restarting) { showUpdating(); return; }
     render();
   } else {
+    if (res.status === 0 && updatingManager()) reloadWhenBack = true;
     showStateError(res.status === 0 ? "The manager is not answering."
       : res.data.error || `Manager error ${res.status}`);
   }
@@ -139,6 +145,7 @@ function showStateError(text) {
 function render() {
   watchSession();
   renderHome();
+  renderExtras();
   renderPlay();
   renderStatus();
   if (screen === "mods") renderLibrary();
@@ -171,9 +178,9 @@ function route() {
 function focusables() {
   const root = $("screen-" + screen);
   // the mod list is one stop (its focused row); Up/Down inside it are handled by rowKey
-  const sel = "button:not(:disabled):not([tabindex='-1']), a.pill, input, pre.log, .mod-row[tabindex='0']";
+  const sel = "button:not(:disabled):not([tabindex='-1']), a.pill, input:not(:disabled), pre.log, .mod-row[tabindex='0']";
   return [...document.querySelectorAll("#nav .pill"), ...root.querySelectorAll(sel),
-    ...document.querySelectorAll(".actionbar button:not(:disabled)")]
+    ...document.querySelectorAll(".actionbar .status-text[tabindex], .actionbar button:not(:disabled)")]
     .filter((el) => el.offsetParent !== null);
 }
 
@@ -213,7 +220,7 @@ document.addEventListener("keydown", (ev) => {
   }
   if (typing || ev.altKey || ev.ctrlKey || ev.metaKey) return;
   const dir = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" }[ev.key];
-  if (dir && !(ev.target.matches("pre.log") && (dir === "up" || dir === "down"))) {
+  if (dir && !(ev.target.matches("pre.log, .status-text") && (dir === "up" || dir === "down"))) {
     ev.preventDefault();
     moveFocus(dir);
   }
@@ -669,9 +676,26 @@ function detailFor(mod) {
 
 let lastListKey = "", lastDetailKey = "";
 let homePicking = null;    // whether Home showed the picker at the last render
-/** The line above the mod list when GitHub has a newer release (state.newer_release; drawn as text). */
+/** Every place an update shows: UPDATE EVERYTHING's box, SETTINGS' button and the line above the mod list. */
 function renderNewer() {
+  const at = document.activeElement;
+  drawNewer();
+  keepFocus(at);
+}
+/** `at` had the focus. When it is an update button that was just disabled or went away, HOME's box takes the focus (not
+ *  STOP, which a second Enter would press); without the box, the screen's own entry in the top row does. */
+function keepFocus(at) {
+  if (!at || !at.closest("#update-box, #newer, #settings-update")) return;
+  if (!at.disabled && !at.closest("[hidden]")) return;
+  const box = $("update-box");
+  if (box.contains(at) && !box.hidden) box.focus();
+  else document.querySelector("#nav .pill.active").focus();
+}
+/** The line above the mod list when GitHub has a newer release (state.newer_release; drawn as text). */
+function drawNewer() {
   const n = state.newer_release, u = state.update || {};
+  renderUpdateAll();
+  if (state.update_all) { $("newer").hidden = true; return; }   // UPDATE EVERYTHING has the manager's update in it
   const ready = u.ready || null;
   $("newer").hidden = !n && !ready;
   const canUpdate = !!n && !u.cannot && !ready;
@@ -688,10 +712,8 @@ function renderNewer() {
     return;
   }
   if (!n) return;
-  // Fastball as players know it ("0.3.0", not the build "0.3.0+1a2b3c4"); the server compared the full strings
-  const fastball = String(n.fastball).split("+")[0];
-  const text = `Release ${n.release} is out` + (n.fastball_changed ? ` and needs Fastball ${fastball}.` : ".");
-  $("newer-text").textContent = text;
+  const fastball = UpdateView.version(n.fastball);   // the server compared the full strings
+  $("newer-text").textContent = `Release ${n.release} is out` + (n.fastball_changed ? ` and needs Fastball ${fastball}.` : ".");
   $("newer-text").title = u.cannot || "A newer release of the manager: UPDATE THE MANAGER downloads it and puts it in place.";
 }
 $("newer-open").addEventListener("click", () => openFolder("release-page"));
@@ -711,16 +733,86 @@ async function updateManager() {
 async function restartToUpdate() {
   const res = await api("/api/update/apply", {});
   if (!res.ok) { toast(res.data.error || "Cannot update the manager now.", true); return; }
+  showUpdating();
+}
+/** The manager is closing to put its new release in place: say so over the whole page, then close the window. */
+function showUpdating() {
+  closing = true;
   clearTimeout(pollTimer);
   stopLog();
   $("gone-title").textContent = "UPDATING";
-  $("gone-text").textContent = "The manager is closing to put the new release in place; it opens again in a moment.";
+  $("gone-text").textContent = "The manager is closing to put the new release in place; it opens again in a moment. "
+    + "If it does not open within a few minutes, start it yourself.";
   $("gone").hidden = false;
   setTimeout(() => window.close(), 1500);
 }
 $("newer-update").addEventListener("click", updateManager);
 $("newer-restart").addEventListener("click", restartToUpdate);
-$("settings-update").addEventListener("click", () => ((state.update || {}).ready ? restartToUpdate() : updateManager()));
+$("settings-update").addEventListener("click", () => (state.update_all ? updateEverything()
+  : (state.update || {}).ready ? restartToUpdate() : updateManager()));
+
+/** UPDATE EVERYTHING: HOME's box under the game card, and the same button in SETTINGS (state.update_all). */
+const updateJob = JobProgress.make("Updating everything");
+$("update-text").after(updateJob.el);
+const updateRunning = () => !!(state && state.update_all && state.update_all.running);
+/** The running update is at the manager's own step. */
+function updatingManager() {
+  const p = updateRunning() && state.session.progress;
+  return !!p && state.update_all.steps[p.step - 1] === "manager";
+}
+function renderUpdateAll() {
+  const u = state.update_all;
+  $("update-box").hidden = !u || !!(state.extras && state.extras.running);   // only the job that runs shows
+  $("settings-update-warn").hidden = true;
+  if (!u) return;
+  const said = UpdateView.line(u, state.newer_release, state.session);
+  const go = u.resume ? "GO ON UPDATING" : "UPDATE EVERYTHING";
+  updateJob.el.hidden = !u.running;
+  if (u.running) updateJob.update(state.session.progress);
+  const put = (id, text) => { $(id).hidden = !text; if ($(id).textContent !== text) $(id).textContent = text; };
+  put("update-text", u.running ? "" : said.text);
+  put("update-warn", u.running ? "" : said.warn);
+  put("update-note", u.running && u.stopping ? "Stopping as soon as this can be left; the steps that are finished are kept." : "");
+  for (const id of ["update-go", "settings-update"]) {
+    $(id).textContent = go;
+    $(id).disabled = isBusy();
+  }
+  $("update-go").hidden = u.running;
+  $("settings-update").hidden = false;
+  put("settings-update-warn", u.running ? "" : said.warn);
+  $("update-stop").hidden = !u.running && !u.resume;
+  $("update-stop").disabled = u.stopping;
+  $("update-stop").textContent = u.stopping ? "STOPPING …" : "STOP UPDATING";
+  $("update-stop").title = u.running ? "Stops the update; the steps that are finished are kept."
+    : "Forgets this update; the steps that are finished are kept.";
+  $("update-open").hidden = u.running || !state.newer_release;
+}
+
+/** Ask with what will be done, then begin; GO ON UPDATING goes on without asking again. */
+async function updateEverything() {
+  if (state.update_all.cannot) await poll();   // it may be put right by now
+  const u = state.update_all;
+  if (closing || !u) return;
+  if (u.cannot) { toast(u.cannot, true); return; }
+  if (!u.resume) {
+    const q = UpdateView.question(u.steps, state.newer_release);
+    const ok = await confirmDialog([h("p", { class: "modal-text" }, q.intro),
+      h("ol", { class: "modal-text update-steps" }, q.steps.map(([what, how]) => h("li", {}, h("b", {}, what + "."), " " + how))),
+      h("p", { class: "modal-text" }, q.outro)], "UPDATE EVERYTHING");
+    if (!ok) return;
+  }
+  const res = await api("/api/update/all", {});
+  if (!res.ok) toast(res.data.error || "Cannot update everything now.", true);
+  poll();
+}
+async function stopUpdating() {
+  const res = await api("/api/update/all/stop", {});
+  if (!res.ok) toast(res.data.error || "Cannot stop the update now.", true);
+  poll();
+}
+$("update-go").addEventListener("click", updateEverything);
+$("update-stop").addEventListener("click", stopUpdating);
+$("update-open").addEventListener("click", () => openFolder("release-page"));
 
 /** The line above the mod list when the Game folder holds no game (state.game_problem), or a game the mods' code
  *  isn't made for (state.code_problem: another update, a processor without AVX2); drawn as text. */
@@ -868,6 +960,7 @@ const pick = {
 let statusNote = null;  // a refusal or a failed list: shown in the status line while the picker is open, until
                         // the next action, a Play, download or removal starting or ending, or a settings save
 let lastSession = null; // the session status at the last render, to see a download or removal end
+let lastUpdating = false;   // UPDATE EVERYTHING was running at the last render
 
 const isPlayer = () => !!state && state.mode === "player";
 const pickerShown = () => !!state && (pick.open || (isPlayer() && !(state.mods || []).length));
@@ -897,9 +990,11 @@ async function loadCatalog() {
 function watchSession() {
   const now = state.session.status, was = lastSession;
   lastSession = now;
+  const updated = lastUpdating && !updateRunning();   // its last step is often a build, with newer mods before it
+  lastUpdating = updateRunning();
   if (was === null || now === was) return;
   statusNote = null;   // what a refusal or a failed list said may no longer hold
-  if ((was === "downloading" || was === "removing") && pickerShown()) loadCatalog();
+  if ((updated || was === "downloading" || was === "removing") && pickerShown()) loadCatalog();
 }
 
 function setPickFocus(id, moveDom) {
@@ -1302,6 +1397,8 @@ function renderPlay() {
     disabled = true;
     text = { applying: "APPLYING", building: "BUILDING", starting: "STARTING", running: "IN GAME",
       downloading: "DOWNLOADING", removing: "REMOVING" }[status];
+    if (updateRunning()) text = "UPDATING";
+    else if (extrasRunning()) text = "CHANGING";
   } else if (state.play_block) {
     disabled = true;
     why = state.play_block;
@@ -1326,10 +1423,28 @@ function renderPlay() {
   reason.title = why;
 }
 
-/** The session as one status line: {text, kind: ""|"busy"|"error", progress: 0..1|null}. */
+/** The session as one status line: {text, kind: ""|"busy"|"error", progress: 0..1|null, title, wrap}. `wrap`: a text
+ *  that takes the lines it needs (what a job ended with, UPDATE EVERYTHING and OFFLINE EXTRAS). */
 function statusInfo() {
   const s = state.session;
+  if (updateRunning() || extrasRunning()) {   // the box on this screen has the rest of it
+    const v = JobProgress.view(s.progress, updateRunning() ? "Updating everything" : EXTRAS_JOB);
+    const box = screen === "home" || (screen === "settings" && extrasRunning());
+    return { text: v.title + (v.count && !box ? " · " + v.count : ""), kind: "busy",
+      progress: box ? null : v.part, title: v.text, wrap: true };
+  }
+  if (state.extras && state.extras.failed && !(statusNote && pickerShown())) {
+    const box = screen === "home" || screen === "settings";
+    return { text: "The change of the offline extras is not finished" + (box ? "." : "; HOME says why."), kind: "error",
+      progress: null, title: state.extras.failed, wrap: true };
+  }
+  const failed = state.update_all && state.update_all.resume ? UpdateView.unfinished(s) : "";
+  if (failed && !(statusNote && pickerShown())) {
+    return { text: "The update is not finished" + (screen === "home" ? "." : "; HOME says why."), kind: "error", progress: null,
+      title: failed, wrap: true };
+  }
   let text = s.message || "", kind = "", progress = null, title = null;
+  const wrap = !!text && !BUSY.has(s.status);
   if (s.status === "building") {
     const line = s.last_line || "";
     const m = /\[(\d+)\/(\d+)\]/.exec(line);
@@ -1354,24 +1469,34 @@ function statusInfo() {
       : "Ready — no mods: plays the normal game";
     if (on.length) title = "Plays with " + on.join(", ");
   }
-  if (!kind && statusNote && pickerShown()) return { text: statusNote, kind: "error", progress: null, title: null };
+  if (!kind && statusNote && pickerShown()) return { text: statusNote, kind: "error", progress: null, title: null, wrap: true };
   if (!kind && leftOut().length) {
     text += " · Left out of the build: " + leftOut().map(([b, v]) => (leftOutMods(v).length
       ? leftOutMods(v).map(modNameOf).join(", ") : b)).join(", ");
   }
-  return { text, kind, progress, title };
+  return { text, kind, progress, title, wrap };
 }
 
 function renderStatus() {
-  const { text, kind, progress, title } = statusInfo();
+  const { text, kind, progress, title, wrap } = statusInfo();
   setStatus(text, kind, $("status"), title);
+  $("status").classList.toggle("wrap", !!wrap);
+  const line = $("status").querySelector(".status-text");   // one too long for its room scrolls, with the keys too
+  if (wrap && line.scrollHeight > line.clientHeight) line.tabIndex = 0;
+  else line.removeAttribute("tabindex");
   $("progress").hidden = progress === null;
   if (progress !== null) $("progress").firstElementChild.style.width = (progress * 100).toFixed(1) + "%";
 }
 
 function setStatus(text, kind, el = $("status"), title = null) {
   el.className = "status" + (kind ? " " + kind : "");
-  el.replaceChildren(h("span", { class: "dot" }), h("span", { class: "status-text", title: title || text }, text));
+  let line = el.querySelector(".status-text");   // kept from poll to poll, with its focus and how far it is scrolled
+  if (!line || !el.querySelector(".dot")) {
+    line = h("span", { class: "status-text" });
+    el.replaceChildren(h("span", { class: "dot" }), line);
+  }
+  if (line.textContent !== text) line.textContent = text;
+  line.title = title || text;
 }
 
 $("play").addEventListener("click", async () => {
@@ -1542,6 +1667,11 @@ async function loadSettings() {
     fieldFor("f-", key, label, kind, hint, options, loadedSettings[key], DEV_FIELDS.has(key) && !devFieldShown(key))));
   setMsg("settings-msg", "", "");
   renderSettingsSide();
+  if (showExtras) {   // the fields above it are there now, so it stays where it is
+    showExtras = false;
+    $("extras-form").scrollIntoView({ block: "start" });
+    $("extras-form").focus({ preventScroll: true });
+  }
   loadDisplay();
 }
 
@@ -1576,6 +1706,103 @@ function fieldValue(prefix, key, kind) {
   if (kind === "optional") return input.value.trim() === "" ? null : input.value.trim();
   return input.value.trim();
 }
+
+// ---- SETTINGS > OFFLINE EXTRAS (state.extras, app/extras.py), and its box on HOME ----------------------------
+const EXTRAS_JOB = "Changing the offline extras";
+const EXTRAS_ROWS = [["equipment", "Road to the Show equipment"], ["diamond_dynasty", "Diamond Dynasty offline"]];
+let extrasDraft = null;   // the choice that is not applied yet (ExtrasView.pick); null: what the game has is shown
+let showExtras = false;   // HOME's OPEN OFFLINE EXTRAS was pressed: SETTINGS scrolls to it
+const extrasJobs = [JobProgress.make(EXTRAS_JOB), JobProgress.make(EXTRAS_JOB)];   // on HOME, and in SETTINGS
+$("extras-home-text").after(extrasJobs[0].el);
+$("extras-note").before(extrasJobs[1].el);
+const extrasRunning = () => !!(state && state.extras && state.extras.running);
+$("extras-rows").replaceChildren(...EXTRAS_ROWS.map(([part, title]) => h("fieldset", { class: "choices" },
+  h("legend", {}, title), h("div", { class: "choice-row" }, ExtrasView.CHOICES[part].map(([value, name, says]) => {
+    const id = `x-${part}-${value}`;
+    return h("label", { class: "choice", for: id },
+      h("input", { type: "radio", name: "x-" + part, id, value: String(value), disabled: true, "aria-labelledby": id + "-name",
+        "aria-describedby": id + "-hint", onchange: () => chooseExtra(part, value) }),
+      h("span", { class: "choice-name", id: id + "-name" }, name),
+      h("span", { class: "field-hint", id: id + "-hint" }, says));
+  })))));
+
+function chooseExtra(part, value) {
+  if (!state || !state.extras) return;
+  extrasDraft = ExtrasView.pick(extrasDraft || ExtrasView.present(state.extras), part, value);
+  renderExtras();
+}
+
+function renderExtras() {
+  const at = document.activeElement;
+  drawExtras();
+  keepExtrasFocus(at);
+}
+/** `at` had the focus. When it was just disabled or went away, its box takes the focus (never STOP, which a second
+ *  Enter would press); without the box, the screen's own entry in the top row does. */
+function keepExtrasFocus(at) {
+  const box = at && at.closest("#extras-box, #extras-form");
+  if (!box || (!at.disabled && !at.closest("[hidden]"))) return;
+  if (box.hidden) document.querySelector("#nav .pill.active").focus(); else box.focus();
+}
+
+function drawExtras() {
+  const e = state.extras;
+  if (!e) return;
+  const running = e.running, status = state.session.status;
+  if (extrasDraft && !running && !ExtrasView.differs(e, extrasDraft)) extrasDraft = null;   // the game has it now
+  const want = extrasDraft || ExtrasView.present(e);
+  const put = (id, text) => { $(id).hidden = !text; if ($(id).textContent !== text) $(id).textContent = text; };
+  for (const [part, list] of Object.entries(ExtrasView.CHOICES)) {
+    for (const [value, , says] of list) {
+      const id = `x-${part}-${value}`, not = part === "equipment" && value === "game" && want.diamond_dynasty;
+      const hint = $(id + "-hint"), text = not ? ExtrasView.NOT_GAME : says;
+      if ($(id).checked !== (want[part] === value)) $(id).checked = want[part] === value;
+      $(id).disabled = running || !!e.cannot || not;
+      if (hint.textContent !== text) hint.textContent = text;
+    }
+  }
+  const stopping = running && e.stopping ? "Stopping as soon as this can be left; what is downloaded is kept." : "";
+  const warn = running ? "" : ExtrasView.warn(e), note = running ? "" : ExtrasView.note(e, want, status);
+  extrasJobs[0].el.hidden = !running;   // in SETTINGS it is in #extras-run
+  if (running) for (const job of extrasJobs) job.update(state.session.progress);
+  put("extras-warn", warn);
+  put("extras-note", stopping);
+  if ($("extras-msg").textContent !== note) $("extras-msg").textContent = note;
+  $("extras-run").hidden = !running;
+  $("extras-foot").hidden = running;
+  $("extras-change").disabled = running || isBusy() || !!e.cannot || !ExtrasView.differs(e, want);
+  // HOME: a change that runs or failed; while UPDATE EVERYTHING runs, only that
+  $("extras-box").hidden = !running && !(e.failed && !(state.update_all && state.update_all.running));
+  put("extras-home-text", running ? "" : "The change of the offline extras is not finished.");
+  put("extras-home-warn", warn);
+  put("extras-home-note", stopping);
+  $("extras-open").hidden = running;
+  $("extras-home-stop").hidden = !running;
+  for (const id of ["extras-stop", "extras-home-stop"]) {
+    $(id).disabled = !!e.stopping;
+    $(id).textContent = e.stopping ? "STOPPING …" : "STOP";
+  }
+}
+
+/** CHANGE: ask with what will happen, then begin; the poll shows how it goes. */
+async function changeExtras() {
+  const want = extrasDraft || ExtrasView.present(state.extras);
+  if (!ExtrasView.differs(state.extras, want)) return;
+  const lines = ExtrasView.question(state.extras, want).map((text) => h("p", { class: "modal-text" }, text));
+  if (!(await confirmDialog(lines, "CHANGE")) || closing) return;
+  const res = await api("/api/extras", { equipment: want.equipment, diamond_dynasty: want.diamond_dynasty });
+  if (!res.ok) toast(res.data.error || "Cannot change this now.", true);
+  poll();
+}
+async function stopExtras() {
+  const res = await api("/api/extras/stop", {});
+  if (!res.ok) toast(res.data.error || "Cannot stop the change now.", true);
+  poll();
+}
+$("extras-form").addEventListener("submit", (ev) => { ev.preventDefault(); changeExtras(); });
+$("extras-stop").addEventListener("click", stopExtras);
+$("extras-home-stop").addEventListener("click", stopExtras);
+$("extras-open").addEventListener("click", () => { showExtras = true; location.hash = "#settings"; });
 
 // ---- SETTINGS > GAME DISPLAY: the game's own display settings (its mlb.cfg and the build's) ----------------
 const DISPLAY_FIELDS = [
@@ -1709,10 +1936,11 @@ function dialog(title, body, buttons, onSubmit, onDismiss) {
   (box.querySelector("input, textarea") || box.querySelector(".btn.mint") || box.querySelector("button")).focus();
 }
 
-/** A yes/no question: resolves true on the action button, false on CANCEL or Escape. */
+/** A yes/no question (`text`: a sentence, or the elements to show): resolves true on the action button, false on CANCEL
+ *  or Escape. */
 function confirmDialog(text, label) {
   return new Promise((resolve) => {
-    dialog(label, [h("p", { class: "modal-text" }, text)], [
+    dialog(label, Array.isArray(text) ? text : [h("p", { class: "modal-text" }, text)], [
       { label, kind: "mint", onclick: (close) => { close(); resolve(true); } },
       { label: "CANCEL", onclick: (close) => { close(); resolve(false); } }],
     null, () => resolve(false));
@@ -2408,7 +2636,7 @@ $("mtsm-undo").addEventListener("click", () => askThenPost(
     : "Put back the game files Mod the Show Manager replaced? Close the game first.",
   "UNDO ITS CHANGES", "/api/mtsm/undo", "Cannot undo its changes now."));
 $("restore").addEventListener("click", () => askThenPost(
-  "Switch off every mod that changes game files and put every original file back? Your mods stay downloaded, so you can switch them on again later.",
+  "Switch off every mod that changes game files and put every original file back? Your mods stay downloaded, so you can switch them on again later. What you chose in SETTINGS > OFFLINE EXTRAS stays in the game.",
   "PUT THE GAME BACK TO HOW IT WAS", "/api/restore", "Cannot put the game back now."));
 
 // ---- start ---------------------------------------------------------------------------

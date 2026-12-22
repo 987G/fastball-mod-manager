@@ -18,7 +18,7 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-from . import builtin, config, launcher, releases, selfupdate, server
+from . import builtin, config, extras, launcher, releases, selfupdate, server
 
 EDGE = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
 SETTINGS = config.MANAGER / "state" / "settings.json"
@@ -296,6 +296,33 @@ def recover(app: server.App) -> None:
         app.session.set("error", str(err))
 
 
+def moved(settings: config.Settings) -> str:
+    """What to say of the All Equipment mod once it is put away; true at the time it is asked."""
+    if extras.unlocks_at_play(settings):
+        then = ", and the next PLAY unlocks all the equipment."
+    elif extras.state(settings)["equipment"] != "owned":
+        then = ", and your equipment stays as it is."
+    elif settings.keep_equipment_unlocked:
+        then = ", and all the equipment is unlocked."
+    else:
+        then = ". The mod was off, but the equipment is still unlocked; you can change that there."
+    return f"The All Equipment mod is now SETTINGS > OFFLINE EXTRAS{then}"
+
+
+def take_over(app: server.App) -> bool:
+    """Put the old All Equipment mod away for good (extras.take_over) and say so; whether it did. Never raises: the
+    manager starts."""
+    settings = app.settings
+    try:
+        if extras.take_over(settings, lambda line: note(settings, line), SETTINGS):
+            if app.session.status == "idle":
+                app.session.set("idle", moved(settings))
+            return True
+    except Exception as err:
+        note(settings, f"The All Equipment mod could not be put away ({type(err).__name__}: {err}).")
+    return False
+
+
 def main(serving: threading.Event | None = None) -> int:
     """Serve and show the manager; `serving` is set once the page is served."""
     settings = config.with_found_setup(config.load(SETTINGS), SETTINGS)
@@ -322,8 +349,12 @@ def main(serving: threading.Event | None = None) -> int:
     updated = selfupdate.recover(settings, lambda line: note(settings, line))
     recover(app)
     builtin.ensure(settings)  # Music+ and Developer come with the manager (off), once the swaps above are settled
+    taken = take_over(app)
     if updated and app.session.status == "idle":
-        app.session.set("error" if updated.startswith(selfupdate.UNDO_FAILED) else "idle", updated)
+        app.session.set("error" if updated.startswith(selfupdate.UNDO_FAILED) else "idle",
+                        f"{updated} {app.session.message}".rstrip())
+    # UPDATE EVERYTHING that was begun: by itself right after its manager step
+    app.go_on_updating(updated, lambda: moved(app.settings) if taken else "")
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     note(settings, f"Serving {url}")
     if serving is not None:

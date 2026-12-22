@@ -219,6 +219,19 @@ class SwapTests(UpdaterCase):
                                 self.manager)
         self.assertTrue((self.new / "app" / "__main__.py").is_file())   # what the roll back needs is kept
 
+    def test_an_update_that_is_still_being_put_in_place_is_called_that(self):
+        folder, settings = self.state / selfupdate.UPDATER_DIR, config.Settings(state=self.state)
+        folder.mkdir()
+        (folder / selfupdate.UPDATER_PID).write_text("4242", encoding="utf-8")
+        (self.state / updater.JOURNAL).write_text("{}", encoding="utf-8")
+        with mock.patch.object(updater, "alive", return_value=True), \
+                mock.patch.object(updater, "image", return_value=str(folder / "python" / "pythonw.exe")):
+            self.assertEqual(selfupdate.can_update(settings, self.manager), selfupdate.STILL_UPDATING)
+            self.assertEqual(selfupdate.recover(settings, lambda _t: None, self.manager), selfupdate.STILL_UPDATING)
+        self.assertTrue((self.state / updater.JOURNAL).exists())
+        with mock.patch.object(updater, "alive", return_value=False):
+            self.assertIn(selfupdate.UNDO_FAILED, selfupdate.can_update(settings, self.manager))
+
     def test_swap_refused_while_an_old_journal_is_there(self):
         (self.state / updater.JOURNAL).write_text("{}", encoding="utf-8")
         with self.assertRaises(updater.UpdateError):
@@ -291,6 +304,20 @@ class SelfUpdateTests(UpdaterCase):
         self.assertEqual(selfupdate.ready(self.settings, self.manager), "2026.12.1")
         self.assertEqual((self.manager / updater.NEW / "app" / "__main__.py").read_text(), "new")
         self.assertEqual(tree(self.manager)["app/__main__.py"], "old")   # nothing swapped yet
+
+    def test_download_reports_its_progress(self):
+        seen, size = [], len(self.zip)
+        selfupdate.download(self.settings, self.newer, lambda _t: None, self.manager, lambda *args: seen.append(args))
+        text = "Downloading release 2026.12.1 of the manager"
+        self.assertEqual(seen, [(text, 0, size), (text, size, size),
+                                ("Unpacking release 2026.12.1 of the manager", None, None)])
+
+    def test_an_unknown_kind_of_fastball_setup_does_not_stop_the_managers_own_update(self):
+        index = json.loads((self.assets / "index.json").read_text(encoding="utf-8"))
+        index["fastball_setup"] = {"kind": "something newer"}   # the new manager understands it
+        (self.assets / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        selfupdate.download(self.settings, self.newer, lambda _t: None, self.manager)
+        self.assertEqual(selfupdate.ready(self.settings, self.manager), "2026.12.1")
 
     def test_bad_sha_keeps_nothing(self):
         self.write_index(manager=True, sha="1" * 64)

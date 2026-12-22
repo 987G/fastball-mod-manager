@@ -39,10 +39,7 @@ from .music import helper, jobs, lookup, picks, songs, state
 LOG = logging.getLogger("music")
 PREFIX = "/api/music/"
 MAX_JSON = 1024 * 1024
-BUSY_WORDS = {"applying": "mod files are being installed", "building": "the game is being built",
-              "starting": "the game is starting", "running": "the game is running",
-              "downloading": "mods are being downloaded", "removing": "a mod is being removed"}
-BUILDING = {k: BUSY_WORDS[k] for k in ("applying", "building", "starting")}   # refuses every write
+BUILDING = ("applying", "building", "starting")   # refuses every write
 MODS_CHANGE = ("switch-on", "bring-back")      # these change the mods: refused in every launcher.BUSY status
 UNREADABLE = {"picks": "Music+ could not read your saved picks, so nothing was changed; try again.",
               "starts": "Music+ could not read your saved start points, so nothing was changed; try again.",
@@ -645,7 +642,7 @@ POST = {"sync": _sync, "find-starts": _find_starts, "pick": _pick, "playlist": _
 def _not_building(app, name: str):
     status = app.session.status
     if status in BUILDING or (name in MODS_CHANGE and status in launcher.BUSY):
-        raise MusicError(f"Cannot change Music+ while {BUSY_WORDS.get(status, status)}; wait for it to finish.",
+        raise MusicError(f"Cannot change Music+ while {app.doing(status)}; wait for it to finish.",
                          HTTPStatus.CONFLICT)
 
 

@@ -35,9 +35,13 @@ SELECTION = "selection.json"    # in state: the mods switched on (server.App.sel
 RUNTIME_MARK = ".release.json"  # in runtime_dir: {"release", "sha256"} of the runtime zip it came from
 INCOMING, OUTGOING = ".incoming", ".outgoing"  # in the mods folder, during a swap only
 DOWNLOADS = "download-"         # temp folders in state
+RETIRED = mods.RETIRED          # never offered, downloaded or updated, also not from an old release that still has them
+RETIRED_TEXT = "That mod is part of the manager now: see {}."
 GITHUB = "https://github.com/{repo}/releases/download/{tag}/"
 LATEST = "https://github.com/{repo}/releases/latest/download/" + INDEX  # redirects to the newest
 PAGE = "https://github.com/{repo}/releases/tag/{tag}"
+FASTBALL_REPO = "sam110411/fastball"
+FASTBALL_FILE = "Fastball-{version}-windows.zip"   # Fastball's setup, in its release v<version>
 USER_AGENT = "ShowModManager"
 TIMEOUT = 60                    # seconds without data before a download fails
 LATEST_TIMEOUT = 10             # the check for a newer release: short, it only shows a line
@@ -49,6 +53,7 @@ _REPO = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
 _TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")  # no dots: never "..", ".new" or a staging name
 _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.zip\Z")  # a plain name: safe in a URL and a path
+_SETUP_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")  # it names a file and a folder: numbers and dots only
 _NOT_ON_WINDOWS = set('<>"|?*')
 _DEVICES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)),
             *(f"lpt{i}" for i in range(10))}
@@ -132,13 +137,40 @@ def _file_entry_problem(entry) -> str | None:
     return None
 
 
-def _index_problem(index) -> str | None:
+def _fastball_setup_problem(entry, fastball: str) -> str | None:
+    """Why `entry` cannot be the index's "fastball_setup" for the Fastball release `fastball` ("0.2.2+4bb5a02")."""
+    if not isinstance(entry, dict):
+        return "it is not an object"
+    version = entry.get("version")
+    if not (isinstance(version, str) and _SETUP_VERSION.match(version)):
+        return f"the version {version!r} is not one"
+    if version != fastball.split("+")[0]:
+        return f"it is version {version}, not that of Fastball {fastball}"
+    if entry.get("file") != FASTBALL_FILE.format(version=version):
+        return f"the file name {entry.get('file')!r} is not {FASTBALL_FILE.format(version=version)}"
+    why = _file_entry_problem(entry)
+    if why:
+        return why
+    if entry["size"] < 1:
+        return f"{entry['file']} has no valid size"
+    if entry.get("url") != GITHUB.format(repo=FASTBALL_REPO, tag="v" + version) + entry["file"]:
+        return f"{entry['file']} is not from Fastball's own release"
+    return None
+
+
+def _index_problem(index, setup: bool = True) -> str | None:
+    """Why `index` cannot be used. `setup` False leaves its "fastball_setup" unchecked: for what concerns only the
+    manager's own update, so that a new kind of entry never keeps a player from the manager that understands it."""
     if not isinstance(index, dict):
         return "it does not hold a JSON object"
     if not (isinstance(index.get("release"), str) and _TAG.match(index["release"])):
         return "it names no release"
     if not (isinstance(index.get("fastball"), str) and index["fastball"]):
         return "it names no Fastball release"
+    if setup and "fastball_setup" in index:   # releases up to 2026.12.11 have none
+        why = _fastball_setup_problem(index["fastball_setup"], index["fastball"])
+        if why:
+            return f"the Fastball setup: {why}"
     why = _file_entry_problem(index.get("runtime"))
     if why:
         return f"runtime: {why}"
@@ -159,17 +191,18 @@ def _index_problem(index) -> str | None:
     return None
 
 
-def _check_index(index, where: str) -> dict:
-    why = _index_problem(index)
+def _check_index(index, where: str, setup: bool = True) -> dict:
+    why = _index_problem(index, setup)
     if why:
         raise ReleaseError(f"The release's list of mods ({where}) is damaged: {why}. Try again "
                            "later, or check Release source in Settings.")
     return index
 
 
-def fetch_index(settings: Settings, info: dict | None) -> dict:
+def fetch_index(settings: Settings, info: dict | None, setup: bool = True) -> dict:
     """The release's index.json, checked: {"release", "fastball", "runtime": {"file", "sha256",
-    "size"}, "mods": [{"id", "name", ..., "file", "sha256", "size"}]}."""
+    "size"}, "mods": [{"id", "name", ..., "file", "sha256", "size"}]}, and "fastball_setup" in newer
+    releases (fastball_setup), left unchecked when `setup` is False (_index_problem)."""
     src = source(settings, info)
     where = _where(src, INDEX)
     try:
@@ -186,7 +219,13 @@ def fetch_index(settings: Settings, info: dict | None) -> dict:
         index = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         index = None
-    return _check_index(index, where)
+    return _check_index(index, where, setup)
+
+
+def fastball_setup(index: dict) -> dict | None:
+    """The Fastball setup a checked index's mods need: {"version", "file", "url", "size", "sha256"}; None in a
+    release made before the index named one."""
+    return index.get("fastball_setup")
 
 
 # --- a newer release -------------------------------------------------------------------------
@@ -202,13 +241,14 @@ def _note(settings: Settings, text: str) -> None:
 
 
 def newer_release(settings: Settings, info: dict | None, opener=None,
-                  last: dict | None = None) -> dict | None:
+                  last: dict | None = None, seen: Callable[[dict], None] | None = None) -> dict | None:
     """The newest release on GitHub when its tag is newer than this copy's: {"release",
     "fastball", "fastball_changed" (it names another Fastball than this copy), "page" (its
     release page)}. None otherwise: no release.json (`info` None), a Release source of its own
     (a test release), the same, an older or an undated tag. A failure (network, a bad index)
     writes one line to the manager's log and answers `last`, the previous good answer, so a
-    check that could not reach GitHub changes nothing. Never raises."""
+    check that could not reach GitHub changes nothing. seen(index) gets the newest release's list
+    itself when it was read, also when it is not newer. Never raises."""
     if info is None or settings.release_source:
         return None
     url = LATEST.format(repo=info["repo"])
@@ -222,7 +262,7 @@ def newer_release(settings: Settings, info: dict | None, opener=None,
             index = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             index = None
-        why = _index_problem(index)   # not _check_index: its hint about Release source is for downloads
+        why = _index_problem(index, setup=False)   # not _check_index: its hint about Release source is for downloads
         if not why and len(index["release"]) > TAG_MAX:
             why = f"its release tag is longer than {TAG_MAX} characters"
         if why:
@@ -232,6 +272,8 @@ def newer_release(settings: Settings, info: dict | None, opener=None,
         why = " ".join(str(err).split()) or type(err).__name__
         _note(settings, f"Cannot check for a newer release ({url}): {why}")
         return last
+    if seen is not None:
+        seen(index)
     if tag is None or ours is None or tag <= ours:
         return None
     return {"release": index["release"], "fastball": index["fastball"],
@@ -320,14 +362,18 @@ def _mb(size: int) -> str:
     return f"{size / 1e6:.1f} MB"
 
 
-def _fetch(src: str, name: str, dest: Path, sha256: str, size: int, log: Log) -> None:
+def _fetch(src: str, name: str, dest: Path, sha256: str, size: int, log: Log,
+           progress: Callable[[int, int], None] | None = None) -> None:
     """Download release file `name` to `dest`, refusing more than `size` bytes; ReleaseError
-    when it is cut off, too long or its sha256 differs from the release's list."""
+    when it is cut off, too long or its sha256 differs from the release's list. progress(bytes
+    so far, `size`) follows it; what that raises ends the download."""
     where = _where(src, name)
     log(f"Downloading {where} ({_mb(size)})")
     digest, got = hashlib.sha256(), 0
     try:
         with _open(src, name) as stream, open(dest, "wb") as out:
+            if progress:
+                progress(0, size)
             while got <= size:
                 block = stream.read(min(BLOCK, size + 1 - got))
                 if not block:
@@ -335,6 +381,8 @@ def _fetch(src: str, name: str, dest: Path, sha256: str, size: int, log: Log) ->
                 got += len(block)
                 digest.update(block)
                 out.write(block)
+                if progress:
+                    progress(min(got, size), size)
     except (OSError, http.client.HTTPException) as err:
         raise ReleaseError(f"Downloading {name} from {where} failed ({err}); check your internet "
                            "connection and free disk space, then try again.") from None
@@ -600,11 +648,14 @@ def _download_source(settings: Settings, release: str) -> str:
     return source(settings, dict(info, tag=release) if info else None)
 
 
-def install(ids, index: dict, settings: Settings, log: Log) -> None:
+def install(ids, index: dict, settings: Settings, log: Log,
+            progress: Callable[[str, int | None, int | None], None] | None = None) -> None:
     """Download and install the mods `ids` of release `index` (and its runtime when the
     installed one is not this release's, intact). Releases move together: every mod installed
-    from another release is updated to this one in the same call. All or nothing: any failure
-    raises ReleaseError and leaves the mod folders, runtime_dir and installed.json as they were."""
+    from another release is updated to this one in the same call, but for a RETIRED one. All or nothing: any failure
+    raises ReleaseError and leaves the mod folders, runtime_dir and installed.json as they were.
+    progress(text, done, total) follows the downloads, in bytes over all of them, and is not
+    called any more once files are swapped; what it raises ends the call, with nothing changed."""
     with _LOCK:
         recover(settings, log)
         index = _check_index(index, INDEX)
@@ -612,6 +663,8 @@ def install(ids, index: dict, settings: Settings, log: Log) -> None:
         offered = {m["id"]: m for m in index["mods"]}
         ids = list(dict.fromkeys(ids))
         for mod_id in ids:
+            if mod_id in RETIRED:
+                raise ReleaseError(RETIRED_TEXT.format(RETIRED[mod_id]))
             if mod_id not in offered:
                 raise ReleaseError(f"Release {release} has no mod {mod_id!r}; refresh the list of "
                                    "mods, then try again.")
@@ -622,7 +675,7 @@ def install(ids, index: dict, settings: Settings, log: Log) -> None:
                                    f"{release}; get mods from release {tag} or later.")
         mods_dir = Path(settings.mods)
         todo = [i for i in ids if records.get(i) != release or not (mods_dir / i).is_dir()]
-        todo += [i for i, tag in records.items() if tag != release and i not in todo]
+        todo += [i for i, tag in records.items() if tag != release and i not in todo and i not in RETIRED]
         for mod_id in todo:
             if mod_id not in offered:
                 raise ReleaseError(f"Release {release} no longer has the mod {mod_id!r} you got "
@@ -647,14 +700,19 @@ def install(ids, index: dict, settings: Settings, log: Log) -> None:
                                "disk space, then try again.") from None
         try:
             entries = [offered[i] for i in todo] + ([runtime] if runtime else [])
+            tell = progress or (lambda *_args: None)
+            before, total = 0, sum(entry["size"] for entry in entries)
             for entry in entries:
-                _fetch(src, entry["file"], temp / entry["file"], entry["sha256"], entry["size"], log)
+                _fetch(src, entry["file"], temp / entry["file"], entry["sha256"], entry["size"], log,
+                       lambda done, _size, before=before: tell("Downloading the mods", before + done, total))
+                before += entry["size"]
             swaps = []
             try:
                 for mod_id in todo:
                     name = offered[mod_id]["file"]
                     new = mods_dir / INCOMING / mod_id
                     log(f"Unpacking {name}")
+                    tell("Unpacking the mods", None, None)
                     _unpack(temp / name, new, name)
                     _check_mod(new, name)
                     swaps.append((mods_dir / mod_id, new, mods_dir / OUTGOING / mod_id))
@@ -662,6 +720,7 @@ def install(ids, index: dict, settings: Settings, log: Log) -> None:
                     target = Path(settings.runtime_dir)
                     new, name = _sibling(target, ".new"), runtime["file"]
                     log(f"Unpacking {name}")
+                    tell("Unpacking the mods", None, None)
                     _unpack(temp / name, new, name)
                     _check_runtime(new, name, settings, index["fastball"])
                     write_json_atomic(new / RUNTIME_MARK,

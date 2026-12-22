@@ -296,6 +296,47 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
 }
 .newer .btn { flex: none; text-align: center; }
 
+/* the progress bar of a long job (progress.js): its step, what it does, the bar, and the count with the time left */
+.job { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.job p { margin: 0; line-height: 1.35; overflow-wrap: anywhere; user-select: text; }
+.job-title { font-size: 17px; }
+.job-text, .job-count { font-size: 14px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.job-count { min-height: 1.35em; }   /* a stage without a count keeps the line, so nothing below it jumps */
+.job-bar { height: 8px; margin: 3px 0 1px; overflow: hidden; background: rgba(255, 255, 255, 0.12); }
+.job-fill { height: 100%; width: 0; background: var(--focus-grad); transition: width 0.4s; }
+.job-bar.moving .job-fill { width: 30%; transition: none; animation: job-sweep 1.6s ease-in-out infinite alternate; }
+@keyframes job-sweep { to { transform: translateX(233.34%); } }   /* (100 - 30) / 30: its right end on the bar's */
+/* without animations a stage without a count is a striped bar from end to end: busy, and not a part of anything */
+.still .job-bar.moving .job-fill { width: 100%; background: repeating-linear-gradient(115deg, var(--mint) 0 8px, transparent 8px 18px); opacity: 0.55; }
+@media (prefers-reduced-motion: reduce) {
+  .job-fill { transition: none; }
+  .job-bar.moving .job-fill { animation: none; width: 100%; opacity: 0.55;
+    background: repeating-linear-gradient(115deg, var(--mint) 0 8px, transparent 8px 18px); }
+}
+/* UPDATE EVERYTHING on HOME: a box as wide as the game card, its text on the card's; the buttons go below the text when
+   both do not fit on one line */
+.update-box {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin: 0 0 14px; padding: 9px 16px; outline: none;
+  background: linear-gradient(180deg, rgba(4, 22, 28, 0.86), rgba(2, 12, 18, 0.9));
+  border: 1px solid rgba(47, 215, 198, 0.35); box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.update-box:focus-visible { border-color: #fff; }
+.update-main { flex: 1 1 400px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.update-main p { margin: 0; line-height: 1.35; user-select: text; overflow-wrap: anywhere; }
+.update-text { font-size: 17px; }
+/* alone beside the buttons, its capitals land on theirs (as .newer-text) */
+.update-box:has(#update-warn[hidden]) .update-text { display: flex; align-items: center; min-height: 32px; padding: 3px 0 1px; line-height: normal; }
+.update-warn { color: var(--warn); font-size: 15px; line-height: 1.35; user-select: text; overflow-wrap: anywhere; }
+.update-note { font-size: 14px; color: var(--text-dim); }
+.update-main:has(.update-note:not([hidden])) .job-count:empty { display: none; }   /* the note takes the empty line */
+.update-actions { flex: none; max-width: 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+.update-actions .btn { text-align: center; }
+.set-box .update-warn { margin: 12px 0 0; }
+.update-steps { padding-left: 24px; display: flex; flex-direction: column; gap: 8px; }
+.update-steps li::marker { color: var(--mint); }
+.update-steps b { font-weight: 600; }
+#screen-home:has(.update-box:not([hidden])) { min-height: 500px; }   /* the list keeps its room; the page scrolls */
+
 /* the detail card: the game's teal-framed info card */
 .mod-panel, .detail { align-self: start; max-height: 100%; }
 .detail:empty { visibility: hidden; }
@@ -443,6 +484,8 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
   font-size: 19px; letter-spacing: 0.02em; text-shadow: 0 2px 4px #000;
 }
 .status-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status.wrap .status-text { white-space: normal; max-height: 30vh; overflow-y: auto; overflow-wrap: anywhere; }
+.status-text:focus-visible { outline: 2px solid #fff; }
 .status .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--mint); flex: none; }
 .status.busy .dot { animation: pulse 1s infinite; }
 .status.error, .reason, .warn { color: var(--warn); }
@@ -873,6 +916,28 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
 }
 .set-box .card-title { margin: 0 0 8px; font-size: 28px; line-height: 1; }
 .set-box .panel-note { max-width: 70ch; }
+/* SETTINGS > OFFLINE EXTRAS: a row of choices, side by side where three fit (else one under the other), each with its
+   sentence under its name */
+#extras-form { container-type: inline-size; outline: none; }
+#extras-form:focus-visible { border-color: #fff; }
+.choices { margin: 0; padding: 0; border: 0; min-width: 0; }
+.choices + .choices { margin-top: 14px; }
+.choices legend { padding: 0; margin: 0 0 6px; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim); }
+.choice-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px 12px; }
+@container (min-width: 600px) { .choice-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.choice {
+  display: grid; grid-template-columns: 22px minmax(0, 1fr); align-content: start; align-items: center; gap: 4px 12px;
+  padding: 10px 12px; border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(0, 0, 0, 0.45); cursor: pointer;
+}
+.choice input { width: 22px; height: 22px; margin: 0; accent-color: var(--mint); outline: none; cursor: inherit; }
+.choice .field-hint { grid-column: 2; }
+.choice-name { font-size: 16px; line-height: 1.2; }
+.choice:has(input:checked) { border-color: var(--mint); }
+.choice:has(input:focus-visible) { box-shadow: 0 0 0 3px #fff; }
+.choice:has(input:disabled) { cursor: not-allowed; }
+.choice:has(input:disabled:not(:checked)) .choice-name { opacity: 0.45; }   /* its sentence, or the reason, stays readable */
+.extras-run { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-top: 14px; }
+#extras-msg { flex: 1; }   /* on the left edge of the choices, however long it is */
 .field select {
   width: 100%; height: 40px; padding: 0 10px; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 0;
   background: rgba(0, 0, 0, 0.45); color: var(--text); font-family: var(--body); font-size: 16px; outline: none;

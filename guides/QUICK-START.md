@@ -13,6 +13,12 @@ You need Windows 10 or 11, the game (with its 1.0.20 update) installed with Fast
 5. **Press PLAY.** The manager puts your mods into the game and starts it. When your mods change the game's code, the
    first Play builds the game first, which takes a few minutes; later Plays are quick until you change your mods.
 
+## Updating
+
+When a newer release is out, **HOME** says so. Press **UPDATE EVERYTHING**: it updates the manager, Fastball and your
+mods, and builds the game again. An older manager has **UPDATE THE MANAGER** there instead; the
+[README](../README.md#updating) has the steps for that.
+
 ## Try something now
 
 - **MODS → SAMPLE MODS** makes ready-made mods from your own game: aluminum bats, a club in its oldest
@@ -21,10 +27,13 @@ You need Windows 10 or 11, the game (with its 1.0.20 update) installed with Fast
 - **CODE MODS** lists every code mod with its own switch: switch on the ones you want and turn their dials. In the
   game, press **F4** to bring up this list on top of the game.
 
+- **SETTINGS → OFFLINE EXTRAS** unlocks all Road to the Show equipment, or lets you earn it from packs, and turns on
+  Diamond Dynasty without a connection.
+
 ## Taking mods out again
 
 Switch a mod off and your next Play takes its files out of the game. **SETTINGS → PUT THE GAME BACK TO HOW IT WAS**
-switches off every mod that changes game files and puts every original file back; your mods stay in the list.
+switches off every mod that changes game files and puts every original file back; your mods stay in the list, and **OFFLINE EXTRAS** stays as you chose it.
 
 ## Coming from Mod the Show Manager
 

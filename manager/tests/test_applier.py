@@ -55,6 +55,18 @@ class ApplierTests(unittest.TestCase):
     def _journal(self) -> list:
         return json.loads((self.settings.state / "journal.json").read_text(encoding="utf-8"))
 
+    def test_a_mod_that_is_part_of_the_manager_now_is_never_run(self):
+        """Its folder may still be there; SETTINGS decides now, whatever its scripts would do."""
+        for selected in (set(), {"all-equipment"}):
+            mod = mods.Mod(**{**vars(self._mod("a" + str(len(selected)))), "id": "all-equipment"})
+            for there in (False, True):
+                with self.subTest(selected=selected, there=there):
+                    self._marker(mod).write_text("x") if there else self._marker(mod).unlink(missing_ok=True)
+                    self.assertEqual(applier.plan(selected, [mod], self.settings), [])
+        config.write_json_atomic(self.settings.state / "journal.json", [
+            {"step": ["install", "all-equipment"], "status": "failed", "output": ""}])
+        self.assertEqual(applier.plan({"all-equipment"}, [mod], self.settings), [])
+
     def test_is_installed_reads_status(self):
         mod = self._mod("a")
         self.assertFalse(applier.is_installed(mod, self.settings))

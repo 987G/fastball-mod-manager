@@ -162,6 +162,14 @@ class RestoreTests(AppCase):
         self.assertEqual(self.selection(), ["rt"])   # it needs A, which is off: Play says so later
         self.assertFalse(self.backups().exists())
 
+    def test_it_says_that_the_offline_extras_stay(self):
+        for found in ({"equipment": "owned"}, {"equipment": "packs", "diamond_dynasty": True}, {"unfinished": True}):
+            state = {"equipment": "game", "diamond_dynasty": False, "unfinished": False, **found}
+            with self.subTest(found), mock.patch.object(server.extras, "state", return_value=state):
+                self.assertEqual(self.app._restore(self.settings),
+                                 "The game is back to its original files, except for what you chose in SETTINGS > OFFLINE "
+                                 "EXTRAS.")
+
 
 class SourceModTests(AppCase):
     """I4: dev-mode source mods are never recycled; the bin warns before a permanent delete."""

@@ -690,10 +690,16 @@ def _is_comment(line: bytes) -> bool:
     return line.lstrip(b" \t")[:1] in (b"#", b";")
 
 
+# Off without a line too. A 0 copied to the build would keep them off there after the player turned them on again in
+# Fastball's own window, which knows only the install's file.
+OFF_WITHOUT = ("OFFLINE_PACKAGES", "DIAMOND_DYNASTY")
+
+
 def merge_cfg(src: Path, dst: Path, log: Callable[[str], None]) -> list[str]:
     """Add to dst (the build's mlb.cfg) every setting src (the install's) has and dst lacks,
-    each with the comment lines directly above it in src, at the end of dst. A setting dst
-    has keeps its value whatever src says (the player chose it in game); src is only read.
+    each with the comment lines directly above it in src, at the end of dst (a 0 of
+    OFF_WITHOUT is left out). A setting dst has keeps its value whatever src says (the
+    player chose it in game); src is only read.
     dst keeps its bytes, encoding and line endings (a final newline added first when it has
     none); it is written through a temp file only when something is missing, and left alone
     while a game runs from its folder (the game rewrites it on exit). Without either file
@@ -717,6 +723,9 @@ def merge_cfg(src: Path, dst: Path, log: Callable[[str], None]) -> list[str]:
         while first > 0 and _is_comment(lines[first - 1]):
             first -= 1
         blocks[_cfg_name(setting[0])] = (i, lines[first:i + 1], "=".join(setting))
+    for name in OFF_WITHOUT:
+        if name in blocks and blocks[name][2].endswith("=0"):
+            del blocks[name]
     if not blocks:
         return []
     if _is_link(dst):

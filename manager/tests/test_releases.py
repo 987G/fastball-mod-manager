@@ -194,6 +194,68 @@ class ReleaseTests(unittest.TestCase):
             self.index()
         self.assertIn("index.json", str(caught.exception))
 
+    # --- the pinned Fastball setup (UPDATE EVERYTHING) ------------------------------------
+    @staticmethod
+    def setup_entry(**changes) -> dict:
+        name = "Fastball-0.2.0-windows.zip"
+        entry = {"version": "0.2.0", "file": name, "size": 133104954, "sha256": "e" * 64,
+                 "url": f"https://github.com/sam110411/fastball/releases/download/v0.2.0/{name}"}
+        entry.update(changes)
+        return entry
+
+    def test_an_index_without_a_fastball_setup_still_loads(self):
+        self.release("2026.11.1")
+        self.assertIsNone(releases.fastball_setup(self.index()))
+
+    def test_the_fastball_setup_entry_is_read(self):
+        rel = self.release("2026.11.1")
+        rel.index["fastball_setup"] = self.setup_entry()
+        rel.save()
+        self.assertEqual(releases.fastball_setup(self.index()), self.setup_entry())
+
+    def test_a_bad_fastball_setup_entry_is_refused_as_damaged(self):
+        rel = self.release("2026.11.1")
+        base = "https://github.com/sam110411/fastball/releases/download/"
+        other = "Fastball-0.2.1-windows.zip"
+        no_size = self.setup_entry()
+        del no_size["size"]
+        cases = {
+            "not an object": "0.2.0", "null": None, "bad sha256": self.setup_entry(sha256="xyz"),
+            "upper-case sha256": self.setup_entry(sha256="E" * 64), "size 0": self.setup_entry(size=0),
+            "size below 0": self.setup_entry(size=-1), "size true": self.setup_entry(size=True), "no size": no_size,
+            "another file name": self.setup_entry(file="MLBTS-Setup-0.2.0-windows.zip",
+                                                  url=base + "v0.2.0/MLBTS-Setup-0.2.0-windows.zip"),
+            "another version": self.setup_entry(version="0.2.1", file=other, url=f"{base}v0.2.1/{other}"),
+            "version with its commit": self.setup_entry(version=FASTBALL),
+            "no version": self.setup_entry(version=None),
+            "another repository": self.setup_entry(url=self.setup_entry()["url"].replace("sam110411", "someone")),
+            "http": self.setup_entry(url=self.setup_entry()["url"].replace("https:", "http:")),
+            "a query": self.setup_entry(url=self.setup_entry()["url"] + "?x=1"),
+            "another tag": self.setup_entry(url=self.setup_entry()["url"].replace("v0.2.0/", "v0.2.1/")),
+        }
+        for label, entry in cases.items():
+            with self.subTest(label):
+                rel.index["fastball_setup"] = entry
+                rel.save()
+                with self.assertRaises(releases.ReleaseError) as caught:
+                    self.index()
+                self.assertIn("damaged", str(caught.exception))
+                self.assertIn("Fastball setup", str(caught.exception))
+
+    def test_a_fastball_setup_version_is_plain_numbers(self):
+        # it names a folder and a file: nothing but numbers and dots, even when "fastball" says the same
+        rel = self.release("2026.11.1")
+        for version in ("..", "0.2.0-dev", "0.2.", ""):
+            with self.subTest(version):
+                name = f"Fastball-{version}-windows.zip"
+                rel.index["fastball"] = f"{version}+74a6525"
+                rel.index["fastball_setup"] = self.setup_entry(
+                    version=version, file=name,
+                    url=f"https://github.com/sam110411/fastball/releases/download/v{version}/{name}")
+                rel.save()
+                with self.assertRaises(releases.ReleaseError):
+                    self.index()
+
     # --- install ------------------------------------------------------------------------
     def test_installs_ticked_mods_and_runtime(self):
         self.release("2026.11.1")
@@ -320,6 +382,30 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("2026.11.2", str(caught.exception))
         self.assertEqual(self.snapshot(), before)
 
+    def test_install_reports_its_progress_over_all_files(self):
+        self.release("2026.11.1")
+        index, seen = self.index(), []
+        total = index["runtime"]["size"] + sum(m["size"] for m in index["mods"] if m["id"] in ("a", "b"))
+        releases.install(["a", "b"], index, self.settings, self.log, lambda *args: seen.append(args))
+        counts = [args for args in seen if args[2] is not None]
+        self.assertEqual({args[0] for args in counts}, {"Downloading the mods"})
+        self.assertEqual({args[2] for args in counts}, {total})
+        self.assertEqual((counts[0][1], counts[-1][1]), (0, total))
+        self.assertEqual([c[1] for c in counts], sorted(c[1] for c in counts))
+        self.assertEqual(seen[-1], ("Unpacking the mods", None, None))
+
+    def test_an_error_in_the_progress_callback_changes_nothing(self):
+        self.release("2026.11.1")
+        for stop_at in ("Downloading the mods", "Unpacking the mods"):
+            def progress(text, _done, _total):
+                if text == stop_at:
+                    raise ZeroDivisionError
+            with self.subTest(stop_at), self.assertRaises(ZeroDivisionError):
+                releases.install(["a"], self.index(), self.settings, self.log, progress)
+            self.assertEqual(releases.installed(self.settings), {})
+            self.assertFalse((Path(self.settings.mods) / "a").exists())
+            self.assertEqual(list(Path(self.settings.state).glob(releases.DOWNLOADS + "*")), [])
+
     def test_installed_mod_missing_from_newer_release_is_refused(self):
         self.release("2026.11.1")
         releases.install(["a", "b"], self.index(), self.settings, self.log)
@@ -329,6 +415,28 @@ class ReleaseTests(unittest.TestCase):
             releases.install(["a"], self.index(), self.settings, self.log)
         self.assertIn("'b'", str(caught.exception))
         self.assertEqual(self.snapshot(), before)
+
+    def test_a_retired_mod_is_neither_needed_nor_downloaded_again(self):
+        self.release("2026.11.1", ("a", "all-equipment"))
+        with mock.patch.object(releases, "RETIRED", {}):   # an older manager got it
+            releases.install(["a", "all-equipment"], self.index(), self.settings, self.log)
+        for tag, offered in (("2026.11.2", ("a",)), ("2026.11.3", ("a", "all-equipment"))):
+            with self.subTest(tag):   # a release without it, and an old one that still has it
+                self.release(tag, offered)
+                releases.install([], self.index(), self.settings, self.log)
+                self.assertEqual(self.records(), {"a": tag, "all-equipment": "2026.11.1"})
+                self.assertEqual((self.version("a"), self.version("all-equipment")), (tag, "2026.11.1"))
+        before = self.snapshot()
+        with self.assertRaises(releases.ReleaseError) as caught:
+            releases.install(["all-equipment"], self.index(), self.settings, self.log)
+        self.assertIn("SETTINGS > OFFLINE EXTRAS", str(caught.exception))
+        self.assertEqual(self.snapshot(), before)
+
+    CONFIG = Path(__file__).resolve().parent.parent / "tools" / "release-config.json"
+
+    @unittest.skipUnless(CONFIG.is_file(), "the release config is only in the developer copy")
+    def test_the_next_release_has_no_retired_mod(self):
+        self.assertFalse(set(json.loads(self.CONFIG.read_text(encoding="utf-8"))["mods"]) & set(releases.RETIRED))
 
     def test_folder_the_manager_did_not_download_is_left_alone(self):
         own = self.settings.mods / "a"
@@ -594,6 +702,19 @@ class NewerReleaseTests(unittest.TestCase):
     def test_a_newer_release_on_another_fastball_says_so(self):
         found = self.newer(self.index("2026.12.1", fastball="0.3.0+1234567"))
         self.assertEqual((found["fastball"], found["fastball_changed"]), ("0.3.0+1234567", True))
+
+    def test_a_fastball_setup_entry_this_copy_does_not_understand_does_not_hide_the_release(self):
+        index = dict(self.index("2026.12.1"), fastball_setup={"kind": "something newer"})
+        self.assertEqual(self.newer(index)["release"], "2026.12.1")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_the_checked_list_is_given_to_the_caller(self):
+        seen, index = [], self.index("2026.11.2")   # also when there is nothing newer
+        releases.newer_release(self.settings, self.INFO, opener=self.opener(json.dumps(index).encode()),
+                               seen=seen.append)
+        self.assertEqual(seen, [index])
+        releases.newer_release(self.settings, self.INFO, opener=self.opener(b"<html>"), seen=seen.append)
+        self.assertEqual(len(seen), 1)
 
     def test_the_same_an_older_or_an_undated_release_is_none(self):
         for tag, info_tag in (("2026.11.2", "2026.11.2"), ("2026.11.1", "2026.11.2"),

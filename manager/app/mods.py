@@ -491,6 +491,9 @@ def load_all(settings: Settings) -> list[Mod]:
     return sorted((_load(f) for f in folders), key=lambda m: (m.order, m.name))
 
 
+# mod id -> where the manager does its work now. Such a mod is no longer offered, listed or run, nor updated for a
+# player that still has it (extras.take_over puts the old folder away)
+RETIRED = {"all-equipment": "SETTINGS > OFFLINE EXTRAS"}
 DEVELOPER_ID = "developer"   # the Developer mod: shown and used only with SETTINGS' Developer tools on
 
 
@@ -501,8 +504,8 @@ def hidden_ids(settings: Settings) -> set[str]:
 
 
 def visible(all_mods: list, settings: Settings) -> list:
-    """all_mods without the hidden ones (hidden_ids)."""
-    hidden = hidden_ids(settings)
+    """all_mods without the hidden ones (hidden_ids) and those that are a part of the manager now (RETIRED)."""
+    hidden = hidden_ids(settings) | RETIRED.keys()
     return [m for m in all_mods if m.id not in hidden]
 
 

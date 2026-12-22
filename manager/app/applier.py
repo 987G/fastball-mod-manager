@@ -189,13 +189,13 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
     A script mod whose last step was interrupted or failed (journal) gets a step toward the
     selection whatever its status says: the status reads one marker, the scripts change
     several files, so a half-done step can look done. Journal ids that are no script mod
-    are ignored. Game-file mods get one ("sync", "layer") step when the layer would change
-    (or its last run did not finish)."""
+    are ignored, and so are mods that are a part of the manager now (mods.RETIRED). Game-file
+    mods get one ("sync", "layer") step when the layer would change (or its last run did not finish)."""
     pending = pending_from_journal(settings)
     redo = {mod_id for action, mod_id in pending if (action, mod_id) != SYNC}
     uninstalls, installs = [], []
     for mod in all_mods:
-        if not mod.has_files or mods.is_layer_mod(mod):
+        if not mod.has_files or mods.is_layer_mod(mod) or mod.id in mods.RETIRED:
             continue
         if mod.id in redo:
             if mod.id in selected:
@@ -253,7 +253,7 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
         if step == SYNC:
             return True
         mod = by_id.get(step[1])
-        return mod is not None and mod.has_files and not mods.is_layer_mod(mod)
+        return mod is not None and mod.has_files and not mods.is_layer_mod(mod) and mod.id not in mods.RETIRED
 
     carried = [e for e in _pending_entries(settings) if carries(e)]
     entries = list(carried)

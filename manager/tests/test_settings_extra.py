@@ -87,6 +87,34 @@ class SetupFinderTests(unittest.TestCase):
             self.assertIs(config.with_found_setup(settings, self.settings_path), settings)
         self.assertFalse(self.settings_path.exists())
 
+    def test_a_setup_that_was_being_updated_is_never_swapped_for_another(self):
+        """The PC restarted while Fastball's files were being swapped: python is missing, the rest is its own."""
+        mine = make_setup(self.root / "mine")
+        (mine / "python" / "python.exe").unlink()
+        make_setup(self.root / "MLBTS-Other", dest=self.game)
+        settings = config.Settings(game=self.game, setup=mine, state=self.root / "state")
+        for mark in (mine / ".update" / "old-20261221-120000", self.root / "state" / config.UPDATE_ALL):
+            with self.subTest(mark.name), self.bases(self.root):
+                if mark.suffix:
+                    mark.parent.mkdir(exist_ok=True)
+                    mark.write_text("{}")
+                else:
+                    mark.mkdir(parents=True)
+                self.assertIs(config.with_found_setup(settings, self.settings_path), settings)
+                mark.unlink() if mark.suffix else mark.rmdir()
+        self.assertFalse(self.settings_path.exists())
+        with self.bases(self.root):
+            self.assertNotEqual(config.with_found_setup(settings, self.settings_path).setup, mine)
+
+    def test_the_game_folder_is_not_swapped_during_an_update_either(self):
+        (self.game / "mlb.exe").unlink()   # the installer was stopped while it was making it again
+        other = make_game(self.root / "Other")
+        (self.root / "state").mkdir()
+        with mock.patch.object(config, "drive_candidates", return_value=[other]):
+            self.assertEqual(config.game_to_adopt(self.settings), other)
+            (self.root / "state" / config.UPDATE_ALL).write_text("{}")
+            self.assertIsNone(config.game_to_adopt(self.settings))
+
     def test_real_bases_look_in_the_usual_places(self):
         with mock.patch.object(config, "home_folders", return_value=[self.root / "home"]):
             bases = REAL_SETUP_BASES(self.settings)
