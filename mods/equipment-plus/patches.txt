@@ -13,6 +13,21 @@ site pitcher_sleeve  main  174f1d0  1a8903f6  2a0903f6   # csel w22, wzr, w9, eq
 # Pitcher wrist guards: the pitcher on the mound wears his wrist guards (Equipment Style wrist guards, type 14).
 # f_7001750348 (wrist guard loader) loads the model only when the scene role (record +0x23) is in the bit mask 0x45
 # (roles 0, 2 and 6), held in w23 for both checks. The patch makes the mask 0x47, adding role 1 (the pitcher on the
-# mound). Batters (3), runners (5) and role 4 keep the game's rule.
+# mound). Batters (3) and runners (4) have their own sets below; role 5 keeps the game's rule.
 set  pitcher_wrist_guard  MLB_PITCHER_WRISTGUARD  1
 site pitcher_wrist_guard  main  1750384  528008b7  528008f7   # mov w23, #0x45  ->  mov w23, #0x47
+
+# Batter wrist guards: the batter wears his wrist guards at the plate. The mask above (w23) leaves out role 3, the
+# batter. The next instruction, `ldrb w20, [x8, #0x55]` (the worn style), always runs before the mask's first use: it is
+# kept and followed by `orr w23, w23, #0x8`. A site of its own, so each switch works without the others.
+set  batter_wrist_guard  MLB_BATTER_WRISTGUARD  1
+site batter_wrist_guard  main  1750388  39415514  39415514 321d02f7   # + orr w23, w23, #0x8
+
+# Runner wrist guards: a runner (role 4) keeps his wrist guards, except on a wrist his sliding mitt covers. The first
+# site lets role 4 through the mask. The second replaces the game's `strh wzr, [x8]`, which clears both guard flags
+# (+0x8eb left, +0x8ec right) for role 4, and clears only the covered wrists by the rule the mitt is drawn with
+# (f_7001738fa0): no mitt when the style (appearance +0x8, bits 14-18) is 0, else hands = (bits 26-27) + 1, bit 0 left,
+# bit 1 right. Writes no flags (the cmp before it is still read after it). tools/check_runner_site.py checks the words.
+set  runner_wrist_guard  MLB_RUNNER_WRISTGUARD  1
+site runner_wrist_guard  main  175038c  f94b4536  f94b4536 321c02f7   # + orr w23, w23, #0x10
+site runner_wrist_guard  main  17503f0  7900011f  f9400a69 b9400929 530e492a 5ac0114a 53057d4a 5100054a 531a6d2b 1100056b 0a0a016b 1200016a 5301056b 2a0b214a 79400109 0a2a0129 79000109

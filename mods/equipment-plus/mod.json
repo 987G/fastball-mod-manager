@@ -2,9 +2,9 @@
  "card": "release/card.json",
  "features": "release/features.md",
  "name": "Equipment+",
- "version": "1",
+ "version": "1.1",
  "order": 60,
  "art": "BOX_EQUIPMENT_DIAMOND",
- "description": "Fixes to how the game draws equipment. Pitcher sleeve: the pitcher on the mound wears the compression sleeve he has on, with its design, instead of the plain sleeve the game puts on every pitcher, and the Equipment Style preview shows the design too.",
+ "description": "Fixes to how the game draws equipment. Pitcher sleeve: the pitcher on the mound wears the compression sleeve he has on, with its design, instead of the plain sleeve the game puts on every pitcher, and the Equipment Style preview shows the design too. Wrist guards: players keep their wrist guards on at the plate, on the bases and on the mound, not just in the field. On the bases, a sliding mitt takes the place of the guard on the hand that wears it.",
  "patches": "patches.txt"
 }
