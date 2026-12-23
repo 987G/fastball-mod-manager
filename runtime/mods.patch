@@ -5217,7 +5217,7 @@ index 0000000..308e60f
 +           (int)(sizeof ball_start_table / sizeof ball_start_table[0]));
 +}
 diff --git a/runtime/mlb/boot.c b/runtime/mlb/boot.c
-index 8fb9bc7..d99160f 100644
+index 8fb9bc7..35a43f4 100644
 --- a/runtime/mlb/boot.c
 +++ b/runtime/mlb/boot.c
 @@ -12,10 +12,13 @@
@@ -5234,7 +5234,7 @@ index 8fb9bc7..d99160f 100644
  static volatile int32_t inits_done;
  uint64_t rt_guest_start_ns;
  
-@@ -130,24 +133,32 @@ void rt_boot(void) {
+@@ -130,24 +133,33 @@ void rt_boot(void) {
      check_npdm();
      packages_start();    // packages.c, only with MLB_OFFLINE_PACKAGES: must come before the modules are linked
      ldr_load(rt_config()->exefs);
@@ -5243,6 +5243,7 @@ index 8fb9bc7..d99160f 100644
 +    { void quirkmod_apply(void); quirkmod_apply(); }   // quirkmod.c: Quirks+ (MLB_QUIRKMOD), RTTS quirk offers; needs the loaded image, before the seal
      void tutorials_apply(void);
      tutorials_apply();   // tutorials.c: MLB_KEEP_TUTORIALS, the list of finished tutorials kept in the profile
++    { void franchise_apply(void); franchise_apply(); }   // franchise.c: Franchise+ (MLB_FRANCHISE), potential and quirks in franchise; needs the loaded image, before the seal
      void rtts_autosave_apply(void);
      rtts_autosave_apply();   // rtts_autosave.c: MLB_RTTS_AUTOSAVE, hub upgrades saved when their screen is left
 +    void count_check_apply(void);
@@ -10474,6 +10475,737 @@ index 0000000..9aabc81
 +    {26259, 619},   // copy: Shinnosuke Ogasawara
 +    {26260, 630},   // copy: Matthew Fisher
 +};
+diff --git a/runtime/mlb/franchise.c b/runtime/mlb/franchise.c
+new file mode 100644
+index 0000000..8421a0e
+--- /dev/null
++++ b/runtime/mlb/franchise.c
+@@ -0,0 +1,725 @@
++// mlbts-native: Franchise+ (TheShow/mods/franchise-plus: README.md, DESIGN.md). Franchise mode only: players' potential
++// moves with how they play and how they develop, and players can earn (or lose) quirks after a season.
++//
++// How the game uses potential [1.0.20, static]: every week a player's ratings drift toward his potential (rating 10 of
++// PLR_ATT) by at most 4 OVR a season (f_70007433d0 / f_7000742870), and past his peak years the potential itself is
++// scaled down (f_7001844170). The only thing that moves potential is the month-end pass f_70007444f0: +-1..3 when three
++// of four stat groups are far from what his ratings predict. So a player who reaches his potential stops for good.
++//
++// This module wraps three calendar handlers through the pointer slots the game registers them from:
++//   event 9 (month end): the game's pass runs, its potential change is undone, and each player's potential is set to
++//     "season start + form", form = his season so far against players with the same ratings at the same level.
++//   event 0x1b (a level's regular season is over; the game wipes its stats: the minors in September, MLB before the
++//     playoffs), before the wipe: the final form, quirks earned or lost, and the player's season is closed.
++//   event 0x2b (Advance to Offseason), before the age tick: the winter review (development luck, players who outgrew or
++//     fell short of their potential, late bloomers, peak years).
++// State kept with the save: the form already applied this season, +16, in bits 19-23 of the player's quirk word
++// (record +0x28), and bit 24 = season closed. The game saves the whole word and ignores bits 19+ (seen in game by quirkmod.c, which uses them for
++// the Road to the Show player only; this module never touches that player).
++//
++// MLB_FRANCHISE = path of franchise.txt (numbers to change); "on" = built-in numbers; unset or "off" = disabled.
++// MLB_FRANCHISE_DUMP=<file.csv> (tests): every player's ratings and stats at each hook.
++#include <math.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include "cfg.h"
++#include "host.h"
++#include "platform/platform.h"
++
++#define FRANCHISE_MODE 3                  // setting 0x13 (4 = Road to the Show)
++#define TABLE_PTR 0x700227e6c0ull        // -> player table; count at +0x38
++#define FN_HANDLE 0x700181a7e8ull        // (table, index, &handle) -> found
++#define FN_SETTING 0x7001824b74ull       // (id) -> game setting; 0x13 mode, 0x14 phase, 0x54/0x55 year parts, 0x56 day
++#define FN_POT_NOW 0x7001844170ull       // (rec) -> potential after the age decline
++#define FN_ORG 0x700185c420ull           // (team) -> big-league club 0..29 of a farm team, -1
++#define FN_INBOX 0x700072d25cull         // (body, subject, team, category, link): posts to the inbox
++#define SAVE_PTR 0x70046520e0ull         // +0x104874: bit per online message category (15 = bit 0) that may pop up a notice
++#define LEAGUE_PTR 0x7004651350ull       // league settings; +0x28 = bit per club a person runs
++#define FN_DATE 0x7001812190ull          // (char *day, int *month, 0xffff, 0xffff)
++
++// mem_guest_readable, not plat_mem_readable: that one asks Windows each time and froze a month end for minutes (2026-12-22)
++static uint64_t rd64(uint64_t a) { return a && mem_guest_readable(a, 8) ? *(const uint64_t *)(uintptr_t)a : 0; }
++static uint8_t u8(uint64_t a) { return *(const uint8_t *)(uintptr_t)a; }
++static uint16_t u16(uint64_t a) { return *(const uint16_t *)(uintptr_t)a; }
++static int16_t i16(uint64_t a) { return *(const int16_t *)(uintptr_t)a; }
++static uint32_t u32(uint64_t a) { return *(const uint32_t *)(uintptr_t)a; }
++
++static int poke(uint64_t addr, const void *src, uint64_t n) {
++    uint64_t page = addr & ~0xfffull, end = (addr + n + 0xfff) & ~0xfffull, stop = 0;
++    int prot = plat_mem_state(page, end, &stop);
++    if (prot < PLAT_PROT_READ || stop < end) return 0;
++    if (prot != PLAT_PROT_RW && !plat_mem_protect(page, end - page, PLAT_PROT_RW)) return 0;
++    memcpy((void *)(uintptr_t)addr, src, n);
++    if (prot != PLAT_PROT_RW) plat_mem_protect(page, end - page, prot);
++    return 1;
++}
++
++static int setting(Cpu *c, int id) { return (int)rt_call(c, FN_SETTING, 1, (uint64_t)id); }
++
++// ---- snapshot of every player as CSV (MLB_FRANCHISE_DUMP=<file>, tests) ----
++static const char *dump_path;
++static void dump_stats(FILE *f, uint64_t s) {
++    if (!s) { fputs(",,,,,,,,,,,,,,,,,,,,,,,,", f); return; }
++    uint64_t p = rd64(s + 0x68);
++    fprintf(f, ",%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", i16(s), i16(s + 0xa), i16(s + 0x16), i16(s + 0x1a),
++            u8(s + 0x39), u8(s + 0x4f), i16(s + 0x14), u8(s + 0x60), i16(s + 6), u8(s + 0x2a), i16(s + 8), u8(s + 0x2b),
++            u8(s + 0x23), u8(s + 0x29));
++    if (!p) { fputs(",,,,,,,,,,", f); return; }
++    fprintf(f, ",%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", i16(p + 0x26), i16(p + 0x12), i16(p + 0x18), u8(p + 0x54), i16(p + 8),
++            u8(p + 0x51), i16(p + 0x24), u8(p + 0x41), u8(p + 0x31), u8(p + 0x2c));
++}
++static void dump(Cpu *c, const char *tag, int arg) {
++    if (!dump_path) return;
++    FILE *f = fopen(dump_path, "ab");
++    if (!f) return;
++    fseek(f, 0, SEEK_END);
++    static const char *lv[3] = {"m", "a3", "a2"};
++    if (!ftell(f)) {
++        fputs("tag,arg,mode,phase,y1,y2,day,mon,dom,idx,used,team,pos,prole,age,svc,peak,peaky,yrspro,round,inj,pot,potnow,ovr,quirks", f);
++        for (int l = 0; l < 3; l++) {
++            static const char *n[] = {"ab", "h", "tb", "pa", "hr", "bb", "k", "sb", "abh", "hh", "aba", "ha", "abr", "hr2",
++                                      "outs", "er", "pk", "pbb", "ph", "phr", "bf", "sv", "gs", "g"};
++            for (int i = 0; i < 24; i++) fprintf(f, ",%s_%s", lv[l], n[i]);
++        }
++        for (int i = 0; i < 0x3b; i++) fprintf(f, ",r%02x", i);
++        fputc('\n', f);
++    }
++    uint64_t table = rd64(TABLE_PTR);
++    int n = table ? (int)u32(table + 0x38) : 0, mode = setting(c, 0x13), phase = setting(c, 0x14);
++    int y1 = setting(c, 0x54), y2 = setting(c, 0x55), day = setting(c, 0x56), rows = 0;
++    static char dom[16];
++    static int32_t mon;
++    dom[0] = 0, mon = 0;
++    rt_call(c, FN_DATE, 4, (uint64_t)(uintptr_t)dom, (uint64_t)(uintptr_t)&mon, 0xffffull, 0xffffull);
++    for (int i = 0; i < n; i++) {
++        static uint64_t h;
++        h = 0;
++        if (!(rt_call(c, FN_HANDLE, 3, table, (uint64_t)i, (uint64_t)(uintptr_t)&h) & 1) || !h) continue;
++        uint64_t rec = rd64(h), att = rec ? rd64(rec + 0x48) : 0;
++        if (!rec || !att || !u8(rec + 0x50)) continue;
++        int team = (int)(u32(rec + 0x70) << 23) >> 23;
++        fprintf(f, "%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u", tag, arg, mode, phase, y1, y2,
++                day, mon, dom[0], i, u8(rec + 0x50), team, u8(rec + 0xa2), (u32(rec + 0x70) >> 21) & 7, u16(rec + 0x76) & 0x7f,
++                (u32(rec + 0x78) >> 10) & 0x3f, u32(rec + 0x78) & 0x3f, u32(rec + 0x80) & 0x1f, u32(rec + 0x7c) >> 26,
++                (u32(rec + 0x84) >> 14) & 0x7f, u8(rec + 0xa5), u8(att + 10), (int)rt_call(c, FN_POT_NOW, 1, rec),
++                u8(att), u32(rec + 0x28));
++        dump_stats(f, rd64(h + 8)), dump_stats(f, rd64(h + 0x20)), dump_stats(f, rd64(h + 0x28));
++        for (int k = 0; k < 0x3b; k++) fprintf(f, ",%d", k < 0x18 ? u8(att + k) : u8(att + 0x10 + k));
++        fputc('\n', f);
++        rows++;
++    }
++    fclose(f);
++    rt_log("franchise: dump %s arg %d mode %d phase %d year %d+%d day %d (%d/%d): %d players", tag, arg, mode, phase, y1, y2,
++           day, mon + 1, dom[0], rows);
++}
++
++// ---- numbers (franchise.txt: "name value...") ----
++#define NAGE 8   // age bands: -20, 21-22, 23-24, 25-26, 27-28, 29-30, 31-33, 34+
++typedef struct { const char *name; int n; float v[NAGE]; } Param;
++enum { P_FORM, P_LUCK, P_MAXFORM, P_BIG, P_BIGX, P_STEADY, P_WILD, P_OUTGROW, P_AGAIN, P_SHORT, P_REACH, P_AGING, P_BALANCE, P_MAXLOSS, P_MAXWINTER, P_BLOOM, P_BLOOMUP,
++       P_PEAK, P_QUIRKS, P_QMAX, P_QLOSE, P_NEWS, P_NOTICE, P_COUNT };
++static Param par[P_COUNT] = {
++    [P_FORM] = {"form", NAGE, {3.0f, 2.8f, 2.4f, 1.9f, 1.3f, 0.9f, 0.6f, 0.4f}},      // points per 1 SD full season
++    [P_LUCK] = {"luck", NAGE, {3.0f, 2.8f, 2.3f, 1.6f, 1.0f, 0.6f, 0.3f, 0.2f}},      // SD of the winter roll
++    [P_MAXFORM] = {"max_form", 1, {12}},
++    [P_BIG] = {"big_chance", 1, {0.06f}}, [P_BIGX] = {"big_times", 1, {2.4f}},        // winter rolls that are far larger
++    [P_STEADY] = {"steady", 2, {0.35f, 0.4f}}, [P_WILD] = {"wild", 2, {0.25f, 1.6f}}, // share of players, times luck
++    [P_OUTGROW] = {"outgrow", NAGE, {4.0f, 3.5f, 2.8f, 1.8f, 0.6f, 0, 0, 0}},         // room a player at his ceiling gets
++    [P_AGAIN] = {"grow_again", 1, {28}},                                              // up to this age growth can restart
++    [P_SHORT] = {"fall_short", 1, {0.3f}},                                            // share of an unreachable gap lost
++    [P_REACH] = {"reach", 2, {2.5f, 0}},                                                 // what he can still add: per year before 29, and on top
++    [P_AGING] = {"aging", NAGE, {0, 0, 0, 0, 0.3f, 0.8f, 1.2f, 0}},                   // yearly slide past the prime (34+: the game's own)
++    [P_BALANCE] = {"balance", 1, {0.6f}},                                            // how firmly the league is kept as strong as it began
++    [P_MAXLOSS] = {"max_loss", 1, {3}},                                                // the most the three above can take in one winter
++    [P_MAXWINTER] = {"max_winter", 1, {14}},                                           // the most a winter can add or take, all told
++    [P_BLOOM] = {"late_bloomer", 1, {0.015f}}, [P_BLOOMUP] = {"late_bloomer_up", 2, {6, 13}},
++    [P_PEAK] = {"peak_years", 1, {0.5f}},
++    [P_QUIRKS] = {"quirks", 1, {1}}, [P_QMAX] = {"quirks_max", 1, {10}}, [P_QLOSE] = {"quirks_lose", 1, {1}},
++    [P_NEWS] = {"inbox", 1, {1}}, [P_NOTICE] = {"notice", 1, {1}},
++};
++#define P1(i) par[i].v[0]
++static int on;
++
++static int band(int age) {
++    return age <= 20 ? 0 : age <= 22 ? 1 : age <= 24 ? 2 : age <= 26 ? 3 : age <= 28 ? 4 : age <= 30 ? 5 : age <= 33 ? 6 : 7;
++}
++
++static int load_params(const char *path) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return rt_log("franchise: cannot open %s; using the built-in numbers", path), 0;
++    char line[256], name[32];
++    int set = 0;
++    while (fgets(line, sizeof line, f)) {
++        line[strcspn(line, "#\r\n")] = 0;
++        int at = 0;
++        if (sscanf(line, " %31s %n", name, &at) != 1) continue;
++        int i = 0;
++        while (i < P_COUNT && strcmp(par[i].name, name)) i++;
++        float v[NAGE];
++        int n = 0, used;
++        const char *p = line + at;
++        while (n < NAGE && sscanf(p, "%f%n", &v[n], &used) == 1) n++, p += used;
++        if (i == P_COUNT || n != par[i].n) { rt_log("franchise: %s: skipped \"%s\"", path, line); continue; }
++        memcpy(par[i].v, v, sizeof(float) * (size_t)n);
++        set++;
++    }
++    fclose(f);
++    rt_log("franchise: %s: %d numbers", path, set);
++    return 1;
++}
++
++// ---- fixed dice: the same player in the same year always rolls the same, so reloading a save changes nothing ----
++typedef struct { uint64_t s; } Rng;
++static uint64_t mix(uint64_t z) {
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
++    return z ^ (z >> 31);
++}
++static float uni(Rng *r) { return (float)((mix(r->s += 0x9e3779b97f4a7c15ull) >> 40) / 16777216.0); }   // [0, 1)
++static float gauss(Rng *r) {
++    float u = 1.0f - uni(r), v = uni(r);
++    return sqrtf(-2.0f * logf(u)) * cosf(6.2831853f * v);
++}
++
++// ---- players ----
++#define MAXP 3400
++#define RTTS_PLAYER 0xd06
++typedef struct {
++    uint64_t h, rec, att;
++    int idx, age, team, pitcher, pot, ovr;
++    float form, weight;   // form: SDs above what his ratings predict, scaled by how much he played (1 = a full season)
++} Player;
++static Player pl[MAXP];
++static int npl;
++
++static int players(Cpu *c) {
++    static uint64_t h;
++    uint64_t table = rd64(TABLE_PTR);
++    int n = table ? (int)u32(table + 0x38) : 0;
++    npl = 0;
++    for (int i = 0; i < n && npl < MAXP; i++) {
++        h = 0;
++        if (i == RTTS_PLAYER || !(rt_call(c, FN_HANDLE, 3, table, (uint64_t)i, (uint64_t)(uintptr_t)&h) & 1) || !h) continue;
++        uint64_t rec = rd64(h), att = rec ? rd64(rec + 0x48) : 0;
++        if (!rec || !att || !u8(rec + 0x50)) continue;
++        Player *p = &pl[npl++];
++        memset(p, 0, sizeof *p);
++        p->h = h, p->rec = rec, p->att = att, p->idx = i;
++        p->age = u16(rec + 0x76) & 0x7f, p->team = (int)(u32(rec + 0x70) << 23) >> 23;
++        p->pitcher = u8(rec + 0xa2) == 0, p->pot = u8(att + 10), p->ovr = u8(att);
++    }
++    return npl;
++}
++static uint64_t who_is(const Player *p) { return mix(((uint64_t)u32(p->rec + 0x9c) << 16) ^ (uint64_t)p->idx ^ 0x46b2ull); }   // name ids + index
++static void set_pot(Player *p, int v) {
++    p->pot = v < 1 ? 1 : v > 99 ? 99 : v;
++    *(uint8_t *)(uintptr_t)(p->att + 10) = (uint8_t)p->pot;
++}
++#define FORM_SHIFT 19
++static int form_applied(const Player *p) { int v = (u32(p->rec + 0x28) >> FORM_SHIFT) & 31; return v ? v - 16 : 0; }
++static void set_form_applied(const Player *p, int v) {
++    uint32_t *w = (uint32_t *)(uintptr_t)(p->rec + 0x28);
++    *w = (*w & ~(31u << FORM_SHIFT)) | (v ? (uint32_t)(v + 16) << FORM_SHIFT : 0);
++}
++
++// ---- what happened, for the log and the inbox ----
++typedef struct { int idx, team, age, ovr, from, to, quirk; float size; char kind; uint64_t rec; } Story;   // kind: F form, P potential, B late bloomer, + / - quirk
++static Story story[MAXP * 2];
++static int nstory;
++static void tell(const Player *p, char kind, int from, int to, int quirk, float size) {
++    if (nstory < MAXP * 2) story[nstory++] = (Story){p->idx, p->team, p->age, p->ovr, from, to, quirk, size, kind, p->rec};
++}
++
++#define CLOSED (1u << 24)
++static int closed(const Player *p) { return (u32(p->rec + 0x28) & CLOSED) != 0; }
++static void set_closed(const Player *p, int v) {
++    uint32_t *w = (uint32_t *)(uintptr_t)(p->rec + 0x28);
++    *w = v ? *w | CLOSED : *w & ~CLOSED;
++}
++static int level_of(int team) { return team < 0 ? -1 : team < 30 ? 0 : team < 0x23 ? -1 : team < 0x41 ? 1 : team < 0x5f ? 2 : -1; }
++// Whose season ends with this level's: its own players, and those in High-A or without a club (no season end of their own).
++static int ends_with(const Player *p, int level) { int l = level_of(p->team); return l == level || l < 0; }
++
++// ---- form: weighted least squares of a season line on the ratings behind it, per level (the league's own scale) ----
++#define NX 6
++static int solve(double a[NX][NX + 1]) {
++    for (int i = 0; i < NX; i++) {
++        int m = i;
++        for (int r = i + 1; r < NX; r++) if (fabs(a[r][i]) > fabs(a[m][i])) m = r;
++        if (fabs(a[m][i]) < 1e-9) return 0;
++        if (m != i) for (int k = 0; k <= NX; k++) { double t = a[i][k]; a[i][k] = a[m][k], a[m][k] = t; }
++        for (int r = 0; r < NX; r++) {
++            if (r == i) continue;
++            double q = a[r][i] / a[i][i];
++            for (int k = i; k <= NX; k++) a[r][k] -= q * a[i][k];
++        }
++    }
++    return 1;
++}
++static int att_at(uint64_t att, int id) { return u8(att + (uint64_t)(id < 0x18 ? id : id + 0x10)); }
++// batting: runs created per plate appearance (weights of wOBA on hits, total bases and walks); pitching: half fielding-
++// independent, half earned runs per nine, sign turned so that higher is better
++static double line_of(const Player *p, int lvl, int bat, double *amount, double x[NX]) {
++    static const int off[3] = {8, 0x20, 0x28};
++    uint64_t s = rd64(p->h + (uint64_t)off[lvl]);
++    *amount = 0;
++    if (!s) return 0;
++    x[0] = 1;
++    if (bat) {
++        double pa = i16(s + 0x1a);
++        *amount = pa;
++        if (pa <= 0) return 0;
++        static const int id[5][2] = {{1, 2}, {3, 4}, {8, 8}, {9, 9}, {0xc, 0xc}};   // contact, power, vision, discipline, speed
++        for (int k = 0; k < 5; k++) x[k + 1] = (att_at(p->att, id[k][0]) + att_at(p->att, id[k][1])) * 0.005;
++        return (0.45 * i16(s + 0xa) + 0.42 * i16(s + 0x16) + 0.70 * u8(s + 0x4f)) / pa;
++    }
++    uint64_t q = rd64(s + 0x68);
++    if (!q) return 0;
++    double ip = i16(q + 0x26) / 3.0;
++    *amount = ip;
++    if (ip <= 0) return 0;
++    static const int id[5][2] = {{0x1a, 0x1b}, {0x1d, 0x1e}, {0x1c, 0x1c}, {0x1f, 0x1f}, {0, 0}};   // H/9, K/9, BB/9, HR/9, overall
++    for (int k = 0; k < 5; k++) x[k + 1] = (att_at(p->att, id[k][0]) + att_at(p->att, id[k][1])) * 0.005;
++    double fip = (13.0 * u8(q + 0x51) + 3.0 * u8(q + 0x54) - 2.0 * i16(q + 0x18)) / ip, era = 9.0 * i16(q + 0x12) / ip;
++    return -0.5 * (fip + era);
++}
++static double full_season(const Player *p, int bat) {
++    return bat ? 600 : ((u32(p->rec + 0x70) >> 21) & 7) ? 65 : 170;   // plate appearances; innings of a reliever / starter
++}
++static void compute_form(void) {
++    static double val[MAXP], amt[MAXP], X[MAXP][NX];
++    for (int bat = 0; bat < 2; bat++)
++        for (int lvl = 0; lvl < 3; lvl++) {
++            double a[NX][NX + 1] = {{0}}, least = bat ? 30 : 8;
++            int n = 0;
++            for (int i = 0; i < npl; i++) {
++                val[i] = line_of(&pl[i], lvl, bat, &amt[i], X[i]);
++                if (pl[i].pitcher == bat || amt[i] < least) { amt[i] = 0; continue; }   // pitchers pitch, others bat
++                n++;
++                for (int r = 0; r < NX; r++) {
++                    for (int k = 0; k < NX; k++) a[r][k] += amt[i] * X[i][r] * X[i][k];
++                    a[r][NX] += amt[i] * X[i][r] * val[i];
++                }
++            }
++            if (n < 60) continue;
++            for (int r = 1; r < NX; r++) a[r][r] += 1e-3 * a[0][0];   // a touch of ridge: some ratings barely vary
++            if (!solve(a)) continue;
++            double ss = 0;
++            for (int i = 0; i < npl; i++) {
++                if (!amt[i]) continue;
++                for (int r = 0; r < NX; r++) val[i] -= a[r][NX] / a[r][r] * X[i][r];
++                ss += amt[i] * val[i] * val[i];
++            }
++            double sd = sqrt(ss / (n - NX));
++            if (sd <= 0) continue;
++            for (int i = 0; i < npl; i++) {
++                if (!amt[i]) continue;
++                double z = val[i] * sqrt(amt[i]) / sd, w = amt[i] / full_season(&pl[i], bat);   // z: SD 1 at any playing time
++                z = z > 4 ? 4 : z < -4 ? -4 : z;
++                pl[i].form += (float)(z * sqrt(w)), pl[i].weight += (float)w;
++            }
++        }
++    for (int i = 0; i < npl; i++) if (pl[i].weight > 1) pl[i].form /= sqrtf(pl[i].weight), pl[i].weight = 1;
++}
++static void apply_form(int level) {   // -1 = everyone whose season is still open
++    nstory = 0;
++    for (int i = 0; i < npl; i++) {
++        Player *p = &pl[i];
++        if (closed(p) || (level >= 0 && !ends_with(p, level))) continue;
++        float want = p->form * par[P_FORM].v[band(p->age)], cap = P1(P_MAXFORM);
++        want = want > cap ? cap : want < -cap ? -cap : want;
++        int now = form_applied(p), next = (int)lroundf(want);
++        if (next == now) continue;
++        int before = p->pot;
++        set_pot(p, before + next - now);
++        set_form_applied(p, now + p->pot - before);   // what really changed: 99 is the ceiling
++        if (p->pot != before) tell(p, 'F', before, p->pot, -1, (float)abs(p->pot - before) + (float)p->pot / 50);
++    }
++}
++
++// ---- growth stamp: the first time a player's overall reaches his potential, f_70018444f0 stores that age (record +0x78
++// bits 0-5) and how many prime years follow (+0x80 bits 0-4). From then on he grows at most ~1 OVR a season, whatever his
++// potential becomes. A young player whose potential is above him again gets the stamp taken off, so he grows on. ----
++static int peak_age(const Player *p) { return u32(p->rec + 0x78) & 0x3f; }
++static int peak_years(const Player *p) { return u32(p->rec + 0x80) & 0x1f; }
++static void set_peak(const Player *p, int age, int years) {
++    uint32_t *a = (uint32_t *)(uintptr_t)(p->rec + 0x78), *y = (uint32_t *)(uintptr_t)(p->rec + 0x80);
++    *a = (*a & ~0x3fu) | (uint32_t)age, *y = (*y & ~0x1fu) | (uint32_t)years;
++}
++static int regrow(void) {
++    int n = 0;
++    for (int i = 0; i < npl; i++) {
++        Player *p = &pl[i];
++        if (peak_age(p) && p->age <= (int)P1(P_AGAIN) && p->pot >= p->ovr + 2) set_peak(p, 0, 0), n++;
++    }
++    return n;
++}
++
++// ---- quirks ----
++enum { Q_HOME, Q_ROAD, Q_FIRST, Q_DEADRED, Q_BREAKING, Q_UNFAZED, Q_FIGHTER, Q_PICKOFF, Q_RALLY, Q_STOPPER, Q_BADBALL,
++       Q_SITUATIONAL, Q_PINCH, Q_DAY, Q_NIGHT, Q_OUTLIER1, Q_OUTLIER2, Q_BREAK, Q_TABLE, NQ };
++static const char *const quirk_name[NQ] = {"Homebody", "Road Warrior", "First-Pitch Hitter", "Dead Red", "Breaking Ball Hitter",
++    "Unfazed", "Fighter", "Pickoff Artist", "Rally Monkey", "Stopper", "Bad Ball Hitter", "Situational Hitter", "Pinch Hitter",
++    "Day Player", "Night Player", "Outlier I", "Outlier II", "Break Outlier", "Table Setter"};
++// how common each is among the 390 + 390 big leaguers of the shipped roster, percent (hitters, pitchers)
++static const uint8_t common[2][NQ] = {{13, 9, 12, 19, 9, 12, 10, 0, 14, 0, 14, 12, 6, 10, 10, 0, 0, 0, 14},
++                                      {15, 8, 0, 0, 0, 0, 0, 5, 0, 9, 0, 0, 0, 9, 8, 12, 2, 11, 0}};
++// how many quirks the shipped roster's players have, by overall
++static float usual_quirks(const Player *p) {
++    static const float at[7] = {60, 67, 72, 77, 82, 87, 93}, hit[7] = {0.1f, 0.35f, 0.75f, 1.7f, 2.8f, 4.5f, 5.7f},
++                       pit[7] = {0.1f, 0.3f, 0.6f, 1.0f, 1.4f, 1.9f, 3.1f};
++    const float *y = p->pitcher ? pit : hit, o = (float)p->ovr;
++    if (o <= at[0]) return y[0];
++    for (int i = 1; i < 7; i++) if (o <= at[i]) return y[i - 1] + (y[i] - y[i - 1]) * (o - at[i - 1]) / (at[i] - at[i - 1]);
++    return y[6];
++}
++typedef struct { float ab, h, tb, pa, bb, k, sb, abh, hh, aba, ha, abr, hr, g, ip, er, iph, erh, ipa, era, sv, gs, pbb, pk; } Season;
++static void season_of(const Player *p, Season *t) {
++    static const int off[3] = {8, 0x20, 0x28};
++    memset(t, 0, sizeof *t);
++    for (int l = 0; l < 3; l++) {
++        uint64_t s = rd64(p->h + (uint64_t)off[l]), q = s ? rd64(s + 0x68) : 0;
++        if (!s) continue;
++        t->ab += i16(s), t->abh += i16(s + 6), t->aba += i16(s + 8), t->h += i16(s + 0xa), t->k += i16(s + 0x14);
++        t->tb += i16(s + 0x16), t->pa += i16(s + 0x1a), t->g += u8(s + 0x22), t->abr += u8(s + 0x23), t->hr += u8(s + 0x29);
++        t->hh += u8(s + 0x2a), t->ha += u8(s + 0x2b), t->bb += u8(s + 0x4f), t->sb += u8(s + 0x60);
++        if (!q) continue;
++        t->er += i16(q + 0x12), t->erh += i16(q + 0x14), t->era += i16(q + 0x16), t->pk += i16(q + 0x18);
++        t->ip += i16(q + 0x26) / 3.0f, t->iph += i16(q + 0x28) / 3.0f, t->ipa += i16(q + 0x2a) / 3.0f;
++        t->gs += u8(q + 0x31), t->sv += u8(q + 0x41), t->pbb += u8(q + 0x54);
++    }
++}
++#define NEVER -9.0f
++// How well a season fits a quirk, in SDs (0 = nothing to say, NEVER = not this one).
++static float evidence(const Player *p, const Season *t, int q, uint32_t own) {
++    float clutch = ((float)att_at(p->att, p->pitcher ? 0x19 : 5) - 60) / 18;
++    if (p->pitcher) {
++        int velo = 0, velo2 = 0, brk = 0;
++        for (int k = 0; k < 6; k++) {
++            int type = u8(p->att + 0x48 + (uint64_t)k), v = u8(p->att + 0x36 + (uint64_t)k), b = u8(p->att + 0x3c + (uint64_t)k);
++            if (type == 0xff) continue;
++            if (k == 0) velo = v; else if (k == 1) velo2 = v;
++            if (b > brk) brk = b;
++        }
++        switch (q) {
++        case Q_HOME: case Q_ROAD: {
++            if (t->iph < 20 || t->ipa < 20) return NEVER;
++            float z = 9 * (t->era / t->ipa - t->erh / t->iph) / (3.0f * sqrtf(9 / t->iph + 9 / t->ipa));   // earned runs over nine innings: SD about 3
++            z = q == Q_HOME ? z : -z;
++            return z < 1 ? NEVER : z;
++        }
++        case Q_STOPPER: return t->sv >= 20 || (t->gs >= 18 && t->er * 9 < 3.7f * t->ip) ? clutch : NEVER;
++        case Q_OUTLIER1: return velo >= 90 ? ((float)velo - 93) / 4 : NEVER;
++        case Q_OUTLIER2: return (own >> Q_OUTLIER1 & 1) && velo2 >= 92 ? 1 : NEVER;
++        case Q_BREAK: return brk >= 85 ? ((float)brk - 87) / 4 : NEVER;
++        default: return -1;   // day, night, pickoffs: the season line says nothing
++        }
++    }
++    float avg = t->ab > 0 ? t->h / t->ab : 0, sd = sqrtf(avg * (1 - avg) + 1e-6f), iso = t->ab > 0 ? (t->tb - t->h) / t->ab : 0;
++    float walks = t->pa > 0 ? t->bb / t->pa : 0, whiffs = t->pa > 0 ? t->k / t->pa : 0;
++    switch (q) {
++    case Q_HOME: case Q_ROAD: {
++        if (t->abh < 60 || t->aba < 60) return NEVER;
++        float z = (t->hh / t->abh - t->ha / t->aba) / (sd * sqrtf(1 / t->abh + 1 / t->aba));
++        z = q == Q_HOME ? z : -z;
++        return z < 1 ? NEVER : z;
++    }
++    case Q_SITUATIONAL: {
++        if (t->abr < 40) return NEVER;
++        float z = (t->hr / t->abr - avg) / (sd / sqrtf(t->abr));
++        return z < 0.8f ? NEVER : z;
++    }
++    case Q_TABLE: return t->sb < 15 ? NEVER : (t->sb - 22) / 8;
++    case Q_PINCH: return t->g >= 40 && t->pa < 3 * t->g && avg >= 0.260f ? 1 + clutch : NEVER;
++    case Q_DEADRED: return (iso - 0.190f) / 0.05f;
++    case Q_BREAKING: return ((float)att_at(p->att, 8) - 62) / 15 + (avg - 0.265f) / 0.05f;
++    case Q_UNFAZED: return (0.20f - whiffs) / 0.05f;
++    case Q_BADBALL: return avg < 0.265f ? NEVER : (0.075f - walks) / 0.025f;
++    case Q_FIRST: return (avg - 0.270f) / 0.025f + (0.08f - walks) / 0.04f;
++    case Q_FIGHTER: case Q_RALLY: return clutch;
++    default: return -1;
++    }
++}
++
++static void quirk_review(Player *p, Rng *r) {
++    uint32_t *word = (uint32_t *)(uintptr_t)(p->rec + 0x28), own = *word & ((1u << NQ) - 1);
++    int have = 0, side = p->pitcher;
++    for (uint32_t w = own; w; w &= w - 1) have++;
++    Season t;
++    season_of(p, &t);
++    float usual = usual_quirks(p), chance = uni(r), pick = uni(r);
++    if (p->weight >= 0.35f && have < (int)P1(P_QMAX)) {
++        float want = usual - (float)have;
++        float pr = want > -1 ? 0.14f * (want > 0 ? want : 0) + 0.10f * (p->form > 0 ? p->form : 0) : 0;
++        if (p->form < 0) pr *= 0.5f;
++        if (chance < (pr > 0.6f ? 0.6f : pr)) {
++            float wt[NQ], sum = 0;
++            for (int q = 0; q < NQ; q++) {
++                float z = (own >> q & 1) || !common[side][q] ? NEVER : evidence(p, &t, q, own);
++                if ((q == Q_HOME && (own >> Q_ROAD & 1)) || (q == Q_ROAD && (own >> Q_HOME & 1)) ||
++                    (q == Q_DAY && (own >> Q_NIGHT & 1)) || (q == Q_NIGHT && (own >> Q_DAY & 1))) z = NEVER;
++                wt[q] = z <= NEVER ? 0 : (float)common[side][q] * expf(0.8f * (z > 3 ? 3 : z < -3 ? -3 : z));
++                sum += wt[q];
++            }
++            for (int q = 0; q < NQ && sum > 0; q++) {
++                if ((pick -= wt[q] / sum) >= 0 || !wt[q]) continue;
++                *word |= 1u << q;
++                tell(p, '+', have, have + 1, q, (float)p->ovr / 20);
++                return;
++            }
++        }
++    }
++    if (!have || P1(P_QLOSE) <= 0) return;
++    // losing one: his arm no longer has it, or he has more than players like him keep and had a poor year
++    for (int q = Q_OUTLIER1; q <= Q_OUTLIER2 && side; q++)
++        if ((own >> q & 1) && u8(p->att + 0x36 + (uint64_t)(q - Q_OUTLIER1)) < 80 && p->age >= 30 && uni(r) < 0.4f) {
++            *word &= ~(1u << q);
++            tell(p, '-', have, have - 1, q, (float)p->ovr / 25);
++            return;
++        }
++    if ((float)have > usual + 1 && p->form < -0.4f && uni(r) < 0.25f) {
++        int worst = -1;
++        float low = 99;
++        for (int q = 0; q < NQ; q++) {
++            if (!(own >> q & 1) || q == Q_OUTLIER1 || q == Q_OUTLIER2 || q == Q_BREAK || q == Q_PICKOFF) continue;
++            float z = evidence(p, &t, q, own);
++            if (z < low) low = z, worst = q;
++        }
++        if (worst < 0) return;
++        *word &= ~(1u << worst);
++        tell(p, '-', have, have - 1, worst, (float)p->ovr / 25);
++    }
++}
++
++// ---- league balance: the 39th, 85th, 156th and 390th best overalls of the shipped roster are 90, 85, 80 and 73. When the
++// league gets deeper or thinner than that, every potential of that class leans the other way a little each winter. ----
++#define NK 4
++static const int knot_rank[NK] = {390, 156, 85, 39}, knot_ovr[NK] = {73, 80, 85, 90};
++static float excess[NK];
++static void measure_league(void) {
++    int count[100] = {0};
++    for (int i = 0; i < npl; i++) if (pl[i].team >= 0) count[pl[i].ovr > 99 ? 99 : pl[i].ovr]++;
++    for (int k = 0; k < NK; k++) {
++        int seen = 0, o = 99;
++        while (o > 0 && (seen += count[o]) < knot_rank[k]) o--;
++        excess[k] = (float)(o - knot_ovr[k]);
++    }
++}
++static float lean(int pot) {
++    int k = 0;
++    if (pot <= knot_ovr[0]) return excess[0];
++    while (k < NK - 1 && pot > knot_ovr[k + 1]) k++;
++    if (k == NK - 1) return excess[k];
++    return excess[k] + (excess[k + 1] - excess[k]) * (float)(pot - knot_ovr[k]) / (float)(knot_ovr[k + 1] - knot_ovr[k]);
++}
++
++// ---- the winter review ----
++static void winter(int year) {
++    nstory = 0;
++    measure_league();
++    for (int i = 0; i < npl; i++) {
++        Player *p = &pl[i];
++        uint64_t who = who_is(p);
++        Rng nature = {who}, r = {mix(who ^ ((uint64_t)year << 40))};
++        int b = band(p->age), from = p->pot, form = form_applied(p);
++        p->form = par[P_FORM].v[b] > 0 ? (float)form / par[P_FORM].v[b] : 0;   // the stats are gone by now; what the season was worth is still there
++        float u = uni(&nature);
++        float trait = u < par[P_STEADY].v[0] ? par[P_STEADY].v[1] : u > 1 - par[P_WILD].v[0] ? par[P_WILD].v[1] : 1;
++        float d = gauss(&r) * par[P_LUCK].v[b] * trait, gap = (float)(p->pot - p->ovr);
++        if (uni(&r) < P1(P_BIG)) d *= P1(P_BIGX);
++        if (gap < 4 && p->form > -0.5f) d += par[P_OUTGROW].v[b] * (1 - (gap > 0 ? gap : 0) / 4);
++        float lost = par[P_AGING].v[b] * (p->form > 0.7f ? 0.5f : 1);   // aging, promise out of reach, the league's balance
++        if (p->age >= 22 && p->age <= 32) {
++            float reach = (float)(p->age < 29 ? 29 - p->age : 0) * par[P_REACH].v[0] + par[P_REACH].v[1];
++            if (gap > reach) lost += P1(P_SHORT) * (gap - reach);
++        }
++        float unproven = gap / 8 < 0.2f ? 0.2f : gap > 8 ? 1 : gap / 8;   // the league's correction falls on promise, not on players who delivered
++        if (p->age >= 29 && unproven < 0.6f) unproven = 0.6f;
++        if (p->age <= 32) lost += unproven * P1(P_BALANCE) * lean(p->pot);
++        d -= lost > P1(P_MAXLOSS) ? P1(P_MAXLOSS) : lost < -P1(P_MAXLOSS) ? -P1(P_MAXLOSS) : lost;
++        float bloom = uni(&r), up = uni(&r);
++        char kind = 'P';
++        if (p->age >= 23 && p->age <= 28 && p->pot < 80 && bloom < P1(P_BLOOM) * (p->form > 0.7f ? 3 : 1))
++            d += par[P_BLOOMUP].v[0] + up * (par[P_BLOOMUP].v[1] - par[P_BLOOMUP].v[0]), kind = 'B';
++        float most = P1(P_MAXWINTER);
++        set_form_applied(p, 0);
++        set_pot(p, from + (int)lroundf(d > most ? most : d < -most ? -most : d));
++        if (abs(p->pot - from + form) >= 4) tell(p, kind, from - form, p->pot, -1, (float)abs(p->pot - from + form) + (float)p->pot / 20);
++        float yr = uni(&r);
++        if (p->age >= 30 && peak_age(p) && yr < P1(P_PEAK) && fabsf(p->form) > 0.8f) {
++            int y = peak_years(p) + (p->form > 0 ? 1 : -1);
++            set_peak(p, peak_age(p), y < 0 ? 0 : y > 31 ? 31 : y);
++        }
++    }
++    int again = regrow(), up = 0, down = 0;
++    for (int i = 0; i < nstory; i++) story[i].to > story[i].from ? up++ : down++;
++    rt_log("franchise: winter %d: %d players; potential up 4+ for %d, down 4+ for %d; growth restarted for %d; league %+.0f %+.0f "
++           "%+.0f %+.0f", year, npl, up, down, again, excess[3], excess[2], excess[1], excess[0]);
++}
++
++// ---- a level's regular season is over ----
++static void close_season(int level, int year) {
++    compute_form(), apply_form(level);
++    int n = 0, won = 0, lost = 0;
++    for (int i = 0; i < npl; i++) {
++        Player *p = &pl[i];
++        if (closed(p) || !ends_with(p, level) || p->weight <= 0) continue;
++        Rng r = {mix(who_is(p) ^ ((uint64_t)year << 40) ^ 0x9d1c)};
++        if (P1(P_QUIRKS) > 0) quirk_review(p, &r);
++        set_closed(p, 1), n++;
++    }
++    for (int i = 0; i < nstory; i++) won += story[i].kind == '+', lost += story[i].kind == '-';
++    rt_log("franchise: level %d season %d closed: %d players, quirks +%d -%d", level, year, n, won, lost);
++}
++
++// ---- calendar events: handler slots the game registers from (f_70007c48d4 / f_70007b4570) ----
++typedef struct { uint64_t slot, orig, prev; const char *what; } Slot;
++static Slot sl_month = {0x7002289270ull, 0x70007b6a50ull, 0, "month end"};       // event 9, +8 = month
++static Slot sl_close = {0x70022898c8ull, 0x70007c11f0ull, 0, "season stats wipe"};   // event 0x1b, +8 = level
++static Slot sl_age = {0x7002289810ull, 0x70007c22a0ull, 0, "advance to offseason"};   // event 0x2b, first of its handlers
++
++static int franchise_mode(Cpu *c) { return setting(c, 0x13) == FRANCHISE_MODE; }
++// ---- the inbox: what changed, in My Profile > Inbox (body 255 characters, subject 31, ^n^ = new line) ----
++static char letter(int pot) { return pot >= 90 ? 'A' : pot >= 80 ? 'B' : pot >= 70 ? 'C' : pot >= 50 ? 'D' : 'F'; }   // as the player card
++static int bigger(const void *a, const void *b) {
++    float x = ((const Story *)a)->size, y = ((const Story *)b)->size;
++    return x < y ? 1 : x > y ? -1 : ((const Story *)a)->idx - ((const Story *)b)->idx;
++}
++static int one_line(const Story *t, char *out, size_t n) {
++    char first = (char)u8(t->rec + 0x50), last[17];
++    memcpy(last, (const void *)(uintptr_t)(t->rec + 0x60), 16), last[16] = 0;
++    if (t->kind == '+') return snprintf(out, n, "%c. %s earned %s", first, last, quirk_name[t->quirk]);
++    if (t->kind == '-') return snprintf(out, n, "%c. %s lost %s", first, last, quirk_name[t->quirk]);
++    return snprintf(out, n, "%c. %s (%d): %d to %d (%c)", first, last, t->age, t->from, t->to, letter(t->to));
++}
++// want: 1 = potential went up, 2 = went down, 3 = quirks. org -1 = the whole league (its best players only).
++static int gather(int want, int org, const int8_t *club, char *body, size_t n, const char *head) {
++    size_t at = strlen(body);
++    int put = 0;
++    for (int i = 0; i < nstory; i++) {
++        const Story *t = &story[i];
++        int q = t->kind == '+' || t->kind == '-';
++        if (want == 3 ? !q : q || (t->to > t->from ? 1 : 2) != want) continue;
++        if (t->kind == 'F' && abs(t->to - t->from) < 2) continue;
++        if (want == 2 && t->kind != 'F' && t->age >= 29) continue;   // growing older is no news
++        if (org >= 0 ? t->team < 0 || t->team >= 128 || club[t->team] != org : t->ovr < 80 && t->to < 88 && t->from < 88) continue;
++        char l[80], add[128];
++        one_line(t, l, sizeof l);
++        int m = snprintf(add, sizeof add, "%s%s%s", put || !at ? "" : "^n^", put ? "^n^" : head, l);
++        if (at + (size_t)m >= n) break;
++        memcpy(body + at, add, (size_t)m + 1), at += (size_t)m, put++;
++        if (put == (want == 3 ? 6 : 4)) break;
++    }
++    return put;
++}
++static void post(Cpu *c, int team, const char *subject, const char *body) {
++    static char b[256], s[32];   // the game copies both
++    snprintf(b, sizeof b, "%s", body), snprintf(s, sizeof s, "%s", subject);
++// Category 15, "High Priority": the franchise's own categories (0-9) are stored but no screen of this game shows them;
++    // My Profile > Inbox lists 15-24 only (seen in game 2026-12-22).
++    uint64_t save = rd64(SAVE_PTR);
++    uint32_t *may = save ? (uint32_t *)(uintptr_t)(save + 0x104874) : NULL, was = may ? *may : 0;
++    if (may && P1(P_NOTICE) > 0) *may = was | 1;
++    rt_call(c, FN_INBOX, 5, (uint64_t)(uintptr_t)b, (uint64_t)(uintptr_t)s, (uint64_t)team, 15ull, 0ull);
++    if (may) *may = was;
++    rt_log("franchise: inbox, club %d: %s: %s", team, s, b);
++}
++static void report_news(Cpu *c, int when) {   // 0 = month end, 1 = winter, 2 = a level's season is over
++    int in_winter = when == 1;
++    if (P1(P_NEWS) <= 0 || !nstory) return;
++    static int8_t club[128];
++    for (int t = 0; t < 128; t++) club[t] = (int8_t)(t < 30 ? t : t >= 0x23 && t < 0x7d ? (int)rt_call(c, FN_ORG, 1, (uint64_t)t) : -1);
++    uint64_t league = rd64(LEAGUE_PTR);
++    uint32_t mine = league ? u32(league + 0x28) : 0;
++    qsort(story, (size_t)nstory, sizeof *story, bigger);
++    for (int t = 0; t < 30; t++) {
++        if (!(mine >> t & 1)) continue;
++        char body[256] = "";
++        if (when == 2) {
++            if (gather(3, t, club, body, sizeof body, "Quirks after the season:^n^")) post(c, t, "Quirks after the season", body);
++            continue;
++        }
++        int up = gather(1, t, club, body, 150, in_winter ? "Potential up:^n^" : "Potential up this month:^n^");
++        int down = gather(2, t, club, body, sizeof body, in_winter ? "Potential down:^n^" : "Potential down this month:^n^");
++        if (up || down) post(c, t, in_winter ? "Winter player review" : "Player potential", body);
++        if (!in_winter) continue;
++        body[0] = 0;
++        up = gather(1, -1, club, body, 140, "Around the league, up:^n^"), down = gather(2, -1, club, body, sizeof body, "Down:^n^");
++        if (up || down) post(c, t, "Around the league", body);
++    }
++}
++
++static uint64_t call_prev(Cpu *c, Slot *s, uint64_t a[4]) { return rt_call(c, s->prev, 4, a[0], a[1], a[2], a[3]); }
++static int event_arg(uint64_t msg) { return msg && mem_guest_readable(msg, 12) ? (int)u32(msg + 8) : -1; }   // {id, ?, month}
++
++static void month_hook(Cpu *c) {
++    uint64_t a[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
++    int arg = event_arg(a[0]);
++    dump(c, "month_pre", arg);
++    int act = on && franchise_mode(c) && players(c);
++    static uint8_t was[MAXP];
++    for (int i = 0; act && i < npl; i++) was[i] = (uint8_t)pl[i].pot;
++    uint64_t r = call_prev(c, &sl_month, a);
++    if (act) {
++        clock_t t0 = clock();
++        for (int i = 0; i < npl; i++) set_pot(&pl[i], was[i]), pl[i].ovr = u8(pl[i].att);   // the game's own nudge undone
++        if (arg == 2)   // the end of March: a new season
++            for (int i = 0; i < npl; i++) set_closed(&pl[i], 0), set_form_applied(&pl[i], 0);
++        if (arg >= 3 && arg <= 8) compute_form(), apply_form(-1); else nstory = 0;
++        int again = regrow();
++        report_news(c, 0);
++        rt_log("franchise: month %d: %d players, growth restarted for %d, %d ms", arg, npl, again, (int)((clock() - t0) * 1000 / CLOCKS_PER_SEC));
++    }
++    dump(c, "month_post", arg);
++    c->x[0] = r;
++}
++static void close_hook(Cpu *c) {
++    uint64_t a[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
++    int level = event_arg(a[0]);
++    dump(c, "close_pre", level);
++    if (on && level >= 0 && level <= 2 && franchise_mode(c) && players(c)) {
++        close_season(level, setting(c, 0x54) + setting(c, 0x55));
++        report_news(c, 2);
++    }
++    uint64_t r = call_prev(c, &sl_close, a);
++    dump(c, "close_post", level);
++    c->x[0] = r;
++}
++static void offseason_hook(Cpu *c) {
++    uint64_t a[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
++    dump(c, "off_pre", event_arg(a[0]));
++    if (on && franchise_mode(c) && players(c)) {
++        winter(setting(c, 0x54) + setting(c, 0x55));
++        report_news(c, 1);
++    }
++    uint64_t r = call_prev(c, &sl_age, a);
++    dump(c, "off_post", event_arg(a[0]));
++    c->x[0] = r;
++}
++
++static int hook(Slot *s, GuestFn fn, const char *name) {
++    uint64_t cur = rd64(s->slot);
++    if (cur != s->orig) return rt_log("franchise: %s slot holds %#llx, not the shipped handler; off", s->what, (unsigned long long)cur), 0;
++    s->prev = cur;
++    uint64_t h = hostfn_register(name, fn);
++    return poke(s->slot, &h, 8);
++}
++
++// boot.c: after the game image is loaded, before hostfn_seal.
++void franchise_apply(void) {
++    const char *v = cfg_get("MLB_FRANCHISE_DUMP");
++    if (v && *v) dump_path = v;
++    v = cfg_get("MLB_FRANCHISE");
++    on = v && *v && strcmp(v, "off") && strcmp(v, "0");
++    if (!on && !dump_path) return;
++    if (strcmp(rt_game_build, "1.0.20")) { rt_log("franchise: game %s is not 1.0.20; off", rt_game_build); return; }
++    if (on && strcmp(v, "on") && strcmp(v, "1")) load_params(v);
++    if (hook(&sl_month, month_hook, "<franchise month end>") && hook(&sl_close, close_hook, "<franchise season over>") &&
++        hook(&sl_age, offseason_hook, "<franchise offseason>"))
++        rt_log("franchise: calendar hooks installed (%s)", on ? "potential and quirks on" : "watching only");
++}
 diff --git a/runtime/mlb/hit_timing_table.h b/runtime/mlb/hit_timing_table.h
 new file mode 100644
 index 0000000..877791b

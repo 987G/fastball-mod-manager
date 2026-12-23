@@ -1,0 +1,18 @@
+{
+ "art": "ICON_SCOUTINGREPORT_LG",
+ "card": "release/card.json",
+ "features": "release/features.md",
+ "name": "Franchise+ (Beta)",
+ "version": "0.1",
+ "order": 45,
+ "description": "An experimental beta: franchise players' potential goes up and down with how they play and how they develop, so prospects can break out or bust and a young star who reaches his potential can keep growing. Players on every team can also earn quirks after a good season. Reports arrive in My Profile > Inbox. It has been tested in simmed seasons but hardly played by hand yet, so keep a copy of a franchise you care about.",
+ "runtime": {
+  "branch": "mod/franchise-plus",
+  "env_on": {
+   "MLB_FRANCHISE": "{mods}/franchise-plus/franchise.txt"
+  },
+  "env_off": {
+   "MLB_FRANCHISE": "off"
+  }
+ }
+}
