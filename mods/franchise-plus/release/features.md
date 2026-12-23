@@ -26,5 +26,5 @@
 
 **Good to know**
 - Works with a franchise you already have, for every team. Road to the Show is not changed
-- The league stays about as strong as it started. Without the mod, ratings pile up over the years
+- The league still gets clearly stronger over the first five years or so, but less than without the mod
 - The winter rolls come out the same if you reload
