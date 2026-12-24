@@ -42,7 +42,7 @@ FRONTEND.TEX as Pitching++ rewrote it) and on the game's chunk decoder (main 700
                 Shipped packs end there; anything after it (live_bank.py wrote a trailer) is kept
 
 An unpacked texture: its mips largest first, each Tegra X1 block-linear (GOBs of 64 bytes x 8 rows, in blocks up to
-16 GOBs tall, the height chosen from the mip's own rows) and padded to whole blocks; `layers` such chains back to back
+16 GOBs tall, the height chosen by block_gobs()) and padded to whole blocks; `layers` such chains back to back
 (only one-mip arrays seen). Main chunks: mip 0 alone when it is 64 KiB or more, then mip 1 alone when it is too, the
 rest together in the last (every entry seen but 40 ASTC ones, which keep one chunk whatever their size).
 
@@ -205,15 +205,28 @@ class NewEntry:
 
 # ---- sizes ---------------------------------------------------------------------------------------------------------
 
-def mip_size(fmt, width, height):
-    """Bytes of one mip of `fmt`, Tegra block-linear, padded to whole blocks of GOBs."""
+def block_gobs(rows, top_rows=None):
+    """GOBs per block for a mip of this many rows of blocks, the way NVN lays textures out (as the tegra_swizzle
+    crate has it). Mip 0's comes from one and a half times its rows: 16 from 128, 8 from 64, 4 from 32, 2 from 16,
+    else 1. A smaller mip starts from mip 0's (top_rows: mip 0's rows of blocks) and halves while half a block still
+    covers its rows. For a height that is a power of two this is the smallest power of two covering the rows, at
+    most 16; for others mip 0's block can be half that (160 pixels of BC7: 4, not 8)."""
+    top = rows if top_rows is None else top_rows
+    tall = top + top // 2
+    block = 16 if tall >= 128 else 8 if tall >= 64 else 4 if tall >= 32 else 2 if tall >= 16 else 1
+    while block > 1 and rows <= block * 4:
+        block //= 2
+    return block
+
+
+def mip_size(fmt, width, height, top=None):
+    """Bytes of one mip of `fmt`, Tegra block-linear, padded to whole blocks of GOBs. top: the height in pixels of
+    the texture's mip 0, for a smaller mip (block_gobs); without it the mip is taken as a mip 0."""
     f = FORMATS.get(fmt)
     if f is None:
         raise TexError(f"Texture format {fmt:#x} is not one the manager knows.")
     cols, rows = -(-width // f.block_w), -(-height // f.block_h)
-    gobs, block = -(-rows // 8), 1
-    while block < gobs and block < 16:
-        block *= 2
+    block = block_gobs(rows, top and -(-top // f.block_h))
     return -(-cols * f.block_bytes // 64) * -(-rows // (8 * block)) * block * GOB
 
 
@@ -238,7 +251,7 @@ def max_mips(width, height):
 def _levels(fmt, width, height, mips, size, copies):
     # a damaged table can claim any mip count: past what the size allows, the texture stays one Level
     if fmt in FORMATS and width and height and 0 < mips <= max_mips(width, height):
-        levels = [Level(*mip_dims(width, height, m), mip_size(fmt, *mip_dims(width, height, m)))
+        levels = [Level(*mip_dims(width, height, m), mip_size(fmt, *mip_dims(width, height, m), height))
                   for m in range(mips)]
         if sum(lv.size for lv in levels) * copies == size:
             return levels
@@ -546,7 +559,7 @@ class _Replacement:
         for m, (w, h, data) in enumerate(new.levels):
             if (w, h) != mip_dims(width, height, m):
                 raise TexError(f"The new {old.name}'s smaller copies don't halve in size.")
-            mips.append(self._padded(old.name, new.fmt, w, h, data))
+            mips.append(self._padded(old.name, new.fmt, w, h, data, height))
         self.fmt, self.width, self.height, self.mips = new.fmt, width, height, mips
         self.sizes = [len(d) for d in mips]
         self.plan = chunk_plan(self.sizes)
@@ -564,8 +577,8 @@ class _Replacement:
         self.avg = tuple(float(x) for x in new.avg_rgba)
 
     @staticmethod
-    def _padded(name, fmt, w, h, data):
-        size = mip_size(fmt, w, h)
+    def _padded(name, fmt, w, h, data, top=None):
+        size = mip_size(fmt, w, h, top)
         if len(data) > size:
             raise TexError(f"The new {name} has more data than its size holds.")
         return bytes(data) + bytes(size - len(data))

@@ -10,6 +10,7 @@ import struct
 import unittest
 
 from app.tex import tx12
+from tests.test_tex_tx12 import block_height
 
 HAVE_NUMPY = importlib.util.find_spec("numpy") is not None
 HAVE_PIL = importlib.util.find_spec("PIL") is not None
@@ -35,12 +36,10 @@ def synthetic(w, h, alpha=True, noise=3.0, seed=7):
     return np.clip(np.round(img), 0, 255).astype(np.uint8)
 
 
-def reference_swizzle(linear, width_bytes, rows):
+def reference_swizzle(linear, width_bytes, rows, bh=None):
     """Byte by byte from the address formula (GOBs of 64 bytes x 8 rows, blocks of bh GOBs), as mods/rtts-equipment
-    and Fastball's tools read the game's textures."""
-    gobs, bh = -(-rows // 8), 1
-    while bh < gobs and bh < 16:
-        bh *= 2
+    and Fastball's tools read the game's textures. bh: NVN's for a mip 0 unless given."""
+    bh = bh or block_height(rows)
     gobs_x = -(-width_bytes // 64)
     size = gobs_x * -(-rows // (8 * bh)) * bh * 512
     out = bytearray(size)
@@ -95,6 +94,32 @@ class PixelsTest(unittest.TestCase):
                 self.assertEqual(pixels.deswizzle(tiled, width_bytes, rows), linear)
                 if width_bytes * rows <= 64 * 1024:
                     self.assertEqual(tiled, reference_swizzle(linear, width_bytes, rows))
+        # heights that are not a power of two: mip 0's block is NVN's (160 pixels of BC7: 4 GOBs, two bands of 32
+        # rows, where the smallest power of two covering the rows gives one band of 64)
+        for fmt, w, h in ((BC7, 1200, 160), (BC7, 1600, 300), (BC1, 1024, 144), (BC7, 64, 40), (RGBA8, 16, 17)):
+            with self.subTest(fmt=fmt, w=w, h=h):
+                width_bytes, rows = pixels.layout(fmt, w, h)
+                linear = rng.integers(0, 256, width_bytes * rows, dtype=np.uint8).tobytes()
+                tiled = pixels.swizzle(linear, width_bytes, rows)
+                self.assertEqual(len(tiled), tx12.mip_size(fmt, w, h))
+                self.assertEqual(pixels.block_gobs(fmt, h), block_height(rows))
+                self.assertEqual(pixels.deswizzle(tiled, width_bytes, rows), linear)
+                if width_bytes * rows <= 64 * 1024:
+                    self.assertEqual(tiled, reference_swizzle(linear, width_bytes, rows))
+        width_bytes, rows = pixels.layout(BC7, 64, 160)
+        linear = rng.integers(0, 256, width_bytes * rows, dtype=np.uint8).tobytes()
+        self.assertEqual(pixels.swizzle(linear, width_bytes, rows), reference_swizzle(linear, width_bytes, rows, 4))
+        self.assertNotEqual(pixels.swizzle(linear, width_bytes, rows), reference_swizzle(linear, width_bytes, rows, 8))
+        # a smaller mip is laid out from mip 0's block: 80 pixels under a 160-pixel mip 0 keep 4 GOBs
+        width_bytes, rows = pixels.layout(BC7, 32, 80)
+        linear = rng.integers(0, 256, width_bytes * rows, dtype=np.uint8).tobytes()
+        self.assertEqual(pixels.block_gobs(BC7, 80, 160), 4)
+        tiled = pixels.swizzle(linear, width_bytes, rows, pixels.block_gobs(BC7, 80, 160))
+        self.assertEqual(tiled, reference_swizzle(linear, width_bytes, rows, 4))
+        self.assertEqual(len(tiled), tx12.mip_size(BC7, 32, 80, 160))
+        pic = synthetic(32, 80)
+        stored = pixels.swizzle(pixels.encode(RGBA8, pic), *pixels.layout(RGBA8, 32, 80), pixels.block_gobs(RGBA8, 80, 160))
+        self.assertTrue(np.array_equal(pixels.decode(RGBA8, 32, 80, stored, top=160), pic))
         # anything after the mip (the smaller mips of a chain) is ignored; less than the mip is refused
         linear = bytes(range(256)) * 2
         tiled = pixels.swizzle(linear, 64, 8)
