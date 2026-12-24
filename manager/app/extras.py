@@ -411,22 +411,43 @@ def _remember(settings: Settings, keep: bool, path: Path, log: Log) -> list[str]
     return []
 
 
+def _in_the_way(settings: Settings) -> tuple[set, list, set]:
+    """(the mods with a file of SHARED in the game, every mod, the ones whose files stay). ExtrasError when Play's step
+    would refuse to take them out."""
+    keys = {packs.key(rel) for rel in SHARED}
+    out = {mod_id for key, entry in layer._read_layer(settings).items() if key in keys
+           for mod_id in entry.get("from", [])}
+    if not out:
+        return out, [], set()
+    all_mods = mods.load_all(settings)
+    keep = {m.id for m in applier.layer_mods(layer.recorded_mods(settings) - out, all_mods, settings)}
+    why = launcher.files_block(keep, all_mods, settings)
+    if why:
+        raise ExtrasError(why)
+    return out, all_mods, keep
+
+
+def check_ahead(settings: Settings) -> None:
+    """ExtrasError when make_way() or keep_originals() would refuse this game before a run of the setup without options.
+    It only reads."""
+    try:
+        if _in_the_way(settings)[0]:
+            layer.check_recorded(settings)
+        if copies_ahead(settings):
+            _check_originals(settings, _to_copy(settings))
+    except (layer.LayerError, packs.PackError, mods.ManifestError, OSError) as err:
+        raise ExtrasError(str(err)) from None
+
+
 def make_way(settings: Settings, log: Log, progress: Progress | None = None) -> None:
     """Take the game-file mods that are in a file of SHARED out of the game, as an update of a mod does; others stay.
     The equipment tool starts from the game's own files: it would lose such a mod's or take them for the original, and
     the next Play would refuse the file as changed by something else."""
-    keys = {packs.key(rel) for rel in SHARED}
     try:
-        out = {mod_id for key, entry in layer._read_layer(settings).items() if key in keys
-               for mod_id in entry.get("from", [])}
+        out, all_mods, keep = _in_the_way(settings)
         if not out:
             return
-        all_mods = mods.load_all(settings)
         names = ", ".join(sorted({m.id: m.name for m in all_mods}.get(i, i) for i in out))
-        keep = {m.id for m in applier.layer_mods(layer.recorded_mods(settings) - out, all_mods, settings)}
-        why = launcher.files_block(keep, all_mods, settings)
-        if why:
-            raise ExtrasError(why)
         log(f"Taking the game files of {names} out first; the next PLAY puts them back.")
         if progress:
             progress.tell("Taking your mods' game files out; the next PLAY puts them back")
@@ -467,6 +488,23 @@ def _changed(path: Path, listed: bool) -> bool:
         return head.startswith(BANK) and PICTURE in f.read(int.from_bytes(head[0x14:0x18], "little") * 0x140)
 
 
+def _check_originals(settings: Settings, missing: list[Path]) -> None:
+    """ExtrasError when one of `missing` (_to_copy) is no original: it has the equipment tool's items already. Where a
+    mod's file is on top, the game's own file that the mod layer keeps is looked at: make_way() puts that one back."""
+    romfs, folder = packs.romfs_root(settings), layer._layer_folder(settings)
+    under = _read(folder / layer.LAYER_RECORD, _backups)
+
+    def own(path: Path) -> Path:
+        backup = folder / "romfs" / under.get(packs.key(path.relative_to(romfs).as_posix()), "")
+        return backup if backup.is_file() else path
+    items = own(romfs / INVENTORY)
+    listed = items.is_file() and _changed(items, False)
+    for path in missing:
+        if _changed(own(path), listed):
+            raise ExtrasError(f"{path} has the added equipment in it already, but Fastball's copy of the original "
+                              f"({path.name}{ORIGINAL}) is gone. Put the game's original file back first.")
+
+
 def keep_originals(settings: Settings, log: Log, tell: Callable, check: Callable[[], None]) -> None:
     """Copy each file of SHARED to its .orig, which the equipment tool starts from and puts back one day. The tool makes
     a missing one itself, but trusts any that is there: a stop during its copy (1.4 GB) would leave a damaged one of the
@@ -477,12 +515,7 @@ def keep_originals(settings: Settings, log: Log, tell: Callable, check: Callable
         missing = _to_copy(settings)
         if not missing:
             return
-        items = packs.romfs_root(settings) / INVENTORY
-        listed = items.is_file() and _changed(items, False)
-        for path in missing:
-            if _changed(path, listed):
-                raise ExtrasError(f"{path} has the added equipment in it already, but Fastball's copy of the original "
-                                  f"({path.name}{ORIGINAL}) is gone. Put the game's original file back first.")
+        _check_originals(settings, missing)
         total = sum(path.stat().st_size for path in missing)
         drive, free = fastball._drive(Path(settings.game))
         need = total + fastball.GAME_ROOM

@@ -486,7 +486,7 @@ class TextureLayer(PackFixture):
                 layer._source_hash.cache_clear()   # read once per run: a new run sees the change
                 self.assertNotEqual(layer.tex_build(), first)
         layer._source_hash.cache_clear()
-        self.assertEqual(len(layer.TEX_SOURCES), 7)
+        self.assertEqual(len(layer.TEX_SOURCES), 9)
         self.assertTrue(all(p.is_file() for p in layer.TEX_SOURCES))
 
     def test_leftovers_are_swept(self):

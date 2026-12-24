@@ -129,10 +129,12 @@ def lz4_literals(data):
     return 1, literal_block(data)
 
 
-def spec(name, fmt, w, h, mips, chunks, preview=None, average=None, data=None):
+def spec(name, fmt, w, h, mips, chunks, preview=None, average=None, data=None, layers=1):
     """One entry of make_pack: chunks = [(first mip, mip count, (method, stored bytes))]; preview = (w, h, (method,
-    stored bytes)); data = the unpacked texture the chunks stand for (kept for the test's checks)."""
-    return dict(name=name, fmt=fmt, w=w, h=h, mips=mips, chunks=chunks, preview=preview, average=average, data=data)
+    stored bytes)); data = the unpacked texture the chunks stand for (kept for the test's checks);
+    layers: a one-mip texture's, its data back to back."""
+    return dict(name=name, fmt=fmt, w=w, h=h, mips=mips, chunks=chunks, preview=preview, average=average, data=data,
+                layers=layers)
 
 
 def make_pack(path, specs, trailer=b"", slack=0, stale=b""):
@@ -160,11 +162,11 @@ def make_pack(path, specs, trailer=b"", slack=0, stale=b""):
             blob += payload + bytes(-len(payload) % 16)
         for k, (first, count, (method, payload)) in enumerate(s["chunks"]):
             mw, mh = dims(s["w"], s["h"], first)
-            un = sum(sizes[first:first + count])
+            un = sum(sizes[first:first + count]) * s["layers"]
             unpacked += un
             struct.pack_into("<8s8sIHHHHI", e, 0x40 + 0x20 * k, hashlib.md5(b"%s%d" % (e[:64], k)).digest()[:8],
-                             layout(s["fmt"], mw, mh, s["mips"] - first), sum(sizes[first:]), mw, mh, 1, 1,
-                             s["mips"] - first)
+                             layout(s["fmt"], mw, mh, s["mips"] - first), sum(sizes[first:]) * s["layers"], mw, mh, 1,
+                             s["layers"], s["mips"] - first)
             struct.pack_into("<IIIIBBBB", e, 0xc0 + 0x14 * k, un, len(payload), rel[k], sum(sizes[:first]), method,
                              first, count, 9 + k)
         if s["preview"]:
@@ -178,7 +180,7 @@ def make_pack(path, specs, trailer=b"", slack=0, stale=b""):
             e[0x120:0x124] = bytes([0, 0x08 | (s["average"][3] < 1), 0x02, 0])
         else:
             e[0x120:0x124] = bytes([0, 0, 0x40, 0])
-        struct.pack_into("<IIHBB", e, 0x124, 0, 0x200, s["fmt"], 2, 0)
+        struct.pack_into("<IIHBB", e, 0x124, 0, 0x200, s["fmt"], 2 if s["layers"] == 1 else 7, 0)
         e[0x130:0x138] = bytes([len(s["chunks"]), 0xFF, 1, 0, 1, 1, 3, 0x40 if s["preview"] else 0])
         entry_data.append((e, blob))
         table += e
@@ -577,7 +579,7 @@ class TestTx12(PackTest):
         pack = tx12.Pack.read(path)
         self.assertEqual([pack.unpacked(e) for e in pack.entries], [s["chunks"][0][2][1] for s in specs])
         out = self.dir / "OUT.TEX"
-        for index, fmt in ((0, 0x59), (1, 0x14), (2, 0x15), (3, 0x59), (0, 0x07)):
+        for index, fmt in ((0, 0x59), (1, 0x14), (2, 0x07), (3, 0x15), (3, 0x59), (0, 0x07)):
             new = tx12.NewEntry(fmt, [(16, 16, bytes(mip_size(fmt, 16, 16)))], None, (0, 0, 0, 1))
             with self.subTest(index=index, fmt=fmt):
                 with self.assertRaises(tx12.TexError) as cm:

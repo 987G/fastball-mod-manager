@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from . import applier, builder, codemods, config, layer, library, mods, mtsm, packs, procs, profiles
+from . import applier, builder, codemods, config, layer, library, mods, mtsm, packs, procs, profiles, savebackups
 from .config import Settings
 
 LOG_LINES = 500
@@ -402,9 +402,10 @@ def _run_game(exe: Path, env: dict, settings: Settings, session: Session) -> int
 
 def _apply_files(selected: set[str], settings: Settings, session: Session,
                  on_applied: Callable[[], None] | None = None,
-                 check_needs: bool = True) -> tuple[list, Path]:
+                 check_needs: bool = True, before: Callable[[list, Path], None] | None = None) -> tuple[list, Path]:
     """Play's steps up to and including the file mods' install/uninstall/sync (game files and
-    scripts): (all mods, the profile). Raises _Stop, applier.GameRunning or applier.StepFailed."""
+    scripts): (all mods, the profile). `before(all mods, the profile)` runs once nothing stops it, before anything
+    changes. Raises _Stop, applier.GameRunning or applier.StepFailed."""
     block, beside = play_gate(procs.running_games(), settings)
     if block:
         raise _Stop(block)
@@ -422,6 +423,8 @@ def _apply_files(selected: set[str], settings: Settings, session: Session,
                     f"and mod files need changing; close {'it' if one else 'them'} first, then Play again.")
     if beside:
         session.add(f"No mod files need changing; playing beside {_copies_text(beside)}.")
+    if before is not None:
+        before(all_mods, profile)
     # The profile exists before any file step writes into it (a step creating part of a
     # missing own profile would stop ensure() from copying the normal one).
     profiles.ensure(profile, settings, session.add)
@@ -464,7 +467,20 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
     if extras.unlocks_at_play(settings):   # the first time it can take some minutes
         session.set("applying", "Unlocking the Road to the Show equipment ...")
     session.warning = extras.unlock_again(settings, session.add)   # before the mods' files go on top of its files
-    all_mods, profile = _apply_files(selected, settings, session, on_applied)
+    met = [lambda: None]
+
+    def keep_saves(all_mods: list, profile: Path) -> None:
+        try:
+            savebackups.finish(settings, session.add, playing=profile)
+        except savebackups.BackupError as err:
+            raise _Stop(str(err)) from err
+        said, met[0] = savebackups.before_play(settings, all_mods, selected, profile, session.add,
+                                               tell=lambda: session.set("applying", "Backing up your saves ..."))
+        if session.message == "Backing up your saves ...":
+            session.set("applying", "Installing and removing file mods ...")
+        session.warning = f"{session.warning} {said}".strip()
+
+    all_mods, profile = _apply_files(selected, settings, session, on_applied, before=keep_saves)
     selected, settings, _ = code_ready(selected, all_mods, settings)
 
     exe = exe_for(selected, all_mods, settings)
@@ -491,6 +507,7 @@ def _play(selected: set[str], settings: Settings, session: Session, servers: lis
         raise _Stop(block)
 
     session.add(f"Launching {exe} with profile {profile}")
+    met[0]()   # from here on the saves have met these mods
     code = _run_game(exe, env, settings, session)
     session.add(f"The game exited with code {code}.")
     if cfg is not None:

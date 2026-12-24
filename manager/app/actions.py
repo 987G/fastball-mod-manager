@@ -5,6 +5,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+from . import savebackups
 from .config import Settings
 
 
@@ -57,6 +58,11 @@ def folder_for(what, settings: Settings, mod_folders: dict[str, Path], profile: 
         return Path(settings.build_out)
     if what == "backups":   # the game's originals the manager keeps while mods change them
         return Path(settings.game) / "mod-backups"
+    if what == "save-backups":
+        path = savebackups.folder(settings)
+        if Path(settings.game).is_dir():
+            path.mkdir(exist_ok=True)
+        return path
     if what.startswith("mod:") and what[4:] in mod_folders:
         return Path(mod_folders[what[4:]])
     if what.startswith("mod:") and what[4:] in (named or {}):

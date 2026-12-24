@@ -37,11 +37,13 @@ class Settings:
     plain_background: bool = False  # on: a plain dark background, no smoke, dots, pattern or streaks
     developer_tools: bool = False   # on: the Developer mod and CODE MODS' start-up switches are shown and used
     keep_equipment_unlocked: bool = False   # PLAY unlocks it again (app/extras.py put_back)
+    auto_save_backups: bool = True   # the saves are backed up before what they meet changes (app/savebackups.py)
     vgmstream: Path | None = None  # vgmstream-cli.exe or its folder (SOUNDS: ATRAC9 and banks); default tools/vgmstream
 
 
 _INT_KEYS = {"port", "packages_port"}
-_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background", "developer_tools", "keep_equipment_unlocked"}
+_BOOL_KEYS = {"always_combined_exe", "animations", "plain_background", "developer_tools", "keep_equipment_unlocked",
+              "auto_save_backups"}
 _TEXT_KEYS = {"release_source"}
 _CHOICE_KEYS = {"text_size": ("small", "normal", "large", "xlarge")}
 _OPTIONAL_PATH_KEYS = {"theshow", "recomp", "setup", "build_wt", "profile_override"}
@@ -92,6 +94,11 @@ def game_version(settings: Settings) -> str | None:
         return seen[1]
     except (OSError, ValueError, TypeError):
         return None
+
+
+def unknown_game(settings: Settings) -> bool:
+    """Whether the Game folder has the code of a game version that Fastball did not run when this manager was made."""
+    return (Path(settings.game) / "game" / "exefs" / "main").is_file() and game_version(settings) is None
 
 
 def _built_without_avx2(settings: Settings) -> bool:
@@ -223,6 +230,15 @@ def is_setup_folder(path) -> bool:
         return False
 
 
+def is_fastball_folder(path) -> bool:
+    """Whether `path` is a Fastball of any version: a setup folder as is_setup_folder knows it, or one with Fastball.exe
+    and VERSION whose other files a later version has moved."""
+    try:
+        return is_setup_folder(path) or all((Path(path) / name).is_file() for name in ("Fastball.exe", "VERSION"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _setup_rank(path: Path, game: Path) -> tuple:
     """Sort key: the setup that installed this game first, then the newest version."""
     try:
@@ -277,7 +293,7 @@ def with_found_setup(settings: Settings, path: Path) -> Settings:
     unset or names no setup folder on a drive that is there. A working Setup folder is never changed, nor one whose
     update was cut short: UPDATE EVERYTHING goes on with that one."""
     if settings.setup is not None:
-        if (is_setup_folder(settings.setup) or update_was_cut_short(settings.setup)
+        if (is_fastball_folder(settings.setup) or update_was_cut_short(settings.setup)
                 or (Path(settings.state) / UPDATE_ALL).exists()):
             return settings
         anchor = Path(settings.setup).anchor

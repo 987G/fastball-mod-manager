@@ -312,6 +312,7 @@ class WriteTests(Harness):
                 self.app.changing = self.app.updating = None
                 if job:
                     setattr(self.app, job, threading.Event())
+                    getattr(self.app, job).back = None   # updateall.Run: not going back to an older Fastball
                 self.app.session.status = "downloading"
                 self.assertEqual(self.call("/api/music/switch-on", {})[1]["error"],
                                  f"Cannot change Music+ while {words}; wait for it to finish.")

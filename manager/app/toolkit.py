@@ -4,6 +4,7 @@ headers and libmlbrt.a, listed in <runtime_dir>\\runtime.json) laid over them.""
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Callable
@@ -126,18 +127,22 @@ def _setup_version(settings: Settings) -> str:
 
 
 def _version(release: str) -> tuple[int, ...] | None:
-    """(0, 2, 2) of "0.2.2+4bb5a02"; None for anything else."""
-    parts = str(release).split("+")[0].split(".")
-    return tuple(int(p) for p in parts) if all(p.isdigit() for p in parts) else None
+    """(0, 2, 2) of "0.2.2+4bb5a02" or "v0.2.2-beta1", as Fastball's updater reads it (installer/update.py
+    version_key); None when it does not begin with a number."""
+    found = re.match(r"v?(\d+(?:\.\d+)*)", str(release).strip(), re.ASCII)
+    return tuple(int(p) for p in found[1].split(".")) if found else None
 
 
-def _update_advice(have, want: str) -> str:
+def _update_advice(have, want: str, settings: Settings) -> str:
     """The step that brings a player's Fastball and mods back together, or "" when neither is the newer one."""
     mine, mods = _version(have), _version(want)
-    if mine is None or mods is None or mine == mods:
+    from . import updateall  # it imports this module
+    if not have or mods is None or mine == mods or (mine is None and not updateall.has_buttons(settings)):
         return ""
-    if mine < mods:
+    if mine is not None and mine < mods:
         return " To update Fastball, start Fastball.exe while holding Shift and press Update."
+    if updateall.has_buttons(settings):
+        return f" On HOME, press UPDATE EVERYTHING if it is there, or else GO BACK TO FASTBALL {want.split('+')[0]}."
     return " To get mods for it, press GET MODS, then DOWNLOAD SELECTED (update the manager first if it offers to)."
 
 
@@ -149,7 +154,7 @@ def check_versions(settings: Settings, runtime: dict) -> None:
     have = _setup_version(settings)
     if have != want:
         raise ToolkitError(f"The mods need Fastball {want}, and the setup folder {setup} is Fastball {have}."
-                           + (_update_advice(have, want) or f" Choose a Fastball {want} setup in SETTINGS."))
+                           + (_update_advice(have, want, settings) or f" Choose a Fastball {want} setup in SETTINGS."))
     install = Path(settings.game) / "fastball-install.json"
     try:
         release = json.loads(install.read_text(encoding="utf-8")).get("release")
@@ -159,7 +164,7 @@ def check_versions(settings: Settings, runtime: dict) -> None:
                            f"its setup.") from None
     if release != want:
         raise ToolkitError(f"The mods need Fastball {want}, and the game folder {settings.game} has Fastball "
-                           f"{release}." + (_update_advice(release, want)
+                           f"{release}." + (_update_advice(release, want, settings)
                                             or f" Install Fastball {want} with its setup."))
 
 

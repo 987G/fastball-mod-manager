@@ -274,7 +274,7 @@ class PageTests(unittest.TestCase):
             show({ ...idle, failed: "Why." }, "building", { running: true }); out.push($("extras-box").hidden);"""),
             [False, True])
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('$("update-box").hidden = !u || !!(state.extras && state.extras.running);', app)
+        self.assertIn('$("update-box").hidden = !(u || backHere) || !!(state.extras && state.extras.running);', app)
 
     def test_what_is_in_the_way(self):
         self.assertEqual(self.page("""

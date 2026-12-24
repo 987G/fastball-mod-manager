@@ -1297,6 +1297,31 @@ class GameFileModsTests(ExtrasFixture):
         self.assertEqual(seen, [False, True])
         self.assertEqual((self.romfs / (BANK + ".orig")).read_text(), "bank")   # not the mod's, which came out first
 
+    def test_a_look_ahead_says_what_would_be_refused_and_changes_nothing(self):
+        self.record(release=VERSION, steps={"equipment": {"key": "old", "installed": True}})
+        self.play()   # a mod's file is on top of the game's own
+        before = self.snapshot()
+        extras.check_ahead(self.settings)
+        with mock.patch.object(extras, "_changed", lambda path, _listed: path.name == Path(BANK).name):
+            with self.assertRaises(extras.ExtrasError) as caught:
+                extras.check_ahead(self.settings)
+        self.assertIn("is gone", str(caught.exception))
+        self.record(release=VERSION, steps={})   # no equipment to add: no originals are needed
+        with mock.patch.object(extras, "_changed", lambda _path, _listed: True):
+            extras.check_ahead(self.settings)
+        self.assertEqual({k: v for k, v in self.snapshot().items() if "install.json" not in k},
+                         {k: v for k, v in before.items() if "install.json" not in k})
+        self.put(self.romfs / BANK, "someone else's")
+        with self.assertRaises(extras.ExtrasError) as caught:
+            extras.check_ahead(self.settings)
+        self.assertIn("changed by something else", str(caught.exception))
+        self.put(self.romfs / BANK, "a mod's bank")
+        extras.check_ahead(self.settings)
+        (extras.layer._layer_folder(self.settings) / "romfs" / BANK).write_text("damaged")
+        with self.assertRaises(extras.ExtrasError) as caught:
+            extras.check_ahead(self.settings)
+        self.assertIn("missing or damaged", str(caught.exception))
+
     def test_update_everything_counts_the_copies(self):
         self.record(release=VERSION, steps={"equipment": {"key": "old", "installed": True}})
         with mock.patch.object(fastball, "room", return_value="No room.") as room:

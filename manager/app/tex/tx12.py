@@ -107,18 +107,26 @@ FORMATS = {
     0x0D: Format("BC1", 4, 4, 8),
     0x13: Format("BC4", 4, 4, 8),
     0x14: Format("BC5?", 4, 4, 16, False),     # face region masks; 16-byte blocks, codec not confirmed
-    0x15: Format("BC6H?", 4, 4, 16, False),    # stadium lightmaps; 16-byte blocks, codec not confirmed
+    0x15: Format("BC6H", 4, 4, 16, False),     # stadium lighting: takes an EXR (takes_light), never a PNG
     0x16: Format("BC7", 4, 4, 16),
     0x59: Format("ASTC 6x6", 6, 6, 16, False),
 }
+LIGHT = 0x15                   # BC6H, unsigned: light over its whole range (app/tex/bc6h.py)
 MAX_MIPS = 16
 MAX_PREVIEW = 32               # a loading preview's longest side
 
 
 def writable(fmt):
-    """Whether write() can put a texture of this format in."""
+    """Whether a PNG can be put in a texture of this format."""
     f = FORMATS.get(fmt)
     return f is not None and f.writable
+
+
+def takes_light(entry):
+    """Whether write() can put new light (LIGHT) in this entry: one mip and any number of layers, which is every one
+    the game has."""
+    return entry.fmt == LIGHT and entry.mips == 1 and entry.depth <= 1 and len(entry.levels) == 1 \
+        and entry.size == entry.levels[0].size * max(1, entry.layers)
 
 
 @dataclass
@@ -196,11 +204,13 @@ class Entry:
 class NewEntry:
     """A replacement texture: levels = mips largest first, each (width, height, block-linear data); data shorter
     than the mip's padded size is padded with zeros. preview = (width, height, data) or None (the entry then has
-    no loading preview)."""
+    no loading preview). layers: a lighting texture's; its one level then holds the layers' data, one after another,
+    each padded to its size."""
     fmt: int
     levels: list
     preview: tuple | None
     avg_rgba: tuple
+    layers: int = 1
 
 
 # ---- sizes ---------------------------------------------------------------------------------------------------------
@@ -367,6 +377,21 @@ def _packed(data):
     for at in range(0, len(data), LZ4_BLOCK):
         block = _literal_block(data[at:at + LZ4_BLOCK])
         parts += [struct.pack("<I", len(block)), block]
+    return LZ4_BLOCKS, b"".join(parts) + struct.pack("<I", 0)
+
+
+def _repacked(data, old, src):
+    """data in linked LZ4 blocks like _packed, but each block that holds what it held in `old` (as long as data, packed
+    as `src`), and follows the same 64 KiB, keeps its packed bytes: a small change in a big lighting texture then adds
+    little to the pack."""
+    parts, pos = [], 0
+    for at in range(0, len(data), LZ4_BLOCK):
+        n = int.from_bytes(src[pos:pos + 4], "little")
+        since, end = max(0, at - LZ4_WINDOW), at + LZ4_BLOCK
+        same = data[since:end] == old[since:end]
+        block = src[pos + 4:pos + 4 + n] if same else _literal_block(data[at:end])
+        parts += [struct.pack("<I", len(block)), block]
+        pos += 4 + n
     return LZ4_BLOCKS, b"".join(parts) + struct.pack("<I", 0)
 
 
@@ -544,10 +569,14 @@ class _Replacement:
         if not 0 <= index < len(pack.entries):
             raise TexError(f"{pack.name} has no texture number {index}.")
         old = self.old = pack.entries[index]
-        if not (writable(old.fmt) and writable(new.fmt)):
+        light = takes_light(old) and new.fmt == LIGHT
+        if not light and not (writable(old.fmt) and writable(new.fmt)):
             raise TexError("This texture uses a format the manager can't change yet.")
-        if old.depth > 1 or old.layers > 1:
+        if not light and (old.depth > 1 or old.layers > 1):
             raise TexError(f"{old.name} in {pack.name} is a layered texture the manager can't change.")
+        self.layers = max(1, old.layers)
+        if new.layers != self.layers or light and [tuple(v[:2]) for v in new.levels] != [(old.width, old.height)]:
+            raise TexError(f"The new {old.name} must have the size and layers of the game's own.")
         if not new.levels:
             raise TexError(f"The new {old.name} has no pictures to put in.")
         width, height = new.levels[0][:2]
@@ -559,13 +588,19 @@ class _Replacement:
         for m, (w, h, data) in enumerate(new.levels):
             if (w, h) != mip_dims(width, height, m):
                 raise TexError(f"The new {old.name}'s smaller copies don't halve in size.")
-            mips.append(self._padded(old.name, new.fmt, w, h, data, height))
+            mips.append(self._padded(old.name, new.fmt, w, h, data, height, self.layers))
         self.fmt, self.width, self.height, self.mips = new.fmt, width, height, mips
         self.sizes = [len(d) for d in mips]
         self.plan = chunk_plan(self.sizes)
         self.chunks = []                       # (method, stored bytes, unpacked, unpacked offset, first, count)
         for first, count in self.plan:
-            method, payload = _packed(b"".join(mips[first:first + count]))
+            chunk = b"".join(mips[first:first + count])
+            was = old.chunks[0]
+            if light and was.method == LZ4_BLOCKS and was.unpacked == len(chunk) > BIG_CHUNK:
+                at = old.data_offset + was.offset
+                method, payload = _repacked(chunk, pack.unpacked(old), pack.data[at:at + was.stored])
+            else:
+                method, payload = _packed(chunk)
             self.chunks.append((method, payload, sum(self.sizes[first:first + count]), sum(self.sizes[:first]),
                                 first, count))
         self.preview = None
@@ -577,8 +612,8 @@ class _Replacement:
         self.avg = tuple(float(x) for x in new.avg_rgba)
 
     @staticmethod
-    def _padded(name, fmt, w, h, data, top=None):
-        size = mip_size(fmt, w, h, top)
+    def _padded(name, fmt, w, h, data, top=None, layers=1):
+        size = mip_size(fmt, w, h, top) * layers
         if len(data) > size:
             raise TexError(f"The new {name} has more data than its size holds.")
         return bytes(data) + bytes(size - len(data))
@@ -599,7 +634,7 @@ class _Replacement:
         for k, (method, payload, unpacked, at, first, count) in enumerate(self.chunks):
             w, h = mip_dims(self.width, self.height, first)
             struct.pack_into("<8s8sIHHHHI", e, 0x40 + 0x20 * k, _md5(b"".join(self.mips[first:])),
-                             layout_hashes[k], sum(self.sizes[first:]), w, h, 1, 1, len(self.mips) - first)
+                             layout_hashes[k], sum(self.sizes[first:]), w, h, 1, self.layers, len(self.mips) - first)
             struct.pack_into("<IIIIBBBB", e, 0xc0 + 0x14 * k, unpacked, len(payload), len(blob), at, method,
                              first, count, tags[k])
             blob += payload + bytes(-len(payload) % 16)
@@ -630,8 +665,8 @@ def write(pack, replaced, out):
     table bytes and its data bytes (only its data offset moves, when a new layout makes the layout block longer);
     replaced entries' new data goes after the old data, which stays where it was, unused. With nothing replaced the
     file comes out byte for byte the same. Refused before anything is written: a texture whose format is not
-    writable() (ASTC 0x59, 0x14, 0x15) or is layered, a preview over MAX_PREVIEW a side, mips that don't halve or
-    hold too much. Written to a temporary file next to `out`, synced to disk, then put in its place."""
+    writable() (ASTC 0x59, 0x14) or is layered, but for new light in a lighting texture (takes_light()), a preview
+    over MAX_PREVIEW a side, mips that don't halve or hold too much. Written to a temporary file next to `out`, synced to disk, then put in its place."""
     out = Path(out)
     reps = {i: _Replacement(pack, i, new) for i, new in sorted(replaced.items())}
 

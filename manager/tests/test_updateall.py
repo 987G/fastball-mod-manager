@@ -14,7 +14,8 @@ from pathlib import Path
 from unittest import mock
 
 from app import __main__ as app_main
-from app import builder, config, fastball, launcher, releases, selfupdate, server, toolkit, updateall
+from app import (builder, config, extras, fastball, launcher, releases, savebackups, selfupdate, server, toolkit,
+                 updateall)
 from tests import make_game
 
 R1, R2 = "2026.12.11", "2026.12.12"
@@ -56,7 +57,7 @@ class UpdateAllCase(unittest.TestCase):
         patches = {
             (config, "MANAGER"): self.manager, (selfupdate, "download"): self.fake_manager,
             (selfupdate, "start_updater"): self.fake_start_updater, (fastball, "get"): self.fake_get,
-            (fastball, "swap"): self.fake_swap, (fastball, "rebuild"): self.fake_rebuild,
+            (fastball, "check_game"): self.fake_check_game, (fastball, "swap"): self.fake_swap, (fastball, "rebuild"): self.fake_rebuild,
             (releases, "install"): self.fake_install, (releases, "_open"): self.fake_open,
             (builder, "build"): self.fake_build, (builder, "state"): lambda _s: {"up_to_date": self.built},
             (updateall, "RESTART_WAIT"): 0, (fastball, "_drive"): lambda path: ("C:", self.free),
@@ -149,8 +150,13 @@ class UpdateAllCase(unittest.TestCase):
         progress(f"Downloading Fastball {entry['version']}", entry["size"], entry["size"])
         return self.root / "new"
 
-    def fake_swap(self, _settings, _new, _log):
+    def fake_check_game(self, _settings, folder, _log):
+        self.ran("check_game")
+        self.checked = folder
+
+    def fake_swap(self, _settings, _new, _log, back=False):
         self.ran("swap")
+        self.assertTrue(back or not updateall._ahead(self.settings, F2))   # the real one refuses that
         self.set_setup(F2)
 
     def fake_rebuild(self, _settings, _log, progress, options=(), on_log=None):
@@ -655,6 +661,271 @@ class RunTests(UpdateAllCase):
         self.assertEqual(updateall.at_start(self.settings, "The manager is now release x."), (None, None))
 
 
+class GoBackTests(UpdateAllCase):
+    """The manager is the newest (R2, whose mods need F2), and Fastball updated itself to F3."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_manager(R2)
+        self.set_mods(R2)
+        self.set_setup(F3)
+        self.set_game(F3)
+
+    def back_offer(self, newer=None, index=None):
+        return updateall.back_offer(self.settings, index, newer)
+
+    def no_code_mods(self):
+        write(self.settings.mods / "alpha" / "mod.json", {"name": "Alpha"})
+
+    def test_offered_when_no_release_fits(self):
+        self.assertIsNone(self.offer())
+        self.assertEqual(self.back_offer(), {"version": "0.2.2", "have": "0.3.0", "steps": ["fastball", "build"],
+                                             "cannot": None, "download": True, "needed": True, "unfinished": False,
+                                             "split": None, "can_keep": False, "hidden": False})
+        self.assertEqual(self.back_offer(index=self.index()), self.back_offer())
+
+    def test_offered_for_the_setup_or_the_game_alone(self):
+        self.set_game(F2)
+        self.assertEqual(self.back_offer()["have"], "0.3.0")
+        self.set_setup(F2)
+        self.assertIsNone(self.back_offer())
+        self.set_game(F3)   # the setup is back already: only the game is left
+        self.assertEqual((self.back_offer()["have"], self.back_offer()["download"]), ("0.3.0", False))
+
+    def test_a_newer_release_that_fits_is_offered_instead(self):
+        for fits in (F3, "0.4.0+7654321"):
+            newer = dict(NEWER, release="2026.12.30", fastball=fits)
+            self.assertIsNone(self.back_offer(newer))
+            self.assertIn("manager", self.offer(newer)["steps"])
+
+    def test_a_newer_release_that_does_not_fit_either(self):
+        self.set_manager(R1)
+        self.assertEqual(self.offer(NEWER)["steps"], ["manager"])   # the ordinary update leaves Fastball alone
+        found = self.back_offer(NEWER)
+        self.assertEqual((found["version"], found["steps"]), ("0.2.2", ["manager", "fastball", "build"]))
+
+    def test_not_offered(self):
+        write(self.manager / ".git", "gitdir: x")
+        self.assertIsNone(self.back_offer())
+        (self.manager / ".git").unlink()
+        self.settings.release_source = "D:\\test"
+        self.assertIsNone(self.back_offer())
+        self.settings.release_source = ""
+        write(self.state / "update-all.json", {"release": R2, "step": "mods"})   # GO ON or STOP comes first
+        self.assertIsNone(self.back_offer())
+        (self.state / "update-all.json").unlink()
+        self.set_setup(F1)
+        self.set_game(F1)
+        self.assertIsNone(self.back_offer())
+
+    def test_cannot(self):
+        self.free = 1 << 30
+        self.assertIn("Fastball 0.2.2 ready needs", self.back_offer(index=self.index())["cannot"])
+        self.free = 100 << 30
+        self.index_changes = {"fastball_setup": None}
+        self.assertEqual(self.back_offer(index=self.index())["cannot"], updateall.NO_WAY_BACK.format(R2, "0.2.2"))
+        self.settings.setup = None
+        self.assertEqual(self.back_offer()["cannot"], toolkit.SETUP_UNSET)
+
+    def shown(self) -> list:
+        found = self.back_offer()
+        return [key for key in ("needed", "unfinished", "can_keep", "hidden") if found[key]]
+
+    def test_without_code_mods_it_can_be_put_away(self):
+        self.assertFalse(updateall.keep(self.settings, None, None))   # a mod that is on needs the older one
+        self.assertEqual(self.shown(), ["needed"])
+        self.no_code_mods()
+        self.assertEqual(self.shown(), ["can_keep"])
+        self.assertTrue(updateall.keep(self.settings, None, None))
+        self.assertEqual(self.shown(), ["can_keep", "hidden"])
+        self.set_setup("0.3.1+7654321")   # a manager that gets no new mods must not ask again at every Fastball
+        self.set_game("0.3.1+7654321")
+        self.assertEqual(self.shown(), ["can_keep", "hidden"])
+        write(self.settings.mods / "alpha" / "mod.json", {"name": "Alpha", "runtime": {
+            "branch": "br/alpha", "env_on": {}, "env_off": {}}})
+        self.assertEqual(self.shown(), ["needed"])   # it comes back with a code mod
+        self.no_code_mods()
+        self.run_job(back=True)
+        self.set_setup(F3)
+        self.set_game(F3)
+        self.assertEqual(self.shown(), ["can_keep"])   # the player went back since
+        write(self.state / updateall.KEPT, "{broken")
+        self.assertEqual(self.shown(), ["can_keep"])
+
+    def test_one_that_was_begun_cannot_be_put_away(self):
+        self.no_code_mods()
+        updateall.keep(self.settings, None, None)
+        self.set_setup(F2)   # stopped after the swap
+        self.assertEqual(self.shown(), ["unfinished"])
+        self.assertFalse(updateall.keep(self.settings, None, None))
+        self.set_setup(F3)
+        old = self.setup_dir / ".update" / "old-20261223-120000"
+        write(old / "models" / "x", "of the newer one")   # Fastball's own update leaves such a folder too
+        self.assertEqual(self.shown(), ["can_keep", "hidden"])
+        write(old / fastball.BACK_MARK, "")
+        self.assertEqual(self.shown(), ["unfinished"])
+
+    def test_the_setup_and_the_game_on_different_versions(self):
+        self.no_code_mods()
+        self.set_game(F2)   # Fastball's own update did not build the game yet
+        self.assertEqual(self.shown(), [])
+        self.assertEqual(self.back_offer()["split"], ["0.3.0", "0.2.2"])
+        self.set_game("")   # its record does not say
+        self.assertEqual((self.shown(), self.back_offer()["split"]), ([], None))
+        (self.game / "fastball-install.json").unlink()
+        self.assertEqual((self.shown(), self.back_offer()["split"]), (["can_keep"], None))
+
+    def test_a_version_without_plain_numbers_is_newer_too(self):
+        for have in ("0.3.0-beta1+abc", "0.3.0-nightly+abc", "v0.3.0+abc", "0.3.0 (dev)", "nightly"):
+            with self.subTest(have):
+                self.set_setup(have)
+                self.set_game(F2)
+                self.assertIsNone(self.offer())
+                self.assertEqual(self.back_offer()["have"], have.split("+")[0])
+                self.calls, self.built = [], True
+                self.run_job()
+                self.assertEqual(self.calls, [])
+        self.set_setup("0.2.1-beta2+abc")
+        self.assertIsNone(self.back_offer())
+        self.assertIsNotNone(self.offer())
+
+    def test_an_ordinary_swap_looks_first_unless_fastball_is_clearly_older(self):
+        other = "0.2.2+0000000"
+        for setup, game, looks in ((F1, F1, False), (other, other, True), (other, F1, True), (F1, other, True),
+                                   ("0.2.1-beta+1", "", False)):
+            with self.subTest((setup, game)):
+                self.set_setup(setup)
+                self.set_game(game)
+                self.calls, self.built = [], True
+                self.run_job()
+                self.assertEqual("check_game" in self.calls, looks)
+                self.assertIn("swap", self.calls)
+
+    def test_a_game_update_this_fastball_does_not_know(self):
+        main = self.game / "game" / "exefs" / "main"
+        write(main, "the code of 1.0.25")
+        said = self.back_offer()["cannot"]
+        self.assertIn("is on an update that Fastball 0.2.2 does not know", said)
+        self.assertEqual(said.count(". "), 0)
+        with self.assertRaises(updateall.UpdateFailed):
+            self.run_job(back=True)
+        self.assertEqual((self.calls, self.journal()), ([], None))   # not one download
+        self.set_manager(R1)
+        self.assertIsNone(self.back_offer(NEWER)["cannot"])   # the new manager may know it
+
+    def test_not_on_home_where_code_mods_can_never_run(self):
+        with mock.patch.object(config, "code_problem", lambda _settings: ("long", "short")):
+            self.assertTrue(self.back_offer()["hidden"])
+            self.set_setup(F2)
+            self.assertFalse(self.back_offer()["hidden"])   # begun: it has to be finished all the same
+
+    def test_a_setup_folder_with_another_layout(self):
+        for rel in ("recomp/gen.py", "tools/build.py"):
+            (self.setup_dir / rel).unlink()
+        self.assertIsNone(self.back_offer()["cannot"])
+        self.run_job(back=True)
+        (self.setup_dir / "Fastball.exe").unlink()
+        (self.setup_dir / "recomp" / "gen.py").unlink()
+        self.set_game(F3)
+        self.assertIn("There is no Fastball setup", self.back_offer()["cannot"])
+
+    def test_what_the_equipment_refuses_is_found_before_anything_changes(self):
+        with mock.patch.object(extras, "check_ahead", side_effect=extras.ExtrasError("Its original is gone.")):
+            self.assertEqual(self.failed(back=True), "Going back to Fastball 0.2.2 stopped: Its original is gone.")
+        self.assertEqual((self.calls, self.journal()), ([], None))
+
+    def test_mods_that_cannot_be_read_may_need_it(self):
+        write(self.settings.mods / "alpha" / "mod.json", "{broken")
+        self.assertTrue(self.back_offer()["needed"])
+
+    def test_an_ordinary_press_never_goes_back(self):
+        self.built = True
+        self.run_job()
+        self.assertEqual(self.calls, [])
+        self.set_mods(R1)
+        self.run_job()
+        self.assertEqual(self.calls, ["take_out", "install"])
+
+    def test_going_back(self):
+        titles = []
+        self.during = {name: lambda: titles.append(self.session.progress.snapshot()["title"])
+                       for name in ("get", "check_game", "rebuild", "build")}
+        self.during["swap"] = lambda: titles.append(self.journal())
+        said = self.run_job(back=True)
+        self.assertEqual(said, "Fastball 0.2.2 is back in place, and the game is built with it and your mods.")
+        self.assertEqual(self.calls, ["get", "check_game", "swap", "rebuild", "build"])
+        self.assertEqual(self.checked, self.root / "new")
+        self.assertEqual(titles, ["Going back to Fastball 0.2.2"] * 2 + [
+            {"release": R2, "step": "fastball", "steps": ["fastball", "build"], "warnings": [], "back": F2}] + [
+            "Going back to Fastball 0.2.2", "Building the game with your mods"])
+        self.assertIsNone(self.journal())
+        self.assertIsNone(self.back_offer())
+        self.assertEqual(self.job.state()["back"], "0.2.2")
+
+    def test_going_back_without_code_mods(self):
+        self.no_code_mods()
+        self.assertEqual(self.run_job(back=True), "Fastball 0.2.2 is back in place, and the game is built with it.")
+        self.assertEqual(self.calls, ["get", "check_game", "swap", "rebuild"])
+
+    def test_going_back_by_way_of_a_newer_manager(self):
+        self.set_manager(R1)
+        self.assertEqual(self.run_job(NEWER, back=True), updateall.CLOSING)
+        self.assertEqual(self.calls, ["manager", "updater", "restart"])
+        self.assertEqual(self.offer()["back"], "0.2.2")   # also while the check for a newer one has not answered
+        self.set_manager(R2)
+        self.assertEqual(updateall.at_start(self.settings, "x"), ("go on", None))
+        self.calls = []
+        self.run_job()
+        self.assertEqual(self.calls, ["get", "check_game", "swap", "rebuild", "build"])
+
+    def test_what_changes_nothing_leaves_nothing_to_finish(self):
+        for step, calls in (("get", ["get"]), ("check_game", ["get", "check_game"])):
+            with self.subTest(step):
+                self.calls, self.fail = [], {step: fastball.FastballError("It is gone.")}
+                self.assertEqual(self.failed(back=True), "Going back to Fastball 0.2.2 stopped: It is gone.")
+                self.assertEqual(self.calls, calls)
+                self.assertIsNone(self.journal())
+                self.assertIsNotNone(self.back_offer())
+        self.fail, self.calls, self.offline = {}, [], True
+        self.failed("Going back to Fastball 0.2.2 stopped: ", "check your internet connection", back=True)
+        self.assertEqual((self.calls, self.journal()), ([], None))
+
+    def test_a_failure_in_the_middle_is_gone_on_with(self):
+        self.fail = {"rebuild": fastball.FastballError("No room.")}
+        self.failed("Going back to Fastball 0.2.2 stopped: No room.", back=True)
+        self.assertIsNone(self.back_offer())
+        self.assertEqual(self.offer(), {"steps": ["fastball", "build"], "cannot": None, "resume": True, "back": "0.2.2"})
+        self.assertEqual(updateall.at_start(self.settings, None), (
+            "idle", "Going back to Fastball 0.2.2 is not finished; FINISH GOING BACK does the rest."))
+        self.fail, self.calls = {}, []
+        self.run_job()
+        self.assertEqual(self.calls, ["check_game", "rebuild", "build"])   # the setup is in place already
+        self.assertEqual(self.checked, self.setup_dir)
+        self.assertIsNone(self.journal())
+
+    def test_a_release_that_fits_ends_an_unfinished_way_back(self):
+        self.set_setup(F2)
+        write(self.state / "update-all.json", {"release": R2, "step": "fastball", "steps": ["fastball"], "back": F2})
+        found = self.offer(dict(NEWER, release="2026.12.30", fastball=F3))
+        self.assertNotIn("back", found)
+        self.assertEqual(found["steps"][:2], ["manager", "fastball"])
+
+    def test_stop(self):
+        self.during["get"] = lambda: self.job.stop()
+        self.assertEqual(self.run_job(back=True), "Going back to Fastball 0.2.2 was stopped; nothing was changed.")
+        self.assertEqual((self.calls, self.journal()), (["get"], None))
+        self.during = {"swap": lambda: self.job.stop()}
+        self.assertEqual(self.run_job(back=True),
+                         "Going back to Fastball 0.2.2 was stopped; the steps that were finished are kept.")
+        self.assertIsNone(self.journal())
+        self.assertFalse(self.back_offer()["download"])   # and it is offered again, for the game
+
+    def test_a_list_that_needs_another_fastball_now(self):
+        write(self.manager / "release.json", {"repo": "owner/name", "tag": R2, "fastball": "0.2.1+74d3f93"})
+        self.failed("needs Fastball 0.2.2+4bb5a02 now", back=True)
+        self.assertEqual(self.calls, [])
+
+
 class AtStartTests(UpdateAllCase):
     def start(self, updated=None, **journal):
         write(self.state / "update-all.json", journal)
@@ -766,6 +1037,33 @@ class ApiTests(UpdateAllCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.005)
 
+    def test_the_saves_are_backed_up_before_fastball_and_the_build(self):
+        self.set_manager(R2)
+        write(self.game / "profile" / "account.uid", "x")
+        why = []
+        self.during["get"] = lambda: why.append(savebackups.last(self.settings, self.game / "profile")["why"])
+        self.assertEqual(self.request("/api/update/all", {})[0], 202)
+        self.wait()
+        self.assertEqual(self.app.session.status, "idle", self.app.session.message)
+        self.assertEqual(why, ["before Fastball was changed"])
+
+    def test_without_a_backup_only_when_the_player_says_so(self):
+        self.set_manager(R2)
+        with mock.patch.object(savebackups, "make", side_effect=savebackups.BackupError("the drive is full.")):
+            self.request("/api/update/all", {})
+            self.wait()
+            self.assertEqual(self.calls, [])   # nothing was begun
+            self.assertEqual(self.app.session.message, "Updating Fastball stopped: your saves could not be backed up: the "
+                             "drive is full. Press the button again to try again or to go on without a backup.")
+            body = self.request("/api/state")[1]
+            self.assertTrue(body["update_all"]["resume"])
+            self.assertEqual(body["saves"]["failed"]["update"], "the drive is full.")
+            self.request("/api/update/all", {"without_backup": True})
+            self.wait()
+        self.assertEqual(self.app.session.status, "idle", self.app.session.message)
+        self.assertIn("build", self.calls)
+        self.assertIsNone(self.request("/api/state")[1]["saves"]["failed"]["update"])
+
     def test_offered_run_and_done(self):
         self.set_manager(R2)
         offered, session = self.state_now()
@@ -802,6 +1100,104 @@ class ApiTests(UpdateAllCase):
         self.assertEqual((session["status"], session["message"], session["progress"]),
                          ("idle", f"Everything is up to date: release {R2} with Fastball 0.2.2.", None))
         self.finish_quit.assert_not_called()
+
+    def go_back_now(self):
+        return self.request("/api/state")[1]["go_back"]
+
+    SHOWN = {"version": "0.2.2", "steps": ["fastball", "build"]}   # what the question named
+
+    def test_only_what_the_question_named_is_begun(self):
+        self.set_manager(R2)
+        self.set_mods(R2)
+        self.set_setup("0.4.0+7654321")
+        self.app._index = self.index()
+
+        def check(_settings, _info, last=None, seen=None):   # a release for 0.3.0 has come out meanwhile
+            seen(self.index("2026.12.30", F3))
+            return dict(NEWER, release="2026.12.30", fastball=F3)
+        with mock.patch.object(releases, "newer_release", check):
+            code, body = self.request("/api/update/back", self.SHOWN)
+        self.assertEqual((code, body["error"]), (409, server.OTHER_WAY_BACK))
+        self.app._newer, self.app._index = None, self.index()
+        for sent in ({}, {"version": "0.2.2"}, dict(self.SHOWN, steps=["fastball"]), dict(self.SHOWN, version="0.3.0")):
+            with self.subTest(sent):
+                self.assertEqual(self.request("/api/update/back", sent), (409, {"error": server.OTHER_WAY_BACK}))
+        self.assertEqual((self.calls, self.journal()), ([], None))
+
+    def test_going_back_asks_too_when_the_saves_cannot_be_backed_up(self):
+        self.set_manager(R2)
+        self.set_mods(R2)
+        self.set_setup(F3)
+        self.set_game(F3)
+        self.app._index, self.app._newer_at = self.index(), time.monotonic()
+        with mock.patch.object(savebackups, "make", side_effect=savebackups.BackupError("the drive is full.")):
+            self.assertEqual(self.request("/api/update/back", self.SHOWN)[0], 202)
+            self.wait()
+            self.assertEqual(self.calls, [])   # nothing was begun
+            body = self.request("/api/state")[1]
+            self.assertIn("the drive is full. Press the button again", body["session"]["message"])
+            self.assertEqual((body["saves"]["failed"]["update"], body["go_back"]["version"]), ("the drive is full.", "0.2.2"))
+            self.assertEqual(self.request("/api/update/back", dict(self.SHOWN, without_backup=True))[0], 202)
+            self.wait()
+        self.assertEqual(self.app.session.status, "idle", self.app.session.message)
+        self.assertIn("build", self.calls)
+
+    def test_going_back_offered_run_and_done(self):
+        self.set_manager(R2)
+        self.set_mods(R2)
+        self.set_setup(F3)
+        self.set_game(F3)
+        self.assertIsNone(self.go_back_now())   # the check for a newer release has not answered: one may fit
+        self.app._index, self.app._newer_at = self.index(), time.monotonic()
+        self.assertEqual(self.go_back_now()["version"], "0.2.2")
+        self.assertIsNone(self.state_now()[0])
+        self.assertEqual(self.request("/api/update/all", {})[0], 409)
+        inside, go = threading.Event(), threading.Event()
+        self.during["get"] = lambda: (inside.set(), go.wait(10))
+        self.assertEqual(self.request("/api/update/back", self.SHOWN)[0], 202)
+        self.assertTrue(inside.wait(10))
+        self.assertIsNone(self.go_back_now())
+        running, session = self.state_now()
+        self.assertEqual((running["back"], running["running"]), ("0.2.2", True))
+        self.assertEqual(session["progress"]["title"], "Going back to Fastball 0.2.2")
+        code, body = self.request("/api/play", {})
+        self.assertEqual((code, body["error"]), (409, "Cannot play while Fastball is being changed to an older one; wait "
+                                                      "for it to finish, or press STOP GOING BACK."))
+        self.assertEqual(self.request("/api/update/back", self.SHOWN)[0], 409)
+        go.set()
+        self.wait()
+        self.assertIn("is back in place", self.app.session.message)
+        self.assertEqual((self.state_now()[0], self.go_back_now()), (None, None))
+
+    def test_going_back_asks_github_first(self):
+        self.set_manager(R2)
+        self.set_setup(F3)
+        self.app._newer_wait = server.NEWER_RETRY   # the last check failed
+        self.assertIsNotNone(self.go_back_now())
+        fits = dict(NEWER, release="2026.12.30", fastball=F3)
+        for answer, text in ((None, "could not reach GitHub, so nothing was changed"), (fits, "no need to go back")):
+            def check(_settings, _info, last=None, seen=None, answer=answer):
+                if answer is None:
+                    return last
+                seen(self.index("2026.12.30", F3))
+                return answer
+            with self.subTest(text), mock.patch.object(releases, "newer_release", check):
+                code, body = self.request("/api/update/back", self.SHOWN)
+                self.assertEqual(code, 409)
+                self.assertIn(text, body["error"])
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.go_back_now())
+
+    def test_keeping_the_newer_fastball(self):
+        self.set_manager(R2)
+        self.set_setup(F3)
+        write(self.settings.mods / "alpha" / "mod.json", {"name": "Alpha"})
+        self.app._index = self.index()
+        self.assertEqual(self.request("/api/update/back/keep", {})[0], 409)   # the game is not on it
+        self.set_game(F3)
+        self.assertFalse(self.go_back_now()["hidden"])
+        self.assertEqual(self.request("/api/update/back/keep", {}), (200, {"status": "kept"}))
+        self.assertTrue(self.go_back_now()["hidden"])
 
     def test_failed_then_stopped(self):
         self.set_manager(R2)

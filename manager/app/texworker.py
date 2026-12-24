@@ -16,6 +16,9 @@ after each picture. Prints one JSON line last: {"ok": true, "notes": ["name: 2x 
 taken out of the shine", ...]} and exits 0,
 or {"ok": false, "error": "<one plain sentence>"} and exits 1.
 
+A stadium's lighting texture takes an EXR: {"name", "exr": the picture, "layer": 1 or up, null for a texture with one
+layer} (replace.lit_entry). Prints "encoding <name>: <done> of <total> blocks" as it goes.
+
 With "fonts": {"sheet": a texture name, "top": its first free row, "glyphs": [{"x", "y", "w", "h", "pad",
 "contours"}, ...]} (app/layouts/fontsheet.py's job()), the letters are drawn into that texture's rows from "top" down
 (app/tex/sdf.py), the rows above kept as the game's blocks.
@@ -25,7 +28,10 @@ A "pictures" job draws textures for the TEXTURES screen instead: {"job": "pictur
 smallest mip that is at least that big; 0 or none: mip 0), "opaque": true leaves the alpha out of "png", "mask":
 its alpha as a grey PNG, "rgb": its colour with the alpha left out, "raw": the game's own blocks of mip 0 in a file
 other programs read (.astc for ASTC, .dds otherwise)}, ...]}; each of png/mask/rgb/raw is optional. ASTC is drawn
-by tex/astc.py; formats nothing here can draw (0x14, 0x15) only go out raw. Prints
+by tex/astc.py; a format nothing here can draw (0x14) only goes out raw. A lighting texture (tx12.LIGHT) is drawn toned
+to its own brightest light (bc6h.toned), its layers one under another, or only "layer": k. For one, "layers": [{"exr":
+the layer with its whole range, "png": the toned view}, ...] writes one of each per layer, and "view": an EXR of a mod
+is drawn into "png" in its place. Prints
 "picture <index>" after each item and "progress <done> <total>"; one texture that can't be drawn is a "failed"
 entry, not a stop. Last line: {"ok": true, "failed": {"<index>": "<one
 plain sentence>", ...}}.
@@ -36,9 +42,9 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from .tex import png, tx12
+    from .tex import exr, png, tx12
 else:                       # run as a script through procs.BOOT: app/ is first on sys.path
-    from tex import png, tx12
+    from tex import exr, png, tx12
 
 THREADS = max(1, min(6, (os.cpu_count() or 2) // 2))   # encoder threads: leave the rest of the PC free
 
@@ -89,11 +95,15 @@ def build(job):
     total = len(job["replace"])
     _say(f"progress 0 {total}")
     for done, item in enumerate(job["replace"], 1):
-        name, picture = item["name"], Path(item["png"])
+        name, picture = item["name"], Path(item.get("exr") or item["png"])
         _say(f"reading {picture.name}")
         entries = pack.find(name)
         if not entries:
             raise tx12.TexError(f"{pack.name} has no texture called {name}.")
+        if item.get("exr"):
+            notes.append(_light(pack, replaced, entries, picture, item.get("layer"), replace))
+            _say(f"progress {done} {total}")
+            continue
         try:
             w, h, data = png.read(picture, lambda d, t, n=picture.name: _say(f"reading {n}: row {d} of {t}"))
         except png.PngError as err:
@@ -117,6 +127,25 @@ def build(job):
     _say(f"writing {pack.name}")
     tx12.write(pack, replaced, job["out"])
     return notes
+
+
+def _light(pack, replaced, entries, picture, layer, replace):
+    """Puts an EXR in as the light of one layer of `entries`, into `replaced`; the note."""
+    try:
+        _w, _h, halves = exr.read(picture)
+    except exr.ExrError as err:
+        raise tx12.TexError(f"{picture.name}: {err}") from None
+    changed = 0
+    for entry in entries:
+        def say(done, total, name=entry.name):
+            _say(f"encoding {name}: {done} of {total} blocks")
+        try:
+            replaced[entry.index], n = replace.lit_entry(pack, entry, halves, layer, replaced.get(entry.index), say)
+        except tx12.TexError as err:
+            raise tx12.TexError(f"{pack.name}: {err}") from None
+        changed += n
+    name = entries[0].name + (f" layer {layer}" if layer else "")
+    return f"{name}: {changed} of its 4x4 blocks changed"
 
 
 def _fonts(pack, replaced, spec):
@@ -224,6 +253,53 @@ def _png_out(path, rgba):
     os.replace(part, path)
 
 
+def _light_pictures(pack, entry, item):
+    """What an item asks of a lighting texture: its layers, or one of them, toned as a PNG, and each layer's EXR."""
+    import numpy as np
+
+    if __package__:
+        from .tex import bc6h, pixels
+    else:
+        from tex import bc6h, pixels
+    if not tx12.takes_light(entry):
+        raise tx12.TexError(CANT_DRAW)
+    if item.get("view"):
+        _png_out(item["png"], bc6h.toned(exr.read(item["view"])[2]))
+        return
+    w, h, size = entry.width, entry.height, entry.levels[0].size
+    data = pack.unpacked(entry)
+    if item.get("raw"):
+        _write_raw(entry, data, item["raw"])
+    files = item.get("layers") or []
+    one, views = item.get("layer"), []
+    most = item.get("max") or 0                          # a small picture alone needs only some of the blocks
+    every = max(1, min(max(w, h) // (most * 4), min(w, h) // 32)) if most and not files else 1
+    for k in range(max(1, entry.layers)):
+        out = files[k] if k < len(files) else {}
+        if not out and (not item.get("png") or one not in (None, k + 1)):
+            continue
+        halves = bc6h.decode(w, h, data[k * size:(k + 1) * size], every=every)
+        _say(f"decoded {entry.name} layer {k + 1}")
+        if out.get("exr"):
+            path = Path(out["exr"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            exr.write(path, halves, pixels._run)
+        view = bc6h.toned(halves)
+        if out.get("png"):
+            _png_out(out["png"], view)
+        if item.get("png") and one in (None, k + 1):
+            views.append(view)
+    if item.get("png"):
+        if not views:
+            raise tx12.TexError(f"{entry.name} has no layer {one}.")
+        rgba = np.concatenate(views)
+        longest = max(rgba.shape[:2])
+        if most and longest > most:
+            k = most / longest
+            rgba = pixels.resize(rgba, max(1, round(rgba.shape[1] * k)), max(1, round(rgba.shape[0] * k)))
+        _png_out(item["png"], rgba)
+
+
 def _picture(pack, item):
     import numpy as np
 
@@ -235,6 +311,8 @@ def _picture(pack, item):
     if not isinstance(index, int) or not 0 <= index < len(pack.entries):
         raise tx12.TexError(f"{pack.name} has no texture number {index}.")
     entry = pack.entries[index]
+    if entry.fmt == tx12.LIGHT:
+        return _light_pictures(pack, entry, item)
     data = None
     if item.get("raw"):
         data = pack.unpacked(entry)
@@ -284,7 +362,7 @@ def pictures(job):
     for done, item in enumerate(items, 1):
         try:
             _picture(pack, item)
-        except (tx12.TexError, png.PngError, ValueError, OSError) as err:
+        except (tx12.TexError, png.PngError, exr.ExrError, ValueError, OSError) as err:
             failed[str(item.get("index"))] = str(err) or type(err).__name__
         _say(f"picture {item.get('index')}")
         _say(f"progress {done} {len(items)}")

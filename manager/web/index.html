@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="sounds.css"><script src="sounds.js" defer></script>
 <link rel="stylesheet" href="music.css"><script src="music.js" defer></script>
 <link rel="stylesheet" href="models.css"><script src="models.js" defer></script>
+<link rel="stylesheet" href="support.css">
 <link rel="stylesheet" href="scoreboards.css"><script src="scoreboards.js" defer></script>
 </head>
 <body>
@@ -42,7 +43,8 @@
   <section class="screen" id="screen-home">
     <!-- the game's state (state.game_card): its files, Fastball, play time, the exe Play starts -->
     <section class="game-card" id="game-card" aria-label="Your game" hidden></section>
-    <!-- UPDATE EVERYTHING (state.update_all): the offer, the running update with its bar (progress.js), or its failure -->
+    <!-- UPDATE EVERYTHING (state.update_all): the offer, the running update with its bar (progress.js), or its failure;
+         and GO BACK TO FASTBALL (state.go_back) -->
     <section class="update-box" id="update-box" aria-label="Update everything" tabindex="-1" hidden>
       <div class="update-main" id="update-main">
         <p class="update-text" id="update-text"></p>
@@ -52,6 +54,8 @@
       <div class="update-actions">
         <button class="btn mint small" type="button" id="update-go" data-key="update-go">UPDATE EVERYTHING</button>
         <button class="btn ghost small" type="button" id="update-stop" data-key="update-stop">STOP UPDATING</button>
+        <button class="btn mint small" type="button" id="update-back" data-key="update-back" hidden>GO BACK TO FASTBALL</button>
+        <button class="btn ghost small" type="button" id="update-keep" data-key="update-keep" hidden>KEEP FASTBALL</button>
         <button class="btn ghost small" type="button" id="update-open" data-key="update-open"
           title="Opens the release's page in your browser.">OPEN DOWNLOAD PAGE</button>
       </div>
@@ -268,20 +272,37 @@
           <button class="btn mint" type="submit" id="display-save">SAVE DISPLAY SETTINGS</button>
         </div>
       </form>
+      <!-- the automatic copies of the saves (state.saves); support.js -->
+      <section class="set-box" id="saves-box" aria-labelledby="saves-title">
+        <h3 class="card-title" id="saves-title">SAVE BACKUPS</h3>
+        <p class="panel-note">The manager copies your saves before it updates Fastball or the game, before it changes the
+          offline extras, and before the first game with other mods. It keeps the newest 5 of these copies.</p>
+        <p class="panel-note" id="saves-last"></p>
+        <div class="field check">
+          <input type="checkbox" id="saves-auto" disabled>
+          <label for="saves-auto">Back up my saves automatically</label>
+        </div>
+        <div class="row-actions">
+          <button class="btn mint" type="button" id="saves-restore" disabled>RESTORE A BACKUP</button>
+          <button class="btn ghost" type="button" data-open="save-backups"
+            title="The folder with the copies the manager made by itself.">OPEN BACKUPS</button>
+        </div>
+      </section>
       <section class="set-box" aria-labelledby="help-title">
         <h3 class="card-title" id="help-title">FOLDERS AND HELP</h3>
         <div class="row-actions">
           <button class="btn ghost" type="button" data-open="mods">OPEN MODS FOLDER</button>
           <button class="btn ghost" type="button" data-open="backups"
-            title="The game's original files the manager keeps while mods change them.">OPEN BACKUPS</button>
+            title="The game's original files the manager keeps while mods change them.">OPEN GAME FILE BACKUPS</button>
           <button class="btn ghost" type="button" data-open="manager-log">OPEN THE MANAGER'S LOG</button>
           <button class="btn ghost" type="button" data-open="guides"
             title="Opens the guides to the manager and to making mods in your browser.">GUIDES</button>
           <button class="btn ghost" type="button" data-open="help"
             title="Opens the project's page in your browser.">PROJECT PAGE</button>
-          <button class="btn ghost" type="button" data-open="report"
-            title="Opens a new problem report on GitHub in your browser; nothing is sent until you send it.">REPORT A PROBLEM</button>
+          <button class="btn ghost" type="button" id="report"
+            title="Makes a file with the logs that you can attach to a report; the manager sends nothing by itself.">REPORT A PROBLEM</button>
           <button class="btn mint" type="button" id="settings-update" hidden>UPDATE THE MANAGER</button>
+          <button class="btn mint" type="button" id="settings-back" hidden>GO BACK TO FASTBALL</button>
         </div>
         <p class="update-warn" id="settings-update-warn" hidden></p>
       </section>
@@ -330,7 +351,9 @@
 <script src="progress.js"></script>
 <script src="updateview.js"></script>
 <script src="extrasview.js"></script>
+<script src="supportview.js"></script>
 <script src="app.js"></script>
+<script src="support.js"></script>
 <script src="rosters.js"></script>
 <script src="smoke.js"></script>
 </body>

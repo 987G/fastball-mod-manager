@@ -14,9 +14,11 @@ worker says "picture <index>", so a 700-texture pack fills in bit by bit. A seco
 being drawn joins that run. Exports (one texture, the shown ones, the whole pack) are the same kind of run, writing
 into exports_root()/<pack path with "_">/: <name>.png (a second texture of the same name: <name>__<index>.png,
 which Mod the Show Manager's rule reads back as that name), uniforms also <name>_mask.png (the alpha as grey),
-formats nothing here can draw as the game's own blocks (.dds, or .astc).
+a format nothing here can draw as the game's own blocks (.dds, or .astc), a stadium's lighting textures as one EXR per
+layer with their whole range, each with a PNG view that is only for looking (light_files()).
 
-A mod's pictures: textures/<pack path as the game spells it>/<texture name>.png (MTSM's layout). Replacing writes
+A mod's pictures: textures/<pack path as the game spells it>/<texture name>.png (MTSM's layout; .exr for a lighting
+texture, "__layer<k>.exr" where it has several). Replacing writes
 over the mod's picture of that name that goes into the game (the last in file-name order), leaving any other
 "<name>__<k>.png" alone, or makes <name>.png; putting back the original takes every picture of that name out.
 """
@@ -33,7 +35,7 @@ import uuid
 from pathlib import Path
 
 from . import gamefiles, layer, procs, uniforms
-from .tex import png, tx12
+from .tex import exr, png, tx12
 from .tex import replace as tex_replace
 
 THUMB = 192                 # a thumbnail's longer side
@@ -42,8 +44,11 @@ WORKERS = 2                 # pictures runs at once
 IDLE = 180                  # seconds a run may say nothing before it is stopped
 CACHE_KEEP = 40             # packs' pictures kept in state/cache/pictures
 CACHE_BYTES = 2 * 1024 ** 3  # ... and at most this much in all
-VERSION = "1"               # bump when the pictures change for the same pack
+VERSION = "2"               # bump when the pictures change for the same pack
 DRAWABLE = {0x02, 0x05, 0x0D, 0x06, 0x07, 0x13, 0x16, 0x59}
+LIGHT_KIND = re.compile(r"(layer|mine)([1-9])\Z")    # one layer of a lighting texture: the game's, the mod's
+TAKES_EXR = ("This is a lighting texture: it takes an EXR picture (EXPORT saves one to start from), because a PNG "
+             "would cut its light off at white.")
 CANT_DRAW = "The manager can't draw this texture's format; EXPORT saves the game's own copy of it."
 CANT_WRITE = ("This texture is in a format the manager can't write yet, so it can't be replaced; EXPORT still "
               "works.")
@@ -211,7 +216,7 @@ def is_uniform(rel) -> bool:
 
 
 def drawable(e) -> bool:
-    return e.fmt in DRAWABLE and len(e.levels) == e.mips
+    return e.fmt in DRAWABLE and len(e.levels) == e.mips or tx12.takes_light(e)
 
 
 def _writable(e) -> bool:
@@ -219,7 +224,7 @@ def _writable(e) -> bool:
 
 
 def _mod_names(textures_root, rel) -> dict:
-    """{texture name: [its PNGs]} in the mod's folder for this pack."""
+    """{texture name: [its PNGs and EXRs]} in the mod's folder for this pack."""
     out: dict = {}
     if textures_root is None:
         return out
@@ -229,7 +234,7 @@ def _mod_names(textures_root, rel) -> dict:
     except OSError:
         return out
     for n in names:
-        if n.lower().endswith(".png") and (folder / n).is_file():
+        if n.lower().endswith((".png", ".exr")) and (folder / n).is_file():
             out.setdefault(layer.texture_name(n), []).append(folder / n)
     return out
 
@@ -245,27 +250,51 @@ def pack(settings, rel, textures_root) -> dict:
         rows.append({"index": e.index, "name": e.name, "width": e.width, "height": e.height, "mips": e.mips,
                      "format": f.name.rstrip("?") if f else f"0x{e.fmt:02x}", "writable": _writable(e),
                      "drawable": drawable(e), "surface": bool(SURFACE.search(e.name.lower())),
-                     "in_mod": e.name.lower() in mine})
+                     "in_mod": e.name.lower() in mine, "light": tx12.takes_light(e), "layers": max(1, e.layers),
+                     "layers_in_mod": sorted({_layer_of(p) for p in mine.get(e.name.lower(), []) if _is_exr(p)})})
     return {"path": rel, "name": rel.rsplit("/", 1)[-1], "label": PACK_LABELS.get(rel.rsplit("/", 1)[-1].upper()),
             "uniform": is_uniform(rel), "changed_by_mods": gamefiles.changed_by_mods(settings, rel),
             "entries": rows}
 
 
-def mine(textures_root, rel, name) -> Path | None:
-    """The mod's picture for texture `name` of pack `rel`, or None."""
-    pics = _mod_names(textures_root, rel).get(name.lower())
+def _is_exr(path) -> bool:
+    return Path(path).suffix.lower() == ".exr"
+
+
+def _layer_of(path) -> int:
+    return tex_replace.slot(layer.texture_slot(Path(path).name))[1] or 1
+
+
+def mine(textures_root, rel, name, which=None) -> Path | None:
+    """The mod's picture for texture `name` of pack `rel` (which: its EXR for that layer), or None."""
+    pics = [p for p in _mod_names(textures_root, rel).get(name.lower(), [])
+            if (not _is_exr(p) if which is None else _is_exr(p) and _layer_of(p) == which)]
     return pics[-1] if pics else None
 
 
-def check_replace(settings, rel, name, upload: Path) -> tuple:
+def _check_light(entries, upload: Path, which) -> tuple:
+    try:
+        size = exr.read_size(upload)
+    except exr.ExrError as err:
+        raise TextureError(TAKES_EXR if str(err) == exr.NOT_EXR else str(err)) from None
+    for e in entries:
+        why = tex_replace.light_problem(e, True, which if e.layers > 1 else None, size)
+        if why:
+            raise TextureError(f"{e.name} {why}.")
+    return size
+
+
+def check_replace(settings, rel, name, upload: Path, which=None) -> tuple:
     """(pack path, the entries of that name, png width, height) when replace() would take this picture;
-    TextureError (one plain sentence) otherwise. Writes nothing."""
+    TextureError (one plain sentence) otherwise. which: the layer of a lighting texture. Writes nothing."""
     rel = _pack_rel(settings, rel)
     if not isinstance(name, str) or not name or "/" in name or "\\" in name:
         raise TextureError("That is not a texture name.")
     entries = [e for e in _table(settings, rel) if e.name.lower() == name.lower()]
     if not entries:
         raise TextureError(f"{rel.rsplit('/', 1)[-1]} has no texture called {name}.")
+    if all(tx12.takes_light(e) for e in entries):
+        return rel, entries, *_check_light(entries, upload, which)
     if not all(_writable(e) for e in entries):
         raise TextureError(CANT_WRITE)
     try:
@@ -277,15 +306,17 @@ def check_replace(settings, rel, name, upload: Path) -> tuple:
     return rel, entries, w, h
 
 
-def replace(settings, textures_root, rel, name, upload: Path) -> dict:
-    """The upload (a PNG) as the mod's picture of texture `name`; {"saved", "note", "name"}."""
-    rel, entries, w, h = check_replace(settings, rel, name, upload)
+def replace(settings, textures_root, rel, name, upload: Path, which=None) -> dict:
+    """The upload (a PNG; an EXR for the layer `which` of a lighting texture) as the mod's picture of texture `name`;
+    {"saved", "note", "name"}."""
+    rel, entries, w, h = check_replace(settings, rel, name, upload, which)
     real = entries[0].name.lower()
+    light, layered = tx12.takes_light(entries[0]), entries[0].layers > 1
     folder = Path(textures_root) / rel
     # the picture of this name that goes into the game is the last one in file-name order (the layer's rule):
     # that one is replaced; a modder's other "<name>__<k>.png" pictures are left as they are
-    have = _mod_names(textures_root, rel).get(real)
-    dest = have[-1] if have else folder / f"{real}.png"
+    have = mine(textures_root, rel, real, (which or 1) if light else None)
+    dest = have or folder / (f"{real}.png" if not light else f"{real}__layer{which}.exr" if layered else f"{real}.exr")
     folder.mkdir(parents=True, exist_ok=True)
     part = folder / f".{uuid.uuid4().hex}.part"
     shutil.copyfile(upload, part)
@@ -293,9 +324,11 @@ def replace(settings, textures_root, rel, name, upload: Path) -> dict:
     return {"saved": f"textures/{rel}/{dest.name}", "note": tex_replace.describe(entries[0], w, h), "name": real}
 
 
-def put_back(textures_root, rel, name) -> bool:
-    """Takes every picture of texture `name` out of the mod's folder for this pack; whether there was one."""
-    pics = _mod_names(textures_root, rel).get(str(name).lower(), [])
+def put_back(textures_root, rel, name, which=None) -> bool:
+    """Takes every picture of texture `name` (which: only those of that layer) out of the mod's folder for this pack;
+    whether there was one."""
+    pics = [p for p in _mod_names(textures_root, rel).get(str(name).lower(), [])
+            if which is None or _is_exr(p) and _layer_of(p) == which]
     for p in pics:
         p.unlink()
     root = Path(textures_root)
@@ -404,6 +437,13 @@ class _Job:
         self.folder = folder
         self.cache_dir = None     # the cache folder a pictures run writes into
         self.finished_at = None
+
+
+def light_files(folder: Path, stem: str, layers: int) -> list[dict]:
+    """A lighting texture's exported files, per layer: the EXR, named as a mod's picture is, and the view."""
+    names = [f"{stem}__layer{k}" for k in range(1, layers + 1)] if layers > 1 else [stem]
+    return [{"exr": str(folder / f"{n}.exr"), "png": str(folder / (f"{n}_view.png" if layers > 1 else
+                                                                   f"{n}__view.png"))} for n in names]
 
 
 class Pictures:
@@ -517,7 +557,17 @@ class Pictures:
     def thumbs(self, settings, rel) -> dict:
         return self._drawn(settings, rel, "thumb", None, {"max": THUMB, "opaque": is_uniform(rel)})
 
-    def one(self, settings, rel, kind, index) -> dict:
+    def one(self, settings, rel, kind, index, view=None) -> dict:
+        """One picture. kind "layer<k>": a lighting texture's layer k; "mine<k>": the mod's EXR for it (`view`), drawn
+        anew each time."""
+        light = LIGHT_KIND.match(kind) if isinstance(kind, str) else None
+        if light and light[1] == "mine":
+            if view is None:
+                raise TextureError("Your mod has no picture for this layer.", 404)
+            (_pack_dir(settings, _pack_rel(settings, rel)) / f"{kind}-{index}.png").unlink(missing_ok=True)
+            return self._drawn(settings, rel, kind, {index}, {"view": str(view)})
+        if light:
+            return self._drawn(settings, rel, kind, {index}, {"layer": int(light[2])})
         if kind not in ("full", "mask", "rgb", "model"):
             raise TextureError("That is not a kind of picture the manager draws.")
         # "model": a texture on the 3D MODELS screen's view: colour only, at most MODEL_SIZE a side
@@ -528,7 +578,8 @@ class Pictures:
         return self._drawn(settings, rel, "scene", set(indices), {"max": MODEL_SIZE})
 
     def picture(self, settings, rel, kind, index) -> Path | None:
-        if kind not in ("thumb", "full", "mask", "rgb", "model", "scene") or not isinstance(index, int):
+        if not isinstance(index, int) or not (kind in ("thumb", "full", "mask", "rgb", "model", "scene")
+                                              or isinstance(kind, str) and LIGHT_KIND.match(kind)):
             return None
         path = _pack_dir(settings, _pack_rel(settings, rel)) / f"{kind}-{index}.png"
         return path if path.is_file() else None
@@ -550,7 +601,9 @@ class Pictures:
         items = []
         for e in wanted:
             stem = e.name if seen[e.name.lower()] == e.index else f"{e.name}__{e.index}"
-            if drawable(e):
+            if tx12.takes_light(e):
+                item = {"index": e.index, "layers": light_files(folder, stem, e.layers)}
+            elif drawable(e):
                 item = {"index": e.index, "png": str(folder / f"{stem}.png")}
                 if is_uniform(rel):
                     item["mask"] = str(folder / f"{stem}_mask.png")

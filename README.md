@@ -199,6 +199,9 @@ fill in as the manager draws them. Normal, roughness and metal maps are hidden u
 - **REPLACE WITH PNG** (or drop a picture on it) puts your picture into your mod. The same size, or exactly two, four
   or eight times larger for a sharper texture; any other size is fitted. An opaque uniform picture keeps the game's
   mask. **PUT BACK THE ORIGINAL** takes your picture out again.
+- A park's **Lightmaps** pack holds the light baked onto its walls and field. It is shown brightened or dimmed so you
+  can see it, one layer at a time; **EXPORT EXR** saves each layer with its whole range, and **REPLACE WITH EXR** puts
+  an edited one of the same size into your mod.
 - When a jersey picture paints out a logo or lettering, Play also takes that logo's stitching out of the jersey's
   normal map, so no raised ghost of it stays. A mod that brings its own normal map is left alone; to keep the old
   stitching, untick "Take a removed logo's stitching out of the jersey" in the mod's **EDIT INFO** (or put
@@ -356,8 +359,38 @@ bring its mods in, press it, then switch on the mods you want here.
     downloads. It works with *Everything unlocked* and with *Earn it from packs*.
 - **GAME DISPLAY** sets full screen, the frame rate counter, render scale and sharpness. They are written into the
   game's `mlb.cfg` and the manager's build, and the game reads them when it starts; close the game first.
+- **SAVE BACKUPS** says when the manager last copied your saves by itself, and has the switch for it (see
+  [Your saves](#your-saves)).
 - **FOLDERS AND HELP** opens your mods folder, the backups of the game's original files, the manager's log, the
-  [guides](guides/README.md), this page, or a new problem report on GitHub (nothing is sent until you send it).
+  [guides](guides/README.md) or this page, and has **REPORT A PROBLEM** (see [Reporting a problem](#reporting-a-problem)).
+
+## Your saves
+
+The manager copies your saves by itself before UPDATE EVERYTHING changes Fastball or builds the game again, before you
+change the **OFFLINE EXTRAS**, and at the first **PLAY** after the mods that are on, or their versions, changed. Nothing is
+copied when your saves are the same as in the last copy. The copies are in the `save-backups` folder of your game folder
+(**SETTINGS** > **SAVE BACKUPS** > **OPEN BACKUPS**); the newest 5 of each profile are kept. If a copy cannot be made, PLAY
+says so and starts the game; an update or a change of the extras stops and asks you first.
+
+A copy holds your saves, settings, progress and Diamond Dynasty team. It leaves out what the game makes or downloads again
+(card pictures, rosters), the game's own older copies of your saves, and screen captures.
+
+**RESTORE A BACKUP** lists these copies and the ones you made with **BACK UP PROFILE**, which the manager never deletes.
+Close the game, choose one and confirm: your present saves are copied first, so you can go back to them the same way.
+
+## Reporting a problem
+
+**SETTINGS** > **REPORT A PROBLEM** has two steps:
+
+1. **SAVE REPORT FILE** makes one `.zip` and shows it in its folder. It holds a summary (versions, your PC, the mods that are
+   on, changed settings, the last error), the ends of the manager's, the game's and Fastball's logs, and the game's
+   `mlb.cfg`. Your name in Windows, your PC's name, what you typed in the game, e-mail and network addresses, and what
+   looks like a key or a password are taken out, and folders of yours are shortened to `[folder]`. It never holds saves.
+   Names of mods and folders can still be in it, so read it before you post it: press a file in the list to see it.
+2. **OPEN GITHUB** opens a new report in your browser with a few questions to answer; drag the file into it. You can also
+   send the file on Discord.
+
+The manager itself sends nothing.
 
 ## Roster and texture packs
 
@@ -382,6 +415,26 @@ HOME when there is one. The line also shows when your mods need another version 
 Close the game and Fastball's window first. Before it starts, the manager lists the steps it will do; HOME then shows
 each one with a progress bar. **STOP UPDATING** ends it as soon as that is safe and keeps the finished steps. If a step
 fails, HOME says why, and **GO ON UPDATING** goes on from there. Your saves, settings and mod choices stay as they are.
+
+### When Fastball is newer than the mods
+
+Mods that change the game's code are made for one exact version of Fastball. Fastball's own window always updates to
+the newest one, which may be newer than any mods there are. UPDATE EVERYTHING leaves such a Fastball alone. When a newer
+release of the manager fits it, HOME offers that. When none does, HOME and **SETTINGS** show **GO BACK TO FASTBALL**
+with the version your mods need:
+
+- It asks first, then downloads that version, puts it in your Setup folder in place of the newer one, and builds the
+  game again, also with your mods. It has the same progress bar as an update; **STOP GOING BACK** ends it as soon as
+  that is safe, and **FINISH GOING BACK** goes on after a failure.
+- Your saves, settings and mod choices stay as they are. It is not known whether an older Fastball opens every save you
+  made with a newer one, so the manager copies them first; **RESTORE A BACKUP** in **SETTINGS** puts that copy back.
+- If the older version is no longer on GitHub, or cannot use the game files the newer one put in, the manager says so
+  and changes nothing.
+- Fastball's window will offer the newer version again. Updating there undoes this.
+
+You do not have to go back when you use no mods that change the game's code: **KEEP FASTBALL** hides the line on HOME,
+also at later versions of Fastball. It comes back when you switch on a mod that changes the game's code, and the button
+stays in SETTINGS.
 
 The **All Equipment** mod is a part of the manager now, in **SETTINGS** > **OFFLINE EXTRAS**, and GET MODS no longer
 lists it. If you have it, the manager moves its folder to `state\backups` the first time it starts without the game

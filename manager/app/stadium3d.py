@@ -172,7 +172,7 @@ def mod_pictures(mods_in_order, pack_rels) -> dict:
             continue
         for pack, part in found:
             rel = wanted.get(packs.key(pack))
-            if rel is not None:
+            if rel is not None and Path(part.source).suffix.lower() == ".png":
                 out[(rel, part.detail)] = Path(part.source)
     return out
 

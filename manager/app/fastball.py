@@ -8,9 +8,15 @@ opens Fastball's window. rebuild() runs `python -m installer --dest <game>`, as 
 events (installer/events.py). An existing game needs only --dest, so an update leaves the player's Packages, Diamond
 Dynasty and equipment as they are; rebuild's `options` turn those on or off.
 
+Going back to an older Fastball is the same three steps, only ever asked for by the player (updateall.py): check_game()
+asks the older release whether it can use the game's files as they are, and swap(back=True) also takes out what only
+the newer release has, which an older installer.update.apply does not know. mlb.cfg is left alone: the game skips
+settings it does not know.
+
 Each step can be run again. A swap that was cut short (the PC restarted) leaves an unpacked setup with parts missing,
 which get() replaces with a whole one for the next swap; whole() tells such a setup from a finished one. The old files
 stay in .update until a rebuild went well. A job calls begin() first, and stop() then counts until the next begin()."""
+import ast
 import json
 import os
 import re
@@ -21,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Callable, Sequence
 
-from . import launcher, procs, releases, toolkit, updater
+from . import config, launcher, procs, releases, toolkit, updater
 from .config import Settings, write_json_atomic
 from .progress import megabytes
 
@@ -32,6 +38,9 @@ MARK = ".unpacked.json"         # in an unpacked setup, written last: {"sha256" 
                                 # without bytecode, which Python writes again; not that when _distrust() wrote it
 OLD = re.compile(r"old-\d{8}-\d{6}\Z")   # what apply() names the folder of the replaced files
 LEGACY = {"mlbts-setup.exe"}    # what older setups had and newer ones do not (installer/layout.py LEGACY_ENTRIES)
+BACK_MARK = ".going-back"       # in an old-<time> folder: its swap went back to an older Fastball, and the game is not
+                                # built with that one yet
+PLAYERS = {"launcher.json", "logs", "temp", "mlbts", UPDATE}   # in a setup folder, but never a release's (layout.py)
 RECORDS = ("fastball-install.json", "mlbts-install.json")   # in an installed game; the second up to Fastball 0.1.5
 OPTIONS = ("--equipment", "--no-equipment", "--packages", "--no-packages", "--diamond-dynasty",
            "--no-diamond-dynasty")   # the only installer flags rebuild() passes on (installer/cli.py)
@@ -40,6 +49,7 @@ GB = 1 << 30                    # as Fastball's setup and Windows count
 SETUP_ROOM = 1 * GB             # on the setup's drive beside twice the download: the unpacked setup and its Python twice
 BUILD_ROOM = 2 * GB             # on the setup's drive: Fastball's setup refuses to build with less (<setup>/temp)
 GAME_ROOM = 3 * GB              # on the game's drive; on one drive it covers BUILD_ROOM too
+LOOK_TIME = 300                 # seconds for check_game: a slow drive has to read the game's code (100 MB)
 REMOVE_TRIES, REMOVE_WAIT = 20, 0.25   # seconds between the tries of _remove
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
@@ -65,10 +75,26 @@ except BaseException as err:
     sys.exit(1)
 """
 
+# Run by an older release's Python as: DUMP_NEEDED <its folder> <game>. Prints "yes" when its installer would read the
+# player's game dump again, which a rebuild cannot do (steps.plan's rule, for the two steps that need the dump), else
+# "no". It writes nothing.
+DUMP_NEEDED = """import sys
+from pathlib import Path
+from types import SimpleNamespace
+from installer import layout, steps
+quiet = SimpleNamespace(log=lambda *_args: None)
+ctx = steps.Context(layout.release_layout(Path(sys.argv[1])), Path(sys.argv[2]), quiet,
+                    SimpleNamespace(base=None, update=None))
+def done(step):
+    record = ctx.state["steps"].get(step.id)
+    return bool(record) and record.get("key") == step.key(ctx) and step.current(ctx, record)
+print("no" if all(done(step) for step in (steps.ExeFS(), steps.RomFS())) else "yes")
+"""
+
 Log = Callable[[str], None]
 Progress = Callable[[str, int | None, int | None], None]   # (what is being done, done, total); None: no count
 _lock = threading.Lock()
-_current: procs.Job | None = None   # the installer rebuild() is running
+_current: procs.Job | None = None   # the program of rebuild() or check_game() that is running
 _cancelled = False                  # stop() was called since the last begin()
 _looked: dict = {}                  # _mark's arguments -> (_times then, its answer), for quick=True
 
@@ -174,8 +200,8 @@ def room(settings: Settings, entry: dict, quick: bool = False, copies: int = 0) 
         needs = [(*setup, download + BUILD_ROOM), (*game, GAME_ROOM + copies)]
     for drive, free, need in needs:
         if free < need:
-            return (f"Updating Fastball needs {gigabytes(need, up=True)} GB free on drive {drive}, and it has "
-                    f"{gigabytes(free)} GB; free some space there, then try again.")
+            return (f"Getting Fastball {entry['version']} ready needs {gigabytes(need, up=True)} GB free on drive "
+                    f"{drive}, and it has {gigabytes(free)} GB; free some space there, then try again.")
     return None
 
 
@@ -335,6 +361,9 @@ def get(settings: Settings, entry: dict, log: Log, progress: Progress | None = N
                 except OSError as err:
                     log(f"Could not delete {leftover} ({err}).")
             _remove_empty(update)
+    except releases.FileGone:
+        raise FastballError(f"Fastball {entry['version']} can no longer be downloaded from GitHub, so Fastball was "
+                            "not changed.") from None
     except releases.ReleaseError as err:
         raise FastballError(str(err)) from None
     except OSError as err:
@@ -344,6 +373,111 @@ def get(settings: Settings, entry: dict, log: Log, progress: Progress | None = N
 
 
 # --- the swap ----------------------------------------------------------------------------------
+def check_game(settings: Settings, folder: Path, log: Log) -> None:
+    """Before a swap for a Fastball that is not newer: FastballError, with nothing changed, when the one in `folder`
+    cannot build the game from the files that are in the Game folder. The Fastball that is there may have put in another
+    update of the game, or extracted it in another way; the installer would then ask for the player's game dump, and stop
+    after the setup was changed already. Stopped after a stop(); it gives up after LOOK_TIME."""
+    global _current
+    version, game = _version(folder).split("+")[0], Path(os.path.abspath(settings.game))
+    answer, said, job, proc = "", "", None, None
+    with _lock:   # as rebuild() starts the installer
+        if _current is not None:
+            raise FastballError("Fastball's setup is already working on the game; wait for it to finish.")
+        if _cancelled:
+            raise Stopped(STOPPED)
+        try:
+            job = procs.Job()
+            proc = job.popen([str(folder / "python" / "python.exe"), "-I", "-X", "utf8", "-c", DUMP_NEEDED, str(folder),
+                              str(game)], cwd=str(folder), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", creationflags=FLAGS)
+            _current = job
+        except OSError as err:
+            said = str(err)
+            if job:
+                job.close()
+    if proc:
+        try:
+            answer, said = (text.strip() for text in proc.communicate(timeout=LOOK_TIME))
+        except subprocess.TimeoutExpired:
+            answer, said = "", f"it took longer than {LOOK_TIME} seconds"
+        finally:
+            with _lock:
+                _current = None
+                job.close()
+            proc.communicate()
+        if job.ended:
+            raise Stopped(STOPPED)
+    if answer == "no":
+        return
+    if answer != "yes":
+        log(f"Fastball {version} could not look at the game in {game}: {said or 'it said nothing'}")
+        raise FastballError(f"Fastball {version} could not look at the game in {game}, so nothing was changed; the "
+                            "manager's log has the details.")
+    if folder.parent.name == UPDATE:   # its download: some 700 MB that nobody will need
+        try:
+            _remove(folder)
+            _remove_empty(folder.parent)
+        except OSError as err:
+            log(f"Could not delete {folder} ({err}); Fastball deletes it when it is next opened.")
+    raise FastballError(f"Fastball {version} cannot use the game files that another Fastball put in {game}, so "
+                        "nothing was changed; it can only install the game anew, in its own window and from your own "
+                        "game dump.")
+
+
+def _release_entries(folder: Path) -> list[str]:
+    """What the Fastball in `folder` says a release holds (RELEASE_ENTRIES in its installer/layout.py), read and not
+    run; [] when it does not say so in a plain list."""
+    try:
+        tree = ast.parse((folder / "installer" / "layout.py").read_text(encoding="utf-8"))
+        found = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "RELEASE_ENTRIES" for t in node.targets))
+        names = ast.literal_eval(found)
+    except (OSError, ValueError, SyntaxError, StopIteration):
+        return []
+    return [n for n in names if isinstance(n, str)] if isinstance(names, (list, tuple)) else []
+
+
+def _only_newer(settings: Settings, setup: Path, new: Path) -> list[str]:
+    """The files and folders of the newer Fastball in `setup` that the older one in `new` does not have, as the newer
+    one lists them. Never one that may be the player's: PLAYERS, or one that holds a folder the manager works with."""
+    used = [Path(os.path.realpath(p)) for p in (
+        config.MANAGER, settings.game, settings.mods, settings.state, settings.runtime_dir, settings.build_out,
+        settings.profile_override) if p]
+    out = []
+    for name in _release_entries(setup):
+        path = setup / name
+        if (not name.strip(". ") or any(c in name for c in '/\\:') or name.casefold() in PLAYERS
+                or (new / name).exists() or not path.exists()):
+            continue
+        if any(p.is_relative_to(os.path.realpath(path)) for p in used):
+            continue
+        out.append(name)
+    return out
+
+
+def going_back(settings: Settings) -> bool:
+    """Whether a swap back to an older Fastball was begun and the game was not built with that one yet."""
+    return settings.setup is not None and any((folder / BACK_MARK).is_file()
+                                              for folder in _old_folders(Path(settings.setup) / UPDATE))
+
+
+def _put_back(aside: list[tuple[Path, Path]], kept: Path, before: list[Path], log: Log) -> None:
+    """Undo the moves (from, to) of swap(back=True), and its BACK_MARK in `kept` unless a file could not go back, now or
+    in apply(): that stays where _after_failure finds it. `before`: the old-<time> folders from before the swap."""
+    for path, there in reversed(aside):
+        try:
+            updater._move(there, path)
+        except OSError as err:
+            log(f"Could not put {path} back from {there} ({err}).")
+    try:
+        if not any(p.name != BACK_MARK for folder in _old_folders(kept.parent) if folder not in before
+                   for p in folder.iterdir()):
+            (kept / BACK_MARK).unlink(missing_ok=True)
+    except OSError as err:
+        log(f"Could not tidy {kept} ({err}).")
+
+
 def _old_folders(update: Path) -> list[Path]:
     try:
         return sorted(p for p in update.iterdir() if OLD.match(p.name) and p.is_dir() and not p.is_junction()
@@ -356,7 +490,8 @@ def _only_copies(setup: Path, folder: Path) -> list[str]:
     """The names in one of _old_folders or an unpacked setup that the Setup folder does not have: that folder may
     hold the only copy of them."""
     return sorted(p.name for p in folder.iterdir()
-                  if p.name != MARK and p.name.casefold() not in LEGACY and not (setup / p.name).exists())
+                  if p.name not in (MARK, BACK_MARK) and p.name.casefold() not in LEGACY
+                  and not (setup / p.name).exists())
 
 
 def _lacks(setup: Path) -> set:
@@ -372,21 +507,23 @@ def _after_failure(setup: Path, said: str, lacked: set) -> str:
     left = _old_folders(setup / UPDATE)
     alone = [folder for folder in left if _only_copies(setup, folder)]
     if alone:
-        return (f"Fastball could not be updated ({said}), and some of its files are now only in "
-                f"{' and '.join(map(str, alone))}; try again to finish the update.")
+        return (f"Fastball could not be replaced ({said}), and some of its files are now only in "
+                f"{' and '.join(map(str, alone))}; try again to finish it.")
     if left:
-        return (f"Fastball could not be updated ({said}), and {setup} may now hold a mix of old and new files (the "
-                f"replaced ones are in {' and '.join(map(str, left))}); try again to finish the update.")
+        return (f"Fastball could not be replaced ({said}), and {setup} may now hold a mix of old and new files (the "
+                f"replaced ones are in {' and '.join(map(str, left))}); try again to finish it.")
     if not _version(setup) or _lacks(setup) - lacked:
-        return f"Fastball could not be updated ({said}), and {setup} is not complete; try again to finish the update."
-    return (f"Fastball could not be updated ({said}); the old version is still in place. Close anything using "
+        return f"Fastball could not be replaced ({said}), and {setup} is not complete; try again to finish it."
+    return (f"Fastball could not be replaced ({said}); the one you had is still in place. Close anything using "
             f"{setup}, then try again.")
 
 
-def swap(settings: Settings, new: Path, log: Log) -> None:
+def swap(settings: Settings, new: Path, log: Log, back: bool = False) -> None:
     """Put the setup get() returned in place of the one in the Setup folder. FastballError when it could not be: the
     old one is back in place then, or the message says where its files are. stop() does not cut it short (it takes
-    seconds, and half a setup would be left), and it goes on when the manager closes."""
+    seconds, and half a setup would be left), and it goes on when the manager closes. An older Fastball never replaces a
+    newer one, unless the player asked for that (`back`): what only the newer one has then goes to .update/old-<time>
+    first, so that a swap that is cut short still says which Fastball it was."""
     setup, new = _setup(settings), Path(new)
     mark = _mark(new)
     if mark is None:
@@ -396,17 +533,31 @@ def swap(settings: Settings, new: Path, log: Log) -> None:
         raise FastballError(why)
     have, want = _version(setup), _version(new)
     mine, theirs = toolkit._version(have), toolkit._version(want)
-    if mine and theirs and mine > theirs:
-        raise FastballError(f"The Setup folder has Fastball {have}, which is newer than {want}, so it was not changed.")
+    if have and not back and (mine is None or (theirs and mine > theirs)):
+        raise FastballError(f"The Setup folder has Fastball {have}, which is "
+                            f"{'newer' if mine else 'not known to be older'} than {want}, so it was not changed.")
     path = setup / "logs" / time.strftime("update-%Y%m%d-%H%M%S.log")   # where Fastball's own updater logs
     lacked = _lacks(setup)
     log(f"Putting Fastball {want} in place of {have or 'an unfinished update'} in {setup}")
+    aside, kept, before = [], setup / UPDATE / time.strftime("old-%Y%m%d-%H%M%S"), _old_folders(setup / UPDATE)
+    try:
+        if back:
+            kept.mkdir(parents=True, exist_ok=True)
+            (kept / BACK_MARK).touch()
+        for name in _only_newer(settings, setup, new) if back else ():
+            updater._move(setup / name, kept / name)
+            aside.append((setup / name, kept / name))
+            log(f"{name} is not in Fastball {want}: taken out")
+    except OSError as err:
+        _put_back(aside, kept, before, log)
+        raise FastballError(_after_failure(setup, str(err), lacked)) from None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         code = subprocess.run([str(new / "python" / "python.exe"), "-I", "-c", APPLY, str(new), str(setup), str(path)],
                               cwd=str(new), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, creationflags=FLAGS).returncode
     except OSError as err:
+        _put_back(aside, kept, before, log)
         raise FastballError(_after_failure(setup, f"it could not be started: {err}", lacked)) from None
     finally:
         _looked.clear()   # files were moved
@@ -421,7 +572,8 @@ def swap(settings: Settings, new: Path, log: Log) -> None:
         if lost is None:
             log(f"Fastball {want} is in place.")
             return
-        raise FastballError(f"The Fastball update is not complete ({setup / lost} is missing); try again.")
+        raise FastballError(f"Fastball {want} is not complete ({setup / lost} is missing); try again.")
+    _put_back(aside, kept, before, log)
     said = lines[-1].removeprefix(PLAIN_ERROR) if lines and lines[-1].startswith(PLAIN_ERROR) else f"exit code {code}"
     raise FastballError(_after_failure(setup, said, lacked))
 
@@ -577,13 +729,16 @@ def stop() -> None:
 def _tidy(setup: Path, log: Log) -> None:
     """Delete what the update left in .update, as Fastball's window does at its next start: the replaced files and
     this version's unpacked download. A folder holding an item the Setup folder does not have stays whole: it may be
-    the only copy. Anything else in .update is not ours. Best effort: the game is ready either way."""
+    the only copy, unless the replaced Fastball lists it as its own. Anything else in .update is not ours. Best effort:
+    the game is ready either way."""
     update = setup / UPDATE
+    replaced = {name.casefold() for folder in _old_folders(update) for name in _release_entries(folder)} - PLAYERS
     for folder in [*_old_folders(update), update / f"Fastball-{_version(setup).split('+')[0]}"]:
         try:
             if not folder.is_dir():
                 continue
-            only = _only_copies(setup, folder)
+            only = [name for name in _only_copies(setup, folder) if name.casefold() not in replaced]
+            (folder / BACK_MARK).unlink(missing_ok=True)
             if only:
                 log(f"Kept {folder}: the Setup folder has no {', '.join(only)}.")
                 continue

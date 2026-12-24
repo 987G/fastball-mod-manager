@@ -2,7 +2,7 @@
 
 A share zip holds only what any manager can take in without running anything: mod.json (its name, author,
 version, description and workspace; settings that point at files the zip leaves out are dropped), a readme,
-a licence, preview.png, textures/**.png, rosters/*.json, layouts/*.json and code/*.patch. Whole game files
+a licence, preview.png, textures/**.png and .exr, rosters/*.json, layouts/*.json and code/*.patch. Whole game files
 (romfs/), programs and everything else stay out, and the answer lists what was left out so the modder knows.
 Before it is kept, the zip is added to a throw-away mods folder with the import's own checks, so a share zip
 always reads back as a mod. It is saved in "Shared mods" beside the manager (beside the state folder)."""
@@ -19,7 +19,7 @@ OUT_DIR = "Shared mods"
 MAX_BYTES = 300 * 1000 * 1000
 KEEP_KEYS = ("name", "author", "version", "description", "workspace")
 FORM = "https://github.com/{repo}/issues/new?template=share-a-mod.yml"
-PARTS = (("textures", "textures", {".png"}, True), ("rosters", "rosters", {".json"}, False),
+PARTS = (("textures", "textures", {".png", ".exr"}, True), ("rosters", "rosters", {".json"}, False),
          ("layouts", "layouts", {".json"}, False), ("code", "code", {".patch"}, False))
 
 

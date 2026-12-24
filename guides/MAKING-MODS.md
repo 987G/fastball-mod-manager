@@ -18,6 +18,7 @@ manager-only roster keys aside, see below).
 | `mod.json` | the mod's name and details (below) |
 | `romfs/<game path>` | a whole game file in place of the game's own, laid out as under `game\romfs` (`romfs/FRONTEND/STATS/PLAYERS.BIN`). The game must have that file. |
 | `textures/<pack path>/<texture>.png` | one picture inside a texture pack: `textures/NSW/OBJECTS/BALLTEXTURES.TEX/ball-color.png`. The same size as the game's, or exactly 2, 4 or 8 times larger. See [Textures, sounds and models](TEXTURES-SOUNDS-MODELS.md). |
+| `textures/<park's FLUX_LIGHTMAPS.TEX>/<texture>.exr` | a park's baked light, `<texture>__layer1.exr` and `<texture>__layer2.exr` where a texture has two layers. See [A park's lighting](TEXTURES-SOUNDS-MODELS.md#a-parks-lighting). |
 | `rosters/*.json` | roster files, carried out in file-name order. See [Roster files](ROSTER-FILES.md). |
 | `layouts/*.json` | screen layout recipes: scorebug moves, styles, restyles and designs. See [Scorebugs](SCOREBUGS.md). |
 | `code/*.patch` | code mods. See [Code mods and dials](CODE-MODS.md). |

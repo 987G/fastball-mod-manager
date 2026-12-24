@@ -5,6 +5,7 @@ The setups here are small fakes in a temp folder, with a real little Python in p
 that prints the events a test gives it. Nothing is downloaded and no real game or setup is read."""
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.error
 import zipfile
 from collections import namedtuple
 from pathlib import Path
@@ -67,6 +69,36 @@ def main():
 
 if __name__ == "__main__":
     main()
+'''
+
+# What a release folder holds, as the real installer/layout.py lists it; `{more}` is what a newer Fastball added.
+LAYOUT = '''"""Where the setup finds what it runs."""
+RELEASE_ENTRIES = ('Fastball.exe', 'python', 'llvm', 'runtime', 'bin', 'recomp', 'tools', 'installer',
+                   'VERSION'{more})
+from pathlib import Path
+from types import SimpleNamespace
+def release_layout(root):
+    return SimpleNamespace(root=Path(root))
+'''
+# The real installer/steps.py in small: the two steps that read the player's game dump, and when they run again.
+STEPS = '''
+import json
+class Context:
+    def __init__(self, layout, dest, reporter, options):
+        assert (options.base, options.update) == (None, None)
+        reporter.log("looking")
+        self.dest = dest
+        self.state = json.loads((dest / "fastball-install.json").read_text(encoding="utf-8"))
+class ExeFS:
+    id = "exefs"
+    def key(self, ctx):
+        return "code of 1.0.20"
+    def current(self, ctx, record):
+        return (ctx.dest / "game" / "exefs" / "main").is_file()
+class RomFS(ExeFS):
+    id = "romfs"
+    def key(self, ctx):
+        return "data of 1.0.20"
 '''
 
 # Runs the setup folder's fake.py with `say(type, **fields)`, as installer/events.py prints events.
@@ -145,6 +177,7 @@ class FastballTests(unittest.TestCase):
                  "tools/build.py": "# build " + version, "runtime/core/x.h": "//", "runtime/deps/y.h": "//",
                  "llvm/bin/clang.exe": "MZ", "llvm/bin/llvm-ar.exe": "MZ", "bin/ninja.exe": "MZ",
                  "installer/__init__.py": "", "installer/__main__.py": MAIN, "installer/update.py": UPDATE,
+                 "installer/layout.py": LAYOUT.replace("{more}", ""), "installer/steps.py": STEPS,
                  "fake.py": fake}
         for rel, text in files.items():
             (folder / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -447,10 +480,10 @@ class FastballTests(unittest.TestCase):
         def said() -> str:
             with mock.patch.object(fastball.subprocess, "run", side_effect=OSError("blocked")):
                 return self.refused(lambda: fastball.swap(self.settings, new, self.lines.append), "blocked")
-        self.assertIn("the old version is still in place", said())
+        self.assertIn("the one you had is still in place", said())
         first = self.setup_dir / ".update" / "old-20260101-000000"   # of an earlier swap that was not undone
         first.mkdir()
-        self.assertIn("the old version is still in place", said())   # nothing is in it
+        self.assertIn("the one you had is still in place", said())   # nothing is in it
         first.mkdir(exist_ok=True)
         (self.setup_dir / "VERSION").rename(first / "VERSION")
         message = said()
@@ -465,7 +498,7 @@ class FastballTests(unittest.TestCase):
         (self.setup_dir / "Fastball.exe").rename(self.setup_dir / "MLBTS-Setup.exe")   # up to Fastball 0.1.5
         message = self.refused(lambda: fastball.swap(self.settings, self.failing("fail"), self.lines.append),
                                "VERSION is in use")
-        self.assertIn("the old version is still in place", message)
+        self.assertIn("the one you had is still in place", message)
         new, real = self.failing("fail"), subprocess.run
 
         def run(*args, **kwargs):
@@ -565,6 +598,179 @@ class FastballTests(unittest.TestCase):
         new = fastball.get(self.settings, self.entry(), self.lines.append)
         self.refused(lambda: fastball.swap(self.settings, new, self.lines.append), "0.3.0", "newer")
         self.assertEqual((self.setup_dir / "VERSION").read_text(), "0.3.0+1234567\n")
+
+    # -- going back to an older one ------------------------------------------------------------------------------
+    def newer_setup(self, *more: str) -> None:
+        """The Setup folder on Fastball 0.3.0, which has the entries `more` that no other Fastball has."""
+        (self.setup_dir / "VERSION").write_text("0.3.0+1234567\n")
+        (self.setup_dir / "tools" / "only-new.py").write_text("new")
+        (self.setup_dir / "installer" / "layout.py").write_text(
+            LAYOUT.replace("{more}", "".join(f", {name!r}" for name in more)))
+        for name in more:
+            if not (self.setup_dir / name).exists():
+                (self.setup_dir / name).mkdir()
+                (self.setup_dir / name / "big.bin").write_text("of the newer one")
+        for name in ("logs", "temp", "MLBTS", "my notes"):
+            (self.setup_dir / name).mkdir(exist_ok=True)
+            (self.setup_dir / name / "mine.txt").write_text("mine")
+
+    def go_back(self, **changes) -> None:
+        new = fastball.get(self.settings, self.entry(**changes), self.lines.append)
+        fastball.swap(self.settings, new, self.lines.append, back=True)
+
+    def mine_is_there(self) -> None:
+        for name in ("logs", "temp", "MLBTS", "my notes"):
+            self.assertEqual((self.setup_dir / name / "mine.txt").read_text(), "mine", name)
+        self.assertEqual((self.setup_dir / "launcher.json").read_text(), '{"dest": "x"}')
+
+    def test_going_back_takes_out_what_only_the_newer_one_has(self):
+        self.newer_setup("models", "README-3.txt")
+        self.go_back()
+        self.assertEqual((self.setup_dir / "VERSION").read_text().strip(), NEW)
+        for gone in ("models", "README-3.txt", "tools/only-new.py"):
+            self.assertFalse((self.setup_dir / gone).exists(), gone)
+        self.mine_is_there()
+        self.rebuild()
+        self.assertFalse((self.setup_dir / ".update").exists())   # and it is no "only copy" of the player's
+        self.mine_is_there()
+
+    def test_a_swap_back_is_marked_until_the_game_is_built(self):
+        self.newer_setup()
+        self.assertFalse(fastball.going_back(self.settings))
+        self.refused(lambda: self.go_back(extra={"Fastball-0.2.2/tools/fail": b"x"}), "still in place")
+        self.assertFalse(fastball.going_back(self.settings))   # all of it was undone
+        time.sleep(1.1)   # another old-<time>
+        self.go_back()
+        self.assertTrue(fastball.going_back(self.settings))
+        for old in fastball._old_folders(self.setup_dir / ".update"):
+            (old / "my notes 2").mkdir()   # it stays for that, but going back is done
+        self.rebuild()
+        self.assertTrue(self.updates())
+        self.assertFalse(fastball.going_back(self.settings))
+
+    def test_an_ordinary_swap_never_replaces_a_version_it_cannot_read(self):
+        new = fastball.get(self.settings, self.entry(python=False), self.lines.append)
+        for have in ("nightly", "v0.3.0-beta1+abc"):
+            (self.setup_dir / "VERSION").write_text(have)
+            self.refused(lambda: fastball.swap(self.settings, new, self.lines.append), have, "not changed")
+
+    def test_a_look_at_the_game_ends_with_stop_and_after_a_while(self):
+        new = fastball.get(self.settings, self.entry(), self.lines.append)
+        self.record(exefs="code of 1.0.20", romfs="data of 1.0.20")
+        (new / "installer" / "steps.py").write_text("import time\ntime.sleep(60)\n")
+        began = time.monotonic()
+        with mock.patch.object(fastball, "LOOK_TIME", 1):
+            self.refused(lambda: fastball.check_game(self.settings, new, self.lines.append), "could not look",
+                         "nothing was changed")
+        timer = threading.Timer(1, fastball.stop)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with self.assertRaises(fastball.Stopped):
+            fastball.check_game(self.settings, new, self.lines.append)
+        with self.assertRaises(fastball.Stopped):   # a stop() before it starts counts too
+            fastball.check_game(self.settings, new, self.lines.append)
+        self.assertLess(time.monotonic() - began, 30)
+
+    def test_going_back_that_fails_puts_everything_back(self):
+        self.newer_setup("models")
+        before = {k: v for k, v in self.snapshot().items()}
+        message = self.refused(lambda: self.go_back(extra={"Fastball-0.2.2/tools/fail": b"x"}), "VERSION is in use")
+        self.assertIn("the one you had is still in place", message)
+        self.assertEqual({k: v for k, v in self.snapshot().items() if not k.startswith(".update/")}, before)
+        self.assertEqual(self.updates(), ["Fastball-0.2.2"])
+
+    def test_going_back_never_starts_when_a_file_of_the_newer_one_is_held(self):
+        self.newer_setup("models", "zoo")
+        before, real = self.snapshot(), updater._move
+
+        def held(src, dst):
+            if Path(src).name == "zoo":
+                raise PermissionError("zoo is in use")
+            real(src, dst)
+        new = fastball.get(self.settings, self.entry(), self.lines.append)
+        with mock.patch.object(updater, "_move", held):
+            message = self.refused(lambda: fastball.swap(self.settings, new, self.lines.append, back=True), "zoo is in use")
+        self.assertIn("still in place", message)
+        self.assertEqual({k: v for k, v in self.snapshot().items() if not k.startswith(".update/")}, before)
+
+    def test_what_is_the_players_is_never_taken_for_the_newer_ones(self):
+        # whatever a later Fastball may list: its own folders for the player, and what the manager works with
+        self.settings.game = self.setup_dir / "Games" / "MLB"
+        self.settings.game.mkdir(parents=True)
+        self.newer_setup("Logs", "temp", "MLBTS", "launcher.json", ".update", "Games", "..", "tools/x", "models")
+        self.go_back()
+        self.mine_is_there()
+        self.assertTrue(self.settings.game.is_dir())
+        self.assertFalse((self.setup_dir / "models").exists())
+
+    def test_a_newer_one_that_does_not_say_what_it_has_loses_nothing_more(self):
+        for text in ("RELEASE_ENTRIES = tuple(find())", "def (", None):
+            with self.subTest(text):
+                shutil.rmtree(self.setup_dir / ".update", ignore_errors=True)   # the next one is in the same second
+                self.newer_setup("models")
+                path = self.setup_dir / "installer" / "layout.py"
+                path.unlink() if text is None else path.write_text(text)
+                self.go_back()
+                self.assertTrue((self.setup_dir / "models" / "big.bin").is_file())
+                self.assertEqual((self.setup_dir / "VERSION").read_text().strip(), NEW)
+
+    def test_a_swap_back_that_was_cut_short_is_finished_by_the_next(self):
+        self.newer_setup("models")
+        # the PC went off after the newer one's own files were out and half of the rest was moved
+        old = self.setup_dir / ".update" / "old-20261223-100000"
+        old.mkdir(parents=True)
+        for name in ("models", "Fastball.exe", "python", "installer", "VERSION"):
+            (self.setup_dir / name).rename(old / name)
+        self.go_back()
+        self.assertTrue(fastball.whole(self.settings, NEW))
+        self.rebuild()
+        self.assertFalse((self.setup_dir / ".update").exists())
+        self.mine_is_there()
+
+    def record(self, **keys) -> None:
+        (self.game / "game" / "exefs").mkdir(parents=True, exist_ok=True)
+        (self.game / "game" / "exefs" / "main").write_text("x")
+        (self.game / "fastball-install.json").write_text(json.dumps(
+            {"release": "0.3.0+1234567", "steps": {name: {"key": key} for name, key in keys.items()}}))
+
+    def test_an_older_one_that_can_use_the_games_files(self):
+        self.record(exefs="code of 1.0.20", romfs="data of 1.0.20", build="x", something_new="y")
+        new = fastball.get(self.settings, self.entry(), self.lines.append)
+        before = self.snapshot()
+        fastball.check_game(self.settings, new, self.lines.append)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_an_older_one_that_would_ask_for_the_game_dump_is_refused(self):
+        entry, before = self.entry(), self.snapshot()
+        for keys in ({"exefs": "code of 1.0.25", "romfs": "data of 1.0.20"},
+                     {"exefs": "code of 1.0.20", "romfs": "data of 1.0.25"}, {}):
+            with self.subTest(keys):
+                new = fastball.get(self.settings, entry, self.lines.append)
+                self.record(**keys)
+                self.refused(lambda: fastball.check_game(self.settings, new, self.lines.append),
+                             "Fastball 0.2.2 cannot use the game files", "nothing was changed")
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.updates(), [])   # its download is of no use
+        self.refused(lambda: fastball.check_game(self.settings, self.setup_dir, self.lines.append), "cannot use")
+        self.assertEqual(self.snapshot(), before)   # the setup itself, when it is that version already: it stays
+
+    def test_a_look_at_the_game_that_does_not_work_refuses_too(self):
+        new = fastball.get(self.settings, self.entry(), self.lines.append)
+        (self.game / "fastball-install.json").write_text("{")
+        self.refused(lambda: fastball.check_game(self.settings, new, self.lines.append), "nothing was changed")
+        (new / "python" / "python.exe").unlink()
+        self.refused(lambda: fastball.check_game(self.settings, new, self.lines.append), "nothing was changed")
+
+    def test_a_download_that_is_gone_from_github(self):
+        entry, before = self.entry(python=False), self.snapshot()
+        for code, text in ((404, "can no longer be downloaded"), (410, "can no longer be downloaded"),
+                           (503, "check your internet connection")):
+            error = urllib.error.HTTPError("https://x/y.zip", code, "Not Found", {}, io.BytesIO())
+            with self.subTest(code), mock.patch.object(fastball.releases, "_open", side_effect=error):
+                said = self.refused(lambda: fastball.get(self.settings, entry, self.lines.append), text, "0.2.2")
+                self.assertEqual(said.count(". "), 0)   # one sentence
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.setup_dir / ".update").exists())
 
     # -- rebuild ---------------------------------------------------------------------------------------------------
     def test_a_good_rebuild(self):

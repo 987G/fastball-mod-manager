@@ -4,7 +4,7 @@
 
 The game keeps its pictures in texture packs (`.TEX` files): a uniform slot's `UNIFORM.TEX`, a park's
 `TEXTURES_COLOR.TEX`, the ball's `NSW/OBJECTS/BALLTEXTURES.TEX` and many more. A mod replaces one picture inside a
-pack with a PNG:
+pack with a PNG (a park's lighting with an EXR, below):
 
 ```
 textures/<pack path as the game spells it>/<texture name>.png
@@ -22,6 +22,26 @@ On **TEXTURES**, **EXPORT PNG** gives you the game's picture to start from (a un
 **REPLACE WITH PNG** puts yours into the "Saving to" mod. The **JERSEY BUILDER** recolours, adds pinstripes or logos
 and takes lettering off without an image editor; **ON A PLAYER** shows a uniform on the game's player models.
 **3D STADIUMS** opens a park in 3D: click a sign to find its texture.
+
+### A park's lighting
+
+The light that is baked onto a park's walls, seats and grass is in `NSW/STADIUMS/<park>/FLUX_LIGHTMAPS.TEX`: the
+`atlas_..._a` textures and `toplighting` hold two layers each, the `atlas_..._b` ones hold one. When you repaint a sign,
+the old one can stay faintly visible because its light is still there. These textures are far brighter than a PNG can
+hold, so they come and go as EXR pictures, one per layer:
+
+```
+textures/NSW/STADIUMS/OLD_SEA/FLUX_LIGHTMAPS.TEX/atlas_0_a__layer2.exr
+textures/NSW/STADIUMS/OLD_SEA/FLUX_LIGHTMAPS.TEX/atlas_0_b.exr
+```
+
+- **EXPORT EXR** saves each layer under the name a mod needs, and a PNG with `_view` in its name that is only for
+  looking: it is brightened or dimmed so you can see something.
+- Edit the EXR in a program that keeps its full range (GIMP, Krita, Photoshop, Affinity Photo), save it at the same size
+  with red, green and blue and ZIP compression (or none), and put it back with **REPLACE WITH EXR**.
+- What you leave as it was stays exactly the game's; only the 4x4 blocks you change are made again.
+- Layer 2 is the light itself. What the game reads from layer 1 is not known yet, so leave it alone unless you want to
+  find out.
 
 **SAMPLE MODS → Fireball Ball** writes one PNG per ball texture, at each one's size.
 

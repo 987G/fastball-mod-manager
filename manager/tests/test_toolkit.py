@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from app import config, toolkit
+from app import config, toolkit, updateall
 
 FASTBALL = "0.2.0+74a6525"
 
@@ -161,6 +161,11 @@ class VersionTests(_ToolkitCase):
             toolkit.check_versions(self.settings, runtime)
         self.assertIn("VERSION", str(caught.exception))
 
+    def test_a_version_is_read_as_fastballs_updater_reads_it(self):   # installer/update.py version_key
+        for text, want in (("0.2.2+4bb5a02", (0, 2, 2)), ("0.3.0-beta1+abc", (0, 3, 0)), ("v0.3.0+abc", (0, 3, 0)),
+                           (" 0.3.0 (dev)\n", (0, 3, 0)), ("0.2.10", (0, 2, 10)), ("nightly", None), ("", None)):
+            self.assertEqual(toolkit._version(text), want, text)
+
     def test_the_message_says_which_side_to_update(self):
         runtime = dict(toolkit.load_runtime(self.settings), fastball="0.2.2+4bb5a02")
         for have, step in (("0.2.1+74d3f93", "holding Shift and press Update"), ("0.2.10+aaaaaaa", "press GET MODS"),
@@ -169,6 +174,14 @@ class VersionTests(_ToolkitCase):
             with self.assertRaises(toolkit.ToolkitError) as caught:
                 toolkit.check_versions(self.settings, runtime)
             self.assertIn(step, str(caught.exception))
+        (self.settings.setup / "VERSION").write_text("0.3.0+1234567", encoding="utf-8")
+        with mock.patch.object(updateall, "has_buttons", lambda _settings: True), \
+                self.assertRaisesRegex(toolkit.ToolkitError, r"or else GO BACK TO FASTBALL 0\.2\.2\.$"):
+            toolkit.check_versions(self.settings, runtime)
+        (self.settings.setup / "VERSION").write_text("nightly", encoding="utf-8")
+        with mock.patch.object(updateall, "has_buttons", lambda _settings: True), \
+                self.assertRaisesRegex(toolkit.ToolkitError, r"GO BACK TO FASTBALL 0\.2\.2\.$"):
+            toolkit.check_versions(self.settings, runtime)
         (self.settings.setup / "VERSION").write_text("0.2.2+4bb5a02", encoding="utf-8")
         make_install(self.settings.game, "0.2.1+74d3f93")   # the setup updated, its game not rebuilt yet
         with self.assertRaisesRegex(toolkit.ToolkitError, "holding Shift and press Update"):

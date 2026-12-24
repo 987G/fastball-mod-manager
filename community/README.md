@@ -21,7 +21,7 @@ Only files that change the game without running anything:
 
 - `mod.json` with the mod's name, author, version and description
 - a readme, a licence and `preview.png` (the picture shown for the mod)
-- `textures/` pictures (`.png`), `rosters/` and `layouts/` files (`.json`), and `code/` patches (`.patch`)
+- `textures/` pictures (`.png`, `.exr`), `rosters/` and `layouts/` files (`.json`), and `code/` patches (`.patch`)
 
 Whole game files (`romfs/`), programs and scripts are never in a share zip. A mod with code patches is
 shown as code someone else wrote and stays off until you switch it on.

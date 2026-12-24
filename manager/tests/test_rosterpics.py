@@ -11,6 +11,7 @@ from tests.fixtures import PackFixture
 from tests.test_tex_tx12 import make_pack, mip_size, rand, spec, stored
 
 import unittest
+import unittest.mock
 
 HAVE_NUMPY = importlib.util.find_spec("numpy") is not None
 RGBA8 = 0x02
@@ -129,6 +130,9 @@ class Pictures(PackFixture):
         self.assertEqual(out.read_bytes(), PNG)
         self.assertEqual(pics.export(self.settings, FACE, "ruth_babe-color", run=fake), out)
         self.assertEqual(len(calls), 1)
+        with unittest.mock.patch.object(pics, "VERSION", "next"):    # a manager that draws better draws it again
+            self.assertNotEqual(pics.export(self.settings, FACE, "ruth_babe-color", run=fake), out)
+        self.assertEqual(len(calls), 2)
         with self.assertRaises(pics.PictureError):
             pics.export(self.settings, "NSW/UI/ART/TEXTURES/LOGO2.TEX", "logo2_spi",
                         run=lambda s, j: {"ok": False, "error": "It broke."})

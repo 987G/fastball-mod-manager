@@ -87,6 +87,16 @@ class SetupFinderTests(unittest.TestCase):
             self.assertIs(config.with_found_setup(settings, self.settings_path), settings)
         self.assertFalse(self.settings_path.exists())
 
+    def test_a_fastball_with_another_layout_is_never_changed(self):
+        mine = self.root / "mine"
+        mine.mkdir()
+        (mine / "Fastball.exe").write_text("MZ")
+        (mine / "VERSION").write_text("0.9.0+1234567")
+        make_setup(self.root / "MLBTS-Other", dest=self.game)
+        settings = config.Settings(game=self.game, setup=mine, state=self.root / "state")
+        with self.bases(self.root):
+            self.assertIs(config.with_found_setup(settings, self.settings_path), settings)
+
     def test_a_setup_that_was_being_updated_is_never_swapped_for_another(self):
         """The PC restarted while Fastball's files were being swapped: python is missing, the rest is its own."""
         mine = make_setup(self.root / "mine")
@@ -141,8 +151,6 @@ class OpenTests(unittest.TestCase):
         with mock.patch("os.startfile") as start:
             self.assertEqual(app.open({"what": "help"})["opened"],
                              f"https://github.com/{config.PROJECT_REPO}#readme")
-            self.assertEqual(app.open({"what": "report"})["opened"],
-                             f"https://github.com/{config.PROJECT_REPO}/issues/new")
             here = self.root / "guides"   # the copy beside the manager (a release's guides/, the dev tree's docs/public)
             here.mkdir()
             with mock.patch("app.server.GUIDES", (here,)):
@@ -156,7 +164,7 @@ class OpenTests(unittest.TestCase):
             log.parent.mkdir(parents=True)
             log.write_text("x")
             self.assertEqual(app.open({"what": "manager-log"})["opened"], str(log))
-        self.assertEqual(start.call_count, 5)
+        self.assertEqual(start.call_count, 4)
 
 
 if __name__ == "__main__":

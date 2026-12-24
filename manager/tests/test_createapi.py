@@ -1,6 +1,7 @@
 """The GAME FILES / TEXTURES API (/api/create/..., app/createapi.py) through a running manager: uploads, replacing a
 texture and a whole file into the Saving-to mod, refusals, and pictures served only once drawn."""
 import dataclasses
+import importlib.util
 import json
 import tempfile
 import threading
@@ -11,11 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from app import config, gamefiles, launcher, server, textures
-from app.tex import png
+from app.tex import exr, png
 from tests.test_gamefiles import make_game
 from tests.test_textures_screen import UNIFORM, UNIFORM_SPECS, pack_bytes
 from tests.test_uniforms import RULES, UNIS, game_bytes
 
+HAVE_NUMPY = importlib.util.find_spec("numpy") is not None
 BUILD_STATE = {"exe": None, "built_from": None, "needed": {}, "up_to_date": False, "last_error": None}
 
 
@@ -124,6 +126,33 @@ class CreateApiTest(unittest.TestCase):
         # the upload is used once
         code, again = self.call("/api/create/tex/replace", {"path": UNIFORM, "name": "jersey-color", "upload": up})
         self.assertEqual(code, 400)
+
+    @unittest.skipUnless(HAVE_NUMPY, "making an EXR needs numpy")
+    def test_lighting_layer_by_exr(self):
+        from tests import test_tex_light as lit
+        path = self.game / "game" / "romfs" / lit.MAPS
+        raw = lit.maps_pack(path)
+        with (self.game / "game" / "romfs_list.tsv").open("ab") as f:
+            f.write(f"{len(raw)}\t0\t/{lit.MAPS}\r\n".encode())
+        gamefiles.forget()
+        exr.write(self.root / "x.exr", lit.light(32, 16))
+        data = (self.root / "x.exr").read_bytes()
+        ask = {"path": lit.MAPS, "name": "atlas_0_a"}
+        code, got = self.call("/api/create/tex/replace", {**ask, "layer": 2, "upload": self.upload(self.png_bytes(32, 16))})
+        self.assertEqual((code, got["error"]), (400, textures.TAKES_EXR))
+        self.assertFalse((self.root / "mods" / "My Stadiums").exists())
+        code, got = self.call("/api/create/tex/replace", {**ask, "layer": 2, "upload": self.upload(data)})
+        self.assertEqual((code, got["saved"]), (200, f"textures/{lit.MAPS}/atlas_0_a__layer2.exr"), got)
+        code, got = self.call(f"/api/create/tex/pack?path={lit.MAPS}")
+        self.assertEqual(got["entries"][0]["layers_in_mod"], [2])
+        code, got = self.call("/api/create/tex/picture", {**ask, "index": 0, "kind": "mine1"})
+        self.assertEqual((code, got["error"]), (404, "Your mod has no picture for this layer."))
+        code, got = self.call("/api/create/tex/picture", {**ask, "index": 0, "kind": "mine2"})
+        self.assertEqual((code, got["total"]), (200, 1))
+        code, back = self.call("/api/create/tex/put-back", {**ask, "layer": 1})
+        self.assertEqual((code, back["removed"]), (200, False))
+        code, back = self.call("/api/create/tex/put-back", {**ask, "layer": 2})
+        self.assertEqual((code, back["removed"]), (200, True))
 
     def test_replace_whole_file_and_edit_copy(self):
         up = self.upload(b"new text")

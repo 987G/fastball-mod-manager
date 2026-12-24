@@ -685,7 +685,7 @@ function renderNewer() {
 /** `at` had the focus. When it is an update button that was just disabled or went away, HOME's box takes the focus (not
  *  STOP, which a second Enter would press); without the box, the screen's own entry in the top row does. */
 function keepFocus(at) {
-  if (!at || !at.closest("#update-box, #newer, #settings-update")) return;
+  if (!at || !at.closest("#update-box, #newer, #settings-update, #settings-back")) return;
   if (!at.disabled && !at.closest("[hidden]")) return;
   const box = $("update-box");
   if (box.contains(at) && !box.hidden) box.focus();
@@ -761,30 +761,47 @@ function updatingManager() {
   return !!p && state.update_all.steps[p.step - 1] === "manager";
 }
 function renderUpdateAll() {
-  const u = state.update_all;
-  $("update-box").hidden = !u || !!(state.extras && state.extras.running);   // only the job that runs shows
+  const u = state.update_all, b = state.go_back, backHere = !!b && !b.hidden;   // hidden: only in SETTINGS
+  $("update-box").hidden = !(u || backHere) || !!(state.extras && state.extras.running);   // only the job that runs shows
   $("settings-update-warn").hidden = true;
-  if (!u) return;
+  const put = (id, text) => { $(id).hidden = !text; if ($(id).textContent !== text) $(id).textContent = text; };
+  const older = b ? UpdateView.back(b, state.session) : { text: "", warn: "" };
+  put("update-back", backHere ? "GO BACK TO FASTBALL " + b.version : "");
+  put("settings-back", b ? "GO BACK TO FASTBALL " + b.version : "");
+  put("update-keep", backHere && b.can_keep ? "KEEP FASTBALL " + b.have : "");
+  $("update-keep").title = "Hides this until you switch on a mod that changes the game's code; the button to go back stays in SETTINGS.";
+  for (const id of ["update-back", "settings-back"]) $(id).disabled = isBusy();
+  if (!u) {
+    updateJob.el.hidden = true;
+    for (const id of ["update-go", "update-stop", "update-open"]) $(id).hidden = true;
+    put("update-text", older.text);
+    put("update-warn", older.warn);
+    put("update-note", "");
+    put("settings-update-warn", older.warn);
+    return;
+  }
   const said = UpdateView.line(u, state.newer_release, state.session);
-  const go = u.resume ? "GO ON UPDATING" : "UPDATE EVERYTHING";
+  const go = !u.resume ? "UPDATE EVERYTHING" : u.back ? "FINISH GOING BACK" : "GO ON UPDATING";
+  const stop = u.back ? "STOP GOING BACK" : "STOP UPDATING";
   updateJob.el.hidden = !u.running;
   if (u.running) updateJob.update(state.session.progress);
-  const put = (id, text) => { $(id).hidden = !text; if ($(id).textContent !== text) $(id).textContent = text; };
   put("update-text", u.running ? "" : said.text);
-  put("update-warn", u.running ? "" : said.warn);
-  put("update-note", u.running && u.stopping ? "Stopping as soon as this can be left; the steps that are finished are kept." : "");
+  const warn = u.running ? "" : [said.warn, older.warn].filter(Boolean).join(" ");
+  put("update-warn", warn);
+  put("update-note", u.running && u.stopping ? "Stopping as soon as this can be left; the steps that are finished are kept."
+    : backHere ? older.text : "");
   for (const id of ["update-go", "settings-update"]) {
     $(id).textContent = go;
     $(id).disabled = isBusy();
   }
   $("update-go").hidden = u.running;
   $("settings-update").hidden = false;
-  put("settings-update-warn", u.running ? "" : said.warn);
+  put("settings-update-warn", warn);
   $("update-stop").hidden = !u.running && !u.resume;
   $("update-stop").disabled = u.stopping;
-  $("update-stop").textContent = u.stopping ? "STOPPING …" : "STOP UPDATING";
-  $("update-stop").title = u.running ? "Stops the update; the steps that are finished are kept."
-    : "Forgets this update; the steps that are finished are kept.";
+  $("update-stop").textContent = u.stopping ? "STOPPING …" : stop;
+  $("update-stop").title = u.running ? "Stops this; the steps that are finished are kept."
+    : "Forgets this; the steps that are finished are kept.";
   $("update-open").hidden = u.running || !state.newer_release;
 }
 
@@ -794,15 +811,37 @@ async function updateEverything() {
   const u = state.update_all;
   if (closing || !u) return;
   if (u.cannot) { toast(u.cannot, true); return; }
-  if (!u.resume) {
-    const q = UpdateView.question(u.steps, state.newer_release);
-    const ok = await confirmDialog([h("p", { class: "modal-text" }, q.intro),
-      h("ol", { class: "modal-text update-steps" }, q.steps.map(([what, how]) => h("li", {}, h("b", {}, what + "."), " " + how))),
-      h("p", { class: "modal-text" }, q.outro)], "UPDATE EVERYTHING");
-    if (!ok) return;
-  }
-  const res = await api("/api/update/all", {});
+  if (!u.resume && !await askUpdate(UpdateView.question(u.steps, state.newer_release), "UPDATE EVERYTHING")) return;
+  const extra = await askedNoBackup();
+  if (!extra || closing) return;
+  const res = await api("/api/update/all", extra);
   if (!res.ok) toast(res.data.error || "Cannot update everything now.", true);
+  poll();
+}
+/** After an update that stopped because the saves could not be backed up: what the player says to that (support.js), as
+ *  what the request adds; null when they cancel. */
+const askedNoBackup = async () => state.saves && state.saves.failed.update ? askNoBackup(state.saves.failed.update) : {};
+/** The question `q` of UpdateView (question or backQuestion) as a dialog; whether the player said yes. */
+const askUpdate = (q, yes) => confirmDialog([h("p", { class: "modal-text" }, q.intro),
+  h("ol", { class: "modal-text update-steps" }, q.steps.map(([what, how]) => h("li", {}, h("b", {}, what + "."), " " + how))),
+  ...[q.outro, q.saves, q.after].filter(Boolean).map((text) => h("p", { class: "modal-text" }, text))], yes);
+
+/** GO BACK TO FASTBALL (state.go_back): the older Fastball the mods need, in place of a newer one; always asked first. */
+async function goBack() {
+  if (state.go_back && state.go_back.cannot) await poll();   // it may be put right by now
+  const b = state.go_back;
+  if (closing || !b) return;
+  if (b.cannot) { toast(b.cannot, true); return; }
+  if (!await askUpdate(UpdateView.backQuestion(b, state.newer_release, !!state.saves && state.saves.auto), "GO BACK TO FASTBALL " + b.version)) return;
+  const extra = await askedNoBackup();
+  if (!extra || closing) return;
+  const res = await api("/api/update/back", { version: b.version, steps: b.steps, ...extra });
+  if (!res.ok) toast(res.data.error || "Cannot go back to an older Fastball now.", true);
+  poll();
+}
+async function keepFastball() {
+  const res = await api("/api/update/back/keep", {});
+  if (!res.ok) toast(res.data.error || "Cannot save that now.", true);
   poll();
 }
 async function stopUpdating() {
@@ -812,6 +851,8 @@ async function stopUpdating() {
 }
 $("update-go").addEventListener("click", updateEverything);
 $("update-stop").addEventListener("click", stopUpdating);
+for (const id of ["update-back", "settings-back"]) $(id).addEventListener("click", goBack);
+$("update-keep").addEventListener("click", keepFastball);
 $("update-open").addEventListener("click", () => openFolder("release-page"));
 
 /** The line above the mod list when the Game folder holds no game (state.game_problem), or a game the mods' code
@@ -1397,7 +1438,7 @@ function renderPlay() {
     disabled = true;
     text = { applying: "APPLYING", building: "BUILDING", starting: "STARTING", running: "IN GAME",
       downloading: "DOWNLOADING", removing: "REMOVING" }[status];
-    if (updateRunning()) text = "UPDATING";
+    if (updateRunning()) text = state.update_all.back ? "CHANGING" : "UPDATING";
     else if (extrasRunning()) text = "CHANGING";
   } else if (state.play_block) {
     disabled = true;
@@ -1440,8 +1481,14 @@ function statusInfo() {
   }
   const failed = state.update_all && state.update_all.resume ? UpdateView.unfinished(s) : "";
   if (failed && !(statusNote && pickerShown())) {
-    return { text: "The update is not finished" + (screen === "home" ? "." : "; HOME says why."), kind: "error", progress: null,
+    const what = state.update_all.back ? "Going back to Fastball " + state.update_all.back : "The update";
+    return { text: what + " is not finished" + (screen === "home" ? "." : "; HOME says why."), kind: "error", progress: null,
       title: failed, wrap: true };
+  }
+  const notBack = state.go_back && !state.go_back.hidden ? UpdateView.unfinished(s) : "";
+  if (notBack && !(statusNote && pickerShown())) {
+    return { text: "Fastball was not changed" + (screen === "home" ? "." : "; HOME says why."), kind: "error", progress: null,
+      title: notBack, wrap: true };
   }
   let text = s.message || "", kind = "", progress = null, title = null;
   const wrap = !!text && !BUSY.has(s.status);
@@ -1790,7 +1837,9 @@ async function changeExtras() {
   if (!ExtrasView.differs(state.extras, want)) return;
   const lines = ExtrasView.question(state.extras, want).map((text) => h("p", { class: "modal-text" }, text));
   if (!(await confirmDialog(lines, "CHANGE")) || closing) return;
-  const res = await api("/api/extras", { equipment: want.equipment, diamond_dynasty: want.diamond_dynasty });
+  const noBackup = state.saves && state.saves.failed.extras, extra = noBackup ? await askNoBackup(noBackup) : {};   // support.js
+  if (!extra || closing) return;
+  const res = await api("/api/extras", { equipment: want.equipment, diamond_dynasty: want.diamond_dynasty, ...extra });
   if (!res.ok) toast(res.data.error || "Cannot change this now.", true);
   poll();
 }
@@ -1885,6 +1934,7 @@ function renderSettingsSide() {
   $("backup").disabled = busy || games.length > 0;
   $("backup").title = games.length ? "Close the running game first — " + gamesText(games)
     : busy ? "Wait for the current Play to finish." : "";
+  if (window.SupportView) renderSaves();   // support.js
   $("quit").disabled = busy;
   $("restore").disabled = busy;
 }

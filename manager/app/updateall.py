@@ -8,7 +8,12 @@ state/update-all.json carries the request across that restart, and across a fail
 under way, "steps" of the whole job (so "step 3 of 4" stays right after a restart), "warnings" of Fastball's setup to
 show at the end}. It is written before each step and removed at the end or by STOP UPDATING. It never says what is
 done: the files do. Only a journal of the manager step whose release is this manager's own goes on by itself at start
-(at_start); anything else waits for the player, so nothing can start over and over."""
+(at_start); anything else waits for the player, so nothing can start over and over.
+
+GO BACK TO FASTBALL is the same job for a player whose Fastball is newer than the mods of the newest manager release
+need (_ahead): UPDATE EVERYTHING leaves that Fastball alone and drops the build. back_offer() is what the page offers
+then; Run(back=True), only ever from that button, does the Fastball step all the same. Its journal has "back", the
+Fastball it goes to, and only that makes a later press go on with it."""
 import json
 import re
 import threading
@@ -24,11 +29,16 @@ STEPS = ("manager", "fastball", "mods", "build")
 TITLES = {"manager": "Updating the manager", "fastball": "Updating Fastball", "mods": "Updating your mods",
           "build": "Building the game with your mods"}
 STATUS = {"manager": "downloading", "fastball": "downloading", "mods": "downloading", "build": "building"}
+GOING_BACK = "Going back to Fastball {}"
 STOPPED = "The update was stopped; the steps that were finished are kept."
+BACK_STOPPED = "Going back to Fastball {} was stopped; {}."
 MODS_BEHIND = " Fastball is updated and your mods are not, so press GET MODS and update them before you play."
 CLOSING = "The manager is closing to put the new release in place; it opens again by itself and goes on."
 RESTART_WAIT = 2.5     # seconds between "restarting" in /api/state and the end of the server: the page polls every second
 NOT_FASTBALLS = "There is no Fastball setup in the Setup folder ({path}); choose the folder with Fastball.exe in SETTINGS."
+NO_WAY_BACK = "Release {} does not say where to download Fastball {}, so the manager cannot go back to it."
+UNKNOWN_GAME = ("The game in {game} is on an update that Fastball {version} does not know, so the manager cannot go "
+                "back to that Fastball.")
 NOT_INSTALLED = ("Fastball's setup did not install the game in {path}; choose the Game folder in SETTINGS, or install the "
                  "game with Fastball.exe first.")
 _COUNTS = ((re.compile(r"\[gen\] emitted (\d+)/(\d+) chunks"), "Translating the code to C"),
@@ -37,6 +47,7 @@ _PLAIN = (fastball.FastballError, extras.ExtrasError, releases.ReleaseError, too
           builder.BuildFailed, applier.GameRunning, applier.StepFailed, mods.ManifestError)   # errors whose first line is a sentence for the player
 
 
+KEPT = "fastball-kept.json"   # in state: {"fastball": the newer Fastball at which the player chose to keep it (keep())}
 UNREADABLE = (mods.ManifestError, OSError, ValueError)   # _code_needed's, when a mod.json or a list of mods is damaged
 
 
@@ -66,8 +77,8 @@ def _journal(settings: Settings) -> dict | None:
         return None
     if not (isinstance(doc, dict) and isinstance(doc.get("release"), str) and doc.get("step") in STEPS):
         return None
-    plan, warnings = doc.get("steps"), doc.get("warnings")
-    return {"release": doc["release"], "step": doc["step"],
+    plan, warnings, back = doc.get("steps"), doc.get("warnings"), doc.get("back")
+    return {"back": back if isinstance(back, str) else None, "release": doc["release"], "step": doc["step"],
             "steps": [s for s in STEPS if s in plan] if isinstance(plan, list) else [],
             "warnings": [w for w in warnings if isinstance(w, str)] if isinstance(warnings, list) else []}
 
@@ -98,6 +109,14 @@ def _info(settings: Settings) -> dict | None:
     return info
 
 
+def has_buttons(settings: Settings) -> bool:
+    """Whether this copy of the manager can offer UPDATE EVERYTHING and GO BACK TO FASTBALL at all."""
+    try:
+        return _info(settings) is not None
+    except releases.ReleaseError:
+        return False
+
+
 def pending(settings: Settings, info: dict) -> dict | None:
     """The journal when this manager can go on with it: it is for this release, or for a newer one whose manager step
     did not finish."""
@@ -121,25 +140,48 @@ def _game_release(settings: Settings) -> str | None:
     return release if isinstance(release, str) else ""
 
 
-def _is_setup(settings: Settings) -> bool:
-    """The Setup folder is Fastball's, whole or half updated: never another folder that is only named in Settings."""
-    return settings.setup is not None and (config.is_setup_folder(settings.setup)
+def _is_setup(settings: Settings, back: bool = False) -> bool:
+    """The Setup folder is Fastball's, whole or half updated: never another folder that is only named in Settings.
+    `back`: also one of a newer Fastball whose files are not where this manager knows them."""
+    known = config.is_fastball_folder if back else config.is_setup_folder
+    return settings.setup is not None and (known(settings.setup)
                                            or config.update_was_cut_short(settings.setup))
 
 
-def _ahead(settings: Settings, want: str) -> bool:
-    """The setup or the game is on a newer Fastball than the mods need: it is left alone, and so is the build."""
-    have = [_game_release(settings) or ""] + ([fastball._version(Path(settings.setup))] if settings.setup else [])
+def _newer_fastball(settings: Settings, want: str) -> str | None:
+    """The Fastball of the setup or the game (the newer of the two) when it is newer than `want`, else None. One whose
+    version has no number (a build of its own) counts as newer: it is never replaced without asking."""
     needed = toolkit._version(want)
-    return needed is not None and any((toolkit._version(v) or ()) > needed for v in have if v)
+    if needed is None:
+        return None
+    rank = {v: toolkit._version(v) or (float("inf"),) for v in _versions(settings)}
+    return max((v for v in rank if rank[v] > needed), key=rank.get, default=None)
 
 
-def _fastball_left(settings: Settings, want: str, quick: bool = False) -> bool:
-    if _ahead(settings, want):
+def _versions(settings: Settings) -> list[str]:
+    """The Fastball of the setup and of the game, those that are known."""
+    setup = fastball._version(Path(settings.setup)) if settings.setup else ""
+    return [v for v in (setup, _game_release(settings)) if v]
+
+
+def _clearly_older(settings: Settings, want: str) -> bool:
+    """The Fastball that a swap to `want` replaces is an older one by its number: `want` knows the game it installed."""
+    others, needed = [v for v in _versions(settings) if v != want], toolkit._version(want) or ()
+    return bool(others) and all((toolkit._version(v) or needed) < needed for v in others)
+
+
+def _ahead(settings: Settings, want: str) -> bool:
+    """The setup or the game is on a newer Fastball than the mods need: it is left alone, and so is the build, unless
+    the player asked to go back."""
+    return _newer_fastball(settings, want) is not None
+
+
+def _fastball_left(settings: Settings, want: str, quick: bool = False, back: bool = False) -> bool:
+    if not back and _ahead(settings, want):
         return False
     game = _game_release(settings)
     return (game is not None and game != want) or (
-        _is_setup(settings) and not fastball.whole(settings, want, quick))
+        _is_setup(settings, back) and not fastball.whole(settings, want, quick))
 
 
 def _records(settings: Settings) -> dict:
@@ -196,20 +238,20 @@ def _build_left(settings: Settings, changed: bool, build: dict | None) -> bool:
 
 
 def steps(settings: Settings, index: dict, newer: dict | None, build: dict | None = None,
-          quick: bool = False) -> list[str]:
+          quick: bool = False, back: bool = False) -> list[str]:
     """What is left to bring everything to release index["release"] and Fastball index["fastball"], in order. `newer`
     is the newer manager release when there is one (releases.newer_release); `build` builder.state's answer when the
     caller has it. After a step the ones behind it are worked out again: a build is expected when anything before it
     changes, and then may turn out to be up to date. `quick` is fastball.whole's: for the page, never to decide what a
-    job does."""
+    job does. `back`: the player asked to go back, so a newer Fastball is replaced too."""
     info = releases.release_info()
     left = ["manager"] if newer and (info is None or info["tag"] != newer["release"]) else []
     want = index["fastball"]
-    if _fastball_left(settings, want, quick):
+    if _fastball_left(settings, want, quick, back):
         left.append("fastball")
     if _mods_left(settings, index["release"]):
         left.append("mods")
-    if not _ahead(settings, want) and _build_left(settings, bool(left), build):
+    if (back or not _ahead(settings, want)) and _build_left(settings, bool(left), build):
         left.append("build")
     return left
 
@@ -252,9 +294,11 @@ def _problem(settings: Settings, index: dict, left: list[str], quick: bool = Fal
         step = "fastball" if "fastball" in left else "build"
         if settings.setup is None:
             return step, toolkit.SETUP_UNSET
-        if not _is_setup(settings):
+        if not _is_setup(settings, back=_ahead(settings, index["fastball"])):
             return step, NOT_FASTBALLS.format(path=settings.setup)
     if "fastball" in left:
+        if _ahead(settings, index["fastball"]) and config.unknown_game(settings):   # check_game would say so each time
+            return "fastball", UNKNOWN_GAME.format(game=settings.game, version=_plain(index["fastball"]))
         try:
             fastball._setup(settings)
         except fastball.FastballError as err:
@@ -268,6 +312,8 @@ def _problem(settings: Settings, index: dict, left: list[str], quick: bool = Fal
             why = fastball.room(settings, entry, quick, copies=extras.copies_ahead(settings))
             if why:
                 return "fastball", why
+        elif full and _ahead(settings, want):
+            return "fastball", NO_WAY_BACK.format(index["release"], _plain(want))
         elif full:   # a release from before the entry: Fastball's own updater does it
             try:
                 toolkit.check_versions(settings, index)
@@ -293,16 +339,23 @@ def _known(info: dict, index: dict | None, newer: dict | None) -> dict:
 def _goal(info: dict, newer: dict | None, doc: dict | None) -> dict | None:
     """The newer manager release: `newer`, or the journal's while the check for one has not answered."""
     if newer is None and doc is not None and doc["release"] != info["tag"]:
-        return {"release": doc["release"]}
+        return {"release": doc["release"], "fastball": doc["back"]}
     return newer
+
+
+def _goes_back(doc: dict | None, index: dict) -> bool:
+    """The journal is of a player who asked to go back to the Fastball that `index` needs: not when a newer manager
+    release has come out meanwhile that needs another one."""
+    return doc is not None and doc["back"] is not None and doc["back"] == index["fastball"]
 
 
 def offer(settings: Settings, index: dict | None, newer: dict | None, build: dict | None = None,
           tidy: bool = False) -> dict | None:
     """For /api/state: {"steps": what the button would do, "cannot": what the player has to do first or None,
-    "resume": an update was begun and not finished}. None when there is nothing to offer: a developer copy, or no newer
-    manager, no begun update, and the setup and the game are on the Fastball the mods need (or on a newer one). Mods
-    or a build that are behind alone are GET MODS' and PLAY's. `index` is the newest release's list when it was read.
+    "resume": an update was begun and not finished}, with "back", the version, when that was going back. None when
+    there is nothing to offer: a developer copy, or no newer manager, no begun update, and the setup and the game are on
+    the Fastball the mods need (or on a newer one: back_offer). Mods or a build that are behind alone are GET MODS' and
+    PLAY's. `index` is the newest release's list when it was read.
     With `tidy` (nothing is running) a journal is deleted when nothing is offered: what was left is done some other
     way. The page asks every few seconds, so the setup's files are judged by the last full look at them."""
     try:
@@ -317,26 +370,90 @@ def offer(settings: Settings, index: dict | None, newer: dict | None, build: dic
             read = False   # held for a moment: kept, and the next poll reads it
         newer = _goal(info, newer, doc)
         index = _known(info, index, newer)
+        back = _goes_back(doc, index)
         if newer or doc or _fastball_left(settings, index["fastball"], quick=True):
-            left = steps(settings, index, newer, build, quick=True)
+            left = steps(settings, index, newer, build, quick=True, back=back)
             if left:
                 problem = _problem(settings, index, left, quick=True)
-                return {"steps": left, "cannot": problem[1] if problem else None, "resume": doc is not None}
+                return dict({"steps": left, "cannot": problem[1] if problem else None, "resume": doc is not None},
+                            **({"back": _plain(index["fastball"])} if back else {}))
     if tidy and read:
         _drop_quietly(settings)
     return None
 
 
-def _stopped(settings: Settings, release: str, plan) -> str:
+def _plain(version: str) -> str:
+    """Fastball as players know it: "0.2.2" of "0.2.2+4bb5a02"."""
+    return version.split("+")[0]
+
+
+def back_offer(settings: Settings, index: dict | None, newer: dict | None, build: dict | None = None) -> dict | None:
+    """GO BACK TO FASTBALL for /api/state: {"version" it goes to, "have", "steps", "cannot" as offer()'s, "download":
+    whether that version is still to be put in the Setup folder, "needed": whether a mod that is on needs it (or cannot
+    be read), "unfinished": going back was begun, "split": [the setup's version, the game's] when they are on different
+    ones otherwise, "can_keep": the player may put this away (keep()), "hidden": HOME does not show it, because the
+    player did so or because mods that change the code cannot run with this game at all}. None when Fastball
+    is not newer than the newest manager release's mods need, while an update is unfinished (offer() has that one), and
+    in a developer copy. The arguments are offer()'s."""
+    try:
+        info = _info(settings)
+        if info is None or pending(settings, info) is not None:
+            return None
+    except (releases.ReleaseError, OSError):
+        return None
+    index = _known(info, index, newer)
+    want = index["fastball"]
+    have = _newer_fastball(settings, want)
+    if have is None:
+        return None
+    left = steps(settings, index, newer, build, quick=True, back=True)
+    problem = _problem(settings, index, left, quick=True)
+    try:
+        needed = _code_needed(settings)[0]
+    except UNREADABLE:
+        needed = True
+    setup, game = fastball._version(Path(settings.setup)) if settings.setup else None, _game_release(settings)
+    unfinished = fastball.going_back(settings) or toolkit._version(setup) == toolkit._version(want)
+    split = not unfinished and setup and game and setup != game
+    can_keep = not (needed or unfinished) and all(v in (None, have) for v in (setup, game))
+    return {"version": _plain(want), "have": _plain(have), "steps": left, "cannot": problem[1] if problem else None,
+            "download": not fastball.whole(settings, want, quick=True), "needed": needed, "unfinished": unfinished,
+            "split": [_plain(setup), _plain(game)] if split else None,
+            "can_keep": can_keep,
+            "hidden": not unfinished and (config.code_problem(settings) is not None or can_keep and _kept(settings))}
+
+
+def _kept(settings: Settings) -> bool:
+    try:
+        return bool(json.loads((Path(settings.state) / KEPT).read_text(encoding="utf-8"))["fastball"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def keep(settings: Settings, index: dict | None, newer: dict | None) -> bool:
+    """The player keeps the newer Fastball: HOME offers to go back no more ("hidden" of back_offer()), also at later
+    versions, until a mod that is on needs the older one or the player goes back. Whether that was possible; OSError when
+    it cannot be written."""
+    found = back_offer(settings, index, newer)
+    if found is None or not found["can_keep"]:
+        return False
+    config.write_json_atomic(Path(settings.state) / KEPT, {"fastball": found["have"]})
+    return True
+
+
+def _stopped(settings: Settings, release: str, plan, back: str | None = None, changed: bool = True) -> str:
     """The line after STOP UPDATING. PLAY refuses a Fastball the mods were not made for, and an update of the mods alone
-    is not this button's, so it says what is left to do then."""
+    is not this button's, so it says what is left to do then. `back`: it was going back to that Fastball, and `changed`
+    something already."""
     try:
         info = _info(settings)
     except releases.ReleaseError:
         info = None
     behind = (info is not None and info["tag"] == release and "fastball" in plan
               and _game_release(settings) == info["fastball"] and _mods_left(settings, release))
-    return STOPPED + (MODS_BEHIND if behind else "")
+    said = STOPPED if back is None else BACK_STOPPED.format(
+        _plain(back), "the steps that were finished are kept" if changed else "nothing was changed")
+    return said + (MODS_BEHIND if behind else "")
 
 
 def forget(settings: Settings) -> str | None:
@@ -346,7 +463,7 @@ def forget(settings: Settings) -> str | None:
         doc = _journal(settings)
     except OSError:
         doc = None   # the player asked for it: it goes unread
-    line = _stopped(settings, doc["release"], doc["steps"]) if doc else STOPPED
+    line = _stopped(settings, doc["release"], doc["steps"], doc["back"]) if doc else STOPPED
     return line if drop(settings) else None
 
 
@@ -375,9 +492,13 @@ def at_start(settings: Settings, updated: str | None) -> tuple[str | None, str |
     if doc["step"] == "manager" and updated:
         return "error", f"{TITLES['manager']} stopped: {updated}"
     newer = _goal(info, None, doc)
-    if not steps(settings, _known(info, None, newer), newer, quick=True):
+    index = _known(info, None, newer)
+    back = _goes_back(doc, index)
+    if not steps(settings, index, newer, quick=True, back=back):
         _drop_quietly(settings)
         return None, None
+    if back:
+        return "idle", f"{GOING_BACK.format(_plain(doc['back']))} is not finished; FINISH GOING BACK does the rest."
     return "idle", f"The update to release {doc['release']} is not finished; GO ON UPDATING does the rest."
 
 
@@ -385,13 +506,16 @@ def at_start(settings: Settings, updated: str | None) -> tuple[str | None, str |
 class Run:
     """One UPDATE EVERYTHING, for server.App._run_session: calling it does every step and returns the status line, or
     raises UpdateFailed. `take_out(index, settings, log)` takes the old mods' files out of the game before they are
-    replaced; `restart()` ends this manager once updater.py waits for it; `plain` are take_out's errors whose text is
-    for the player."""
+    replaced; `restart()` ends this manager once updater.py waits for it; `plain` are take_out's and keep_saves' errors
+    whose text is for the player; `keep_saves(step)` backs up the saves before Fastball or the build changes. `back`: the
+    player asked to go back to the older Fastball the mods need; an unfinished job of that goes on without it. Such a job
+    that ends before it changed anything leaves no journal: there is nothing to finish."""
 
     def __init__(self, settings: Settings, session, newer: dict | None, take_out: Callable, restart: Callable,
-                 plain: tuple = (), clock=time.monotonic):
+                 plain: tuple = (), clock=time.monotonic, back: bool = False,
+                 keep_saves: Callable[[str], None] | None = None):
         self.settings, self.session = settings, session
-        self._take_out, self._restart = take_out, restart
+        self._take_out, self._restart, self._keep_saves = take_out, restart, keep_saves
         self._plain, self._log = (*_PLAIN, *plain, _Refused), session.add
         self._lock = threading.Lock()   # the journal and the flags
         self.stopping = self.restarting = False
@@ -410,7 +534,10 @@ class Run:
         self._release = self._newer["release"] if self._newer else self._info["tag"]
         same = doc if doc and doc["release"] == self._release else {}
         self.warnings = list(same.get("warnings", ()))
-        left = steps(settings, _known(self._info, None, self._newer), self._newer, quick=True)   # _work looks again
+        known = _known(self._info, None, self._newer)
+        self.back = known["fastball"] if back or _goes_back(doc, known) else None
+        self._changed = doc is not None   # something of this job is done already, or may be
+        left = steps(settings, known, self._newer, quick=True, back=bool(self.back))   # _work looks again
         self.plan = self._planned(same.get("steps", ()), left)
         self._step = "manager" if self._newer else (left or self.plan or ["mods"])[0 if left else -1]
         self._progress = Progress(len(self.plan) or 1, clock)
@@ -422,8 +549,15 @@ class Run:
 
     def state(self) -> dict:
         """For /api/state while it runs, in place of offer()."""
-        return {"steps": list(self.plan), "cannot": None, "resume": False, "running": True,
-                "stopping": self.stopping, "restarting": self.restarting}
+        return dict({"steps": list(self.plan), "cannot": None, "resume": False, "running": True,
+                     "stopping": self.stopping, "restarting": self.restarting},
+                    **({"back": _plain(self.back)} if self.back else {}))
+
+    def _title(self, step: str) -> str:
+        return GOING_BACK.format(_plain(self.back)) if self.back and step == "fastball" else TITLES[step]
+
+    def _left(self, index: dict) -> list[str]:
+        return steps(self.settings, index, self._newer, back=bool(self.back))
 
     def stop(self) -> None:
         """STOP UPDATING: ends a download or Fastball's installer; a swap of files or a build that is under way is
@@ -452,13 +586,14 @@ class Run:
             self._check()
             self._step = step
             try:
-                config.write_json_atomic(journal_path(self.settings), {
-                    "release": self._release, "step": step, "steps": self.plan, "warnings": self.warnings})
+                config.write_json_atomic(journal_path(self.settings), dict({
+                    "release": self._release, "step": step, "steps": self.plan, "warnings": self.warnings},
+                    **({"back": self.back} if self.back else {})))
             except OSError as err:
                 raise _Refused(f"{journal_path(self.settings)} cannot be written ({err}); free some disk space, then "
                                "try again.") from None
         number = self.plan.index(step) + 1 if step in self.plan else 1
-        self._progress.step(number, TITLES[step], len(self.plan) or 1)
+        self._progress.step(number, self._title(step), len(self.plan) or 1)
 
     # -- the work -----------------------------------------------------------------------------------------------------
     def __call__(self, _settings: Settings | None = None) -> str:
@@ -466,36 +601,43 @@ class Run:
             return self._work()
         except (_Stop, fastball.Stopped):
             _drop_quietly(self.settings, self._log)   # again: stop() may have found it held by another program
-            return _stopped(self.settings, self._release, self.plan)
+            return _stopped(self.settings, self._release, self.plan, self.back, self._changed)
         except Exception as err:   # every failure ends the job with its step's name; the journal stays
             text = str(err).strip() or type(err).__name__
             if not isinstance(err, self._plain):
                 text = f"{type(err).__name__}: {text}"
-            raise UpdateFailed(f"{TITLES[self._step]} stopped: {text}") from err
+            if self.back and not self._changed:
+                _drop_quietly(self.settings, self._log)
+            raise UpdateFailed(f"{self._title(self._step)} stopped: {text}") from err
 
     def _work(self) -> str:
         known = _known(self._info, None, self._newer)
-        if not self._newer and not steps(self.settings, known, None):
+        if not self._newer and not self._left(known):
             return self._finish(known)   # the manager was all there was to do: that needs no network
         self.session.progress = self._progress
         self._enter(self._step)   # also ends the one time a new manager goes on by itself
         self._tell("Getting the release's list of mods")
         index = self._index()
-        left = steps(self.settings, index, self._newer)
+        if self.back and self.back != index["fastball"]:   # the player agreed to another version than this
+            raise _Refused(f"Release {self._release} needs Fastball {index['fastball']} now; try again.")
+        left = self._left(index)
         self.plan = self._planned(self.plan, left)
         problem = _problem(self.settings, index, left)
         if problem:
             self._step = problem[0]
             raise _Refused(problem[1])
         for step in STEPS:
-            if step not in steps(self.settings, index, self._newer):
+            if step not in self._left(index):
                 continue
             self._enter(step)
-            self.session.set(STATUS[step], f"{TITLES[step]} ...")
+            self.session.set(STATUS[step], f"{self._title(step)} ...")
             if step != "manager":
                 why = fastball.running(self.settings)
                 if why:
                     raise _Refused(why)
+            if step in ("fastball", "build") and self._keep_saves is not None:
+                self._tell("Backing up your saves")
+                self._keep_saves(step)
             getattr(self, "_" + step)(index)
             if step == "manager":
                 return CLOSING
@@ -504,6 +646,11 @@ class Run:
     def _finish(self, index: dict) -> str:
         """Everything is done but the equipment, which Fastball's setup may have locked again; PLAY tries that too."""
         locked = extras.unlock_again(self.settings, self._log)
+        if self.back:   # the player wants the older one after all
+            try:
+                config.remove_file(Path(self.settings.state) / KEPT)
+            except OSError as err:
+                self._log(f"Could not delete {KEPT} ({err}).")
         with self._lock:
             _drop_quietly(self.settings, self._log)
         return f"{self._done(index)} {locked}".rstrip()
@@ -518,7 +665,10 @@ class Run:
     def _done(self, index: dict) -> str:
         """What is true now, and no more: a player without Fastball's setup, or with a newer one, has no step for it."""
         want, tags = index["fastball"], _records(self.settings).values()
-        if _game_release(self.settings) == want and fastball.whole(self.settings, want):
+        if self.back:
+            text = f"Fastball {_plain(want)} is back in place, and the game is built with it" + (
+                " and your mods." if "build" in self.plan else ".")
+        elif _game_release(self.settings) == want and fastball.whole(self.settings, want):
             text = f"Everything is up to date: release {self._release} with Fastball {want.split('+')[0]}."
         elif tags and all(tag == self._release for tag in tags):
             text = f"The manager and your mods are from release {self._release} now."
@@ -542,16 +692,24 @@ class Run:
 
     def _fastball(self, index: dict) -> None:
         settings, want = self.settings, index["fastball"]
+        if self.back:
+            extras.check_ahead(settings)   # what make_way() and keep_originals() would refuse once the setup is changed
         if not fastball.whole(settings, want):
             entry = _entry(index)
             if entry is None:
                 toolkit.check_versions(settings, index)   # says how to update Fastball by hand
                 raise _Refused("This release does not say which Fastball setup it needs; try again later.")
             new = fastball.get(settings, entry, self._log, self._bytes)
+            if self.back or not _clearly_older(settings, want):
+                self._look(new)
             self._tell(f"Putting Fastball {entry['version']} in place")
-            fastball.swap(settings, new, self._log)
+            self._changed = True
+            fastball.swap(settings, new, self._log, back=bool(self.back))
+        elif self.back:
+            self._look(Path(settings.setup))
         self._check()
-        self.session.set("building", f"{TITLES['fastball']} ...")
+        self._changed = True
+        self.session.set("building", f"{self._title('fastball')} ...")
         # the setup runs its equipment tool again for a new Fastball: a mod still in a file of that tool would make the
         # next PLAY refuse it as changed by something else
         extras.make_way(settings, self._log, self._progress)
@@ -562,13 +720,20 @@ class Run:
         # the setup and the game; the mods' runtime is the old one until the next step
         toolkit.check_versions(settings, {"fastball": want})
 
+    def _look(self, folder: Path) -> None:
+        """Whether the Fastball in `folder` can use the game's files, before anything is changed for it."""
+        self._tell("Checking your game's files")
+        fastball.check_game(self.settings, folder, self._log)
+
     def _mods(self, index: dict) -> None:
+        self._changed = True
         self._tell("Taking the old mods' files out of the game")
         self._take_out(index, self.settings, self._log)
         self._check()
         releases.install([], index, self.settings, self._log, self._bytes)
 
     def _build(self, _index: dict) -> None:
+        self._changed = True
         _code_needed(self.settings)   # raises when the mods cannot be read, and names the one
         def log(line: str) -> None:   # never raises: the compiler would be left running
             self._log(line)

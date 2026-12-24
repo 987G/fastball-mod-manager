@@ -29,6 +29,7 @@ UNIFORM_LIST = "FRONTEND/UNIFORMS/MLBUNIS.JSON"
 WORKER = Path(__file__).with_name("picworker.py")
 MAX_PICTURE = 16 * 1024 * 1024
 WORKER_TIMEOUT = 120
+VERSION = "2"                    # bump when picworker.py makes other pictures of the same texture
 
 
 class PictureError(ValueError):
@@ -168,7 +169,7 @@ def export(settings, rel: str, name: str, run=None) -> Path:
         raise PictureError("This picture is in a format the manager can't show.")
     source = _original(settings, rel)
     st = source.stat()
-    digest = hashlib.sha256(f"{source}|{st.st_size}|{st.st_mtime_ns}|{name.lower()}".encode()).hexdigest()[:32]
+    digest = hashlib.sha256(f"{source}|{st.st_size}|{st.st_mtime_ns}|{name.lower()}|{VERSION}".encode()).hexdigest()[:32]
     out = _cache(settings) / f"{digest}.png"
     if out.is_file():
         return out

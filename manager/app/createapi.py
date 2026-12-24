@@ -115,6 +115,11 @@ def _save_upload(handler) -> dict:
     return {"upload": upload}
 
 
+def _layer(body) -> int | None:
+    """The layer of a lighting texture a request names, or None."""
+    return None if body.get("layer") is None else _int(body["layer"], "layer")
+
+
 def _take_upload(app, upload) -> Path:
     if not isinstance(upload, str) or not UPLOAD_ID.match(upload):
         raise CreateError("That upload is not one the manager knows.")
@@ -272,7 +277,13 @@ def _post(handler, path, body):
     if path == "tex/thumbs":
         return _pictures(app).thumbs(s, body.get("path"))
     if path == "tex/picture":
-        return _pictures(app).one(s, body.get("path"), body.get("kind"), _int(body.get("index"), "texture number"))
+        kind, view = body.get("kind"), None
+        light = textures.LIGHT_KIND.match(kind) if isinstance(kind, str) else None
+        if light and light[1] == "mine":
+            rel = gamefiles.spelling(s, body.get("path"))
+            t = _peek(app, textures.kind_of_pack(rel))
+            view = textures.mine(t.textures, rel, str(body.get("name")), int(light[2])) if t else None
+        return _pictures(app).one(s, body.get("path"), kind, _int(body.get("index"), "texture number"), view)
     if path == "tex/export":
         indices = body.get("indices")
         if indices is not None and not (isinstance(indices, list) and all(type(i) is int for i in indices)):
@@ -316,15 +327,16 @@ def _post(handler, path, body):
         src = _take_upload(app, body.get("upload"))
         kind = textures.kind_of_pack(rel)
         # every check that needs no mod first, so a refusal makes no "My ..." mod
-        textures.check_replace(s, rel, body.get("name"), src)
-        out = _write_into(app, kind, lambda t: textures.replace(s, t.textures, rel, body.get("name"), src))
+        which = _layer(body)
+        textures.check_replace(s, rel, body.get("name"), src, which)
+        out = _write_into(app, kind, lambda t: textures.replace(s, t.textures, rel, body.get("name"), src, which))
         src.unlink(missing_ok=True)
         return out
     if path == "tex/put-back":
         _not_busy(app, "change a mod")
         rel = gamefiles.spelling(s, body.get("path"))
         t = _peek(app, textures.kind_of_pack(rel))
-        removed = bool(t) and textures.put_back(t.textures, rel, body.get("name"))
+        removed = bool(t) and textures.put_back(t.textures, rel, body.get("name"), _layer(body))
         if t:
             app.refresh_in_background()
         return {"removed": removed, "mod": t.name if t else None}

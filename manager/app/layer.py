@@ -13,6 +13,9 @@ state/cache/tex/<sha256 of the input hash and the base pack's hash>.TEX (the inp
 pack and the builder's code); the game gets a copy, checked after it lands. Play checks every picture first (check_textures: the pack has a texture of that name in a format the
 manager can write, the picture's size can be read), all before any game file changes.
 
+A stadium's lighting textures (FLUX_LIGHTMAPS.TEX) take EXR pictures the same way: <name>.exr, or one per layer,
+<name>__layer1.exr and <name>__layer2.exr, each a picture of its own (replace.light_problem has the rules).
+
 Roster files: each rosters/*.json of a mod (roster_parts, file-name order) is a part of all six roster
 databases (rosters.ROSTER_FILES). The six are built together (build_rosters): each one's whole files
 and byte merge first, then every roster file of every mod, in library order, carried out once on
@@ -66,7 +69,7 @@ from .audio import bnk, wav
 from .layouts import fontfile, fontsheet
 from .layouts import recipe as layout_recipe
 from .mods import Mod
-from .tex import png, replace, tx12
+from .tex import exr, png, replace, tx12
 
 BLOCK = 4096
 STACKABLE = {"FRONTEND/STATS/ROSTERS.BIN", "FRONTEND/STATS/ROSTERS_LIVE.BIN",
@@ -106,13 +109,21 @@ def whole_files(mod: Mod) -> list[tuple[str, Part]]:
 
 
 def texture_name(file_name: str) -> str:
-    """The texture a picture replaces: its file name without ".png", cut at the first "__", lower-case."""
+    """The texture a picture replaces: its file name without ".png" (or ".exr"), cut at the first "__", lower-case."""
     return file_name[:-len(".png")].split("__", 1)[0].lower()
 
 
+def texture_slot(file_name: str) -> str:
+    """The place a picture goes in: texture_name(), with "__layer<k>" for an EXR of one layer (replace.slot)."""
+    name = file_name[:-len(".png")].lower()
+    if file_name.lower().endswith(".exr") and replace.slot(name)[1]:
+        return f"{texture_name(file_name)}__layer{replace.slot(name)[1]}"
+    return texture_name(file_name)
+
+
 def texture_parts(mod: Mod) -> list[tuple[str, Part]]:
-    """One part per PNG under the mod's textures folder, for the pack folder it is in (the path up to
-    and including the *.TEX folder, upper-case). LayerError for a PNG in no *.TEX folder."""
+    """One part per PNG or EXR under the mod's textures folder, for the pack folder it is in (the path up to
+    and including the *.TEX folder, upper-case). LayerError for one in no *.TEX folder."""
     if mod.textures is None:
         return []
     root = Path(mod.textures)
@@ -120,7 +131,7 @@ def texture_parts(mod: Mod) -> list[tuple[str, Part]]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         for name in sorted(filenames):
-            if not name.lower().endswith(".png"):
+            if not name.lower().endswith((".png", ".exr")):
                 continue
             path = Path(dirpath) / name
             folders = path.relative_to(root).parts[:-1]
@@ -129,7 +140,7 @@ def texture_parts(mod: Mod) -> list[tuple[str, Part]]:
                 raise LayerError(f"{mod.name} has a picture {path.relative_to(root).as_posix()} that is "
                                  "not inside a texture pack folder.")
             pack = "/".join(folders[:ends[-1] + 1]).upper()
-            out.append((pack, Part(mod.id, "texture", path, texture_name(name),
+            out.append((pack, Part(mod.id, "texture", path, texture_slot(name),
                                    keep_normal=getattr(mod, "keep_normals", False))))
     return out
 
@@ -524,7 +535,7 @@ TEX_TIMEOUT = 3600         # seconds the worker may take for one pack in all
 TEX_LEFTOVER_AGE = 3600    # seconds after which a cut-short build's files in the cache are swept
 TEX_SOURCES = tuple(Path(__file__).parent / name for name in
                     ("texworker.py", "tex/replace.py", "tex/pixels.py", "tex/tx12.py", "tex/png.py",
-                     "tex/xxh64.py", "tex/sdf.py"))
+                     "tex/xxh64.py", "tex/sdf.py", "tex/bc6h.py", "tex/exr.py"))
 TEX_CACHE_KEEP = 20        # built packs kept in state/cache/tex
 ROSTER_SOURCES = tuple(Path(__file__).parent / name for name in ("rosters.py", "le90.py"))
 TEXWORKER = Path(__file__).with_name("texworker.py")
@@ -617,18 +628,33 @@ def _lower_first(text: str) -> str:
     return text[:1].lower() + text[1:]
 
 
+def _is_exr(part: Part) -> bool:
+    return Path(part.source).suffix.lower() == ".exr"
+
+
+def _exr_item(slot: str, part: Part) -> dict:
+    """The worker's job for one EXR: the texture, the picture, the layer it is for (None: the only one)."""
+    name, which = replace.slot(slot)
+    return {"name": name, "exr": str(part.source), "layer": which}
+
+
+def _picture_size(part: Part) -> tuple[int, int]:
+    return (exr if _is_exr(part) else png).read_size(part.source)
+
+
 def check_textures(settings, target: Target, names: dict[str, str], base: Path) -> None:
     """LayerError (one sentence naming the mod) for the first picture that cannot go into `base`:
     a PNG whose size can't be read or is too big, a texture name the pack does not have, or one in
-    a format (ASTC, unknown) or shape (layered) the manager can't write. Reads only the PNG headers
-    and the pack's table."""
+    a format (ASTC, unknown) or shape (layered) the manager can't write; for a lighting texture an EXR
+    that isn't its size or names no layer it has. Reads only the pictures' headers and the pack's table."""
     parts = _textures(target)
     if not parts:
         return
+    sizes = {}
     for p in parts:
         try:
-            png.read_size(p.source)
-        except png.PngError as err:
+            sizes[p.source] = _picture_size(p)
+        except (png.PngError, exr.ExrError) as err:
             raise LayerError(f"{names.get(p.mod_id, p.mod_id)} has a picture {target.rel}/"
                              f"{Path(p.source).name} the manager can't use: {_lower_first(str(err))}") from None
     try:
@@ -641,10 +667,16 @@ def check_textures(settings, target: Target, names: dict[str, str], base: Path) 
         by_name.setdefault(entry.name.lower(), []).append(entry)
     for p in parts:
         who = names.get(p.mod_id, p.mod_id)
-        entries = by_name.get(p.detail)
+        name, layer = replace.slot(p.detail)
+        entries = by_name.get(name)
         if not entries:
-            raise LayerError(f"{who} replaces {p.detail}, which {target.rel} does not have.")
+            raise LayerError(f"{who} replaces {name}, which {target.rel} does not have.")
         for entry in entries:
+            why = replace.light_problem(entry, _is_exr(p), layer, sizes[p.source])
+            if why:
+                raise LayerError(f"{who} replaces {name} in {target.rel}, which {why}.")
+            if _is_exr(p):
+                continue
             if not tx12.writable(entry.fmt):
                 raise LayerError(f"{who} replaces {p.detail} in {target.rel}, which uses a texture "
                                  "format the manager can't change yet.")
@@ -679,10 +711,10 @@ def texture_changes(settings, target: Target, mod_id: str) -> list[dict]:
         by_name.setdefault(entry.name.lower(), entry)
     out = []
     for name in sorted(mine):
-        entry = by_name.get(name)
+        entry = by_name.get(replace.slot(name)[0])
         try:
-            w, h = png.read_size(mine[name].source)
-        except png.PngError:
+            w, h = _picture_size(mine[name])
+        except (png.PngError, exr.ExrError):
             note = "can't be read"
         else:
             note = ("the pack can't be read" if table is None else
@@ -842,7 +874,8 @@ def _build_textures(settings, target: Target, base: bytes | Path, log) -> Path:
                 else f"Drawing the imported fonts into {target.rel} ...")
         normals = _normals(target)
         work = {"pack": str(base), "out": str(building),
-                "replace": [{"name": n, "png": str(p.source), **({"normal": normals[n]} if n in normals else {})}
+                "replace": [_exr_item(n, p) if _is_exr(p) else
+                            {"name": n, "png": str(p.source), **({"normal": normals[n]} if n in normals else {})}
                             for n, p in picks.items()]}
         if fonts is not None:
             work["fonts"] = fonts
@@ -1660,6 +1693,17 @@ def _to_restore(entry: dict, now: str | None) -> bool:
     if entry["original"] == ABSENT:
         return now is not None
     return now != entry["original"]
+
+
+def check_recorded(settings) -> None:
+    """LayerError when sync() would refuse because of a file it wrote before: something else changed it since, or the
+    backup it needs is damaged. It only reads."""
+    for entry in _read_layer(settings).values():
+        now = _game_hash(settings, entry)
+        if now is not None and now not in _ours(entry):
+            raise LayerError(_foreign_text(entry["path"]))
+        if entry["original"] != ABSENT and _to_restore(entry, now):
+            _check_backup(settings, entry)
 
 
 def _put_back(entry: dict, backup: Path, game: Path) -> None:

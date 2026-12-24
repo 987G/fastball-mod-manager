@@ -19,6 +19,7 @@ import stat
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -65,6 +66,10 @@ Log = Callable[[str], None]
 class ReleaseError(Exception):
     """A download, check or swap that did not happen; the message names the file and what to do.
     Nothing was changed (or everything was put back) when it is raised."""
+
+
+class FileGone(ReleaseError):
+    """The server answered that it does not have the file (any more)."""
 
 
 # --- where the release is ------------------------------------------------------------------
@@ -383,6 +388,11 @@ def _fetch(src: str, name: str, dest: Path, sha256: str, size: int, log: Log,
                 out.write(block)
                 if progress:
                     progress(min(got, size), size)
+    except urllib.error.HTTPError as err:
+        err.close()
+        kind, why = (FileGone, "the file is not there any more") if err.code in (404, 410) else (
+            ReleaseError, "check your internet connection and free disk space, then try again")
+        raise kind(f"Downloading {name} from {where} failed ({err}); {why}.") from None
     except (OSError, http.client.HTTPException) as err:
         raise ReleaseError(f"Downloading {name} from {where} failed ({err}); check your internet "
                            "connection and free disk space, then try again.") from None

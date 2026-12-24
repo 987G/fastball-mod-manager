@@ -8,12 +8,17 @@ The rules (MTSM's docs, as the plan's format facts give them):
   alpha     a PNG whose alpha is 255 everywhere keeps the original's alpha (a jersey's or a sign's mask), resized to a
             larger texture's size, its mips made from it like the colour's; a PNG with any alpha under 255 brings
             its own
-  format    the original's; a format tx12.write can't write (ASTC, 0x14, 0x15, unknown) is refused with tx12's
+  format    the original's; a format a PNG can't go in (ASTC, 0x14, 0x15, unknown) is refused with tx12's
             sentence (the caller adds the mod's, pack's and texture's names), a layered texture with tx12's own
   preview   made again from the new picture at the original preview's size when the original had one
   average   the new picture's average colour (tx12.write puts it in where the pack keeps averages)
 Each mip is encoded (pixels.encode) and laid out block-linear (pixels.swizzle) as tx12.write takes it; tx12.write
 chunks it the game's way (mips 0 and 1 on their own from 64 KiB, chunks over 2 MiB in 512 KiB LZ4 blocks).
+
+Lighting textures (tx12.LIGHT, the stadiums' FLUX_LIGHTMAPS.TEX) take an EXR, not a PNG, which would cut their light
+off at white: the texture's own size, one file per layer (<name>.exr, or <name>__layer1.exr and <name>__layer2.exr
+where it has two). lit_entry() puts one in; the blocks it leaves as they were, and the other layer, keep the game's
+bytes. light_problem() and slot() need the standard library only.
 
 The old logo's shine (MTSM [D]): a jersey's normal map carries the old logo's bumps and gloss, so a colour picture
 with the logo painted out still shows its ghost. In a pack named UNIFORM.TEX, a picture for "<stem>-color" whose
@@ -36,6 +41,8 @@ RGBA8 341 MiB) and the encoder's temporaries. Measured with the alpha kept (4096
 top of the PNG and the pack): BC1 about 0.5 GiB, BC7 about 0.6 GiB, RGBA8 about 1.1 GiB. tx12.write then holds the
 pack and the new data once more.
 """
+import re
+
 from . import tx12
 
 MAX_SIDE = 8192                # the largest side a larger texture may have
@@ -44,6 +51,32 @@ LOGO_DIFF = 24                 # a colour texel further than this (any of r, g, 
 FLAT_NORMAL = (128, 128, 255)  # a normal map's "no bump"
 NORMAL_PACK = "UNIFORM.TEX"    # the packs whose jersey normals lose an old logo's shine
 NORMAL_NOTE = "old logo taken out of the shine"
+
+LAYER = re.compile(r"__layer([1-9][0-9]?)$")
+
+
+def slot(name):
+    """(texture name, layer or None) of a picture's place: "atlas_0_a__layer2" -> ("atlas_0_a", 2)."""
+    m = LAYER.search(name)
+    return (name[:m.start()], int(m.group(1))) if m else (name, None)
+
+
+def light_problem(entry, exr, layer=None, size=None):
+    """Why this picture (exr: an EXR, else a PNG) can't go in `entry` when that has to do with light, as the rest of a
+    sentence after the texture's name, or None. size: the EXR's (width, height)."""
+    if not exr:
+        return ("is a lighting texture and takes an EXR picture, not a PNG" if entry.fmt == tx12.LIGHT else None)
+    if entry.fmt != tx12.LIGHT:
+        return "takes a PNG, not an EXR picture"
+    if not tx12.takes_light(entry):
+        return "is a lighting texture of a kind the manager can't change"
+    layers = max(1, entry.layers)
+    if layers > 1 and layer is None or (layer or 1) > layers:
+        return ("has one layer, so its picture is named without a layer" if layers == 1 else
+                f"has {layers} layers, so its picture's name must end in __layer1 to __layer{layers}")
+    if size is not None and tuple(size) != (entry.width, entry.height):
+        return f"needs a picture of exactly {entry.width}x{entry.height}, and this one is {size[0]}x{size[1]}"
+    return None
 
 
 def _scale(entry, png_w, png_h):
@@ -229,3 +262,20 @@ def _old_alpha(pack, entry, w, h):
     if (w, h) != (entry.width, entry.height):
         old = pixels.resize(old, w, h)
     return old[..., 3].copy()
+
+
+def lit_entry(pack, entry, picture, layer=None, before=None, say=None):
+    """(the tx12.NewEntry with `picture` (an (h, w, 3) uint16 array of half float bits, exr.read's) as the light of
+    one layer (1 is the first) of `entry`, how many of its 4x4 blocks changed). before: the NewEntry another layer's
+    picture already made. say(done, total): bc6h.encode_over's."""
+    from . import bc6h
+
+    why = light_problem(entry, True, layer, (picture.shape[1], picture.shape[0]))
+    if why:
+        raise tx12.TexError(f"{entry.name} {why}.")
+    data = pack.unpacked(entry) if before is None else before.levels[0][2]
+    w, h, size = entry.width, entry.height, entry.levels[0].size
+    at = ((layer or 1) - 1) * size
+    new, changed = bc6h.encode_over(w, h, data[at:at + size], picture, say=say)
+    return (tx12.NewEntry(entry.fmt, [(w, h, data[:at] + new + data[at + size:])], None,
+                          entry.average or (0.0, 0.0, 0.0, 0.0), max(1, entry.layers)), changed)

@@ -2184,6 +2184,22 @@ class ExtrasApiTests(test_extras.ExtrasFixture):
         finally:
             conn.close()
 
+    def test_the_saves_are_backed_up_first_or_the_player_is_asked(self):
+        from app import savebackups
+        (self.settings.game / "profile").mkdir(exist_ok=True)
+        (self.settings.game / "profile" / "account.uid").write_text("x")
+        with mock.patch.object(savebackups, "make", side_effect=savebackups.BackupError("the drive is full.")), \
+                mock.patch("app.extras.change", return_value=[]) as change:
+            self.assertEqual(self.ask("packs", False)[0], 202)
+            self.wait()
+            change.assert_not_called()
+            shown, session = self.shown()
+            self.assertEqual(shown["failed"], "Your saves could not be backed up: the drive is full. Nothing was changed; press "
+                             "CHANGE to try again or to go on without a backup.")
+            self.request("/api/extras", {"equipment": "packs", "diamond_dynasty": False, "without_backup": True})
+            self.wait()
+            change.assert_called_once()
+
     def ask(self, equipment, dd):
         return self.request("/api/extras", {"equipment": equipment, "diamond_dynasty": dd})
 

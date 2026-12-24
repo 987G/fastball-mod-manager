@@ -276,6 +276,34 @@ class PixelsTest(unittest.TestCase):
         with self.assertRaises(tx12.TexError):
             pixels.mips(flat, 0)
 
+    def test_colour_under_alpha_0_survives_smaller_copies(self):
+        # normal maps keep data in red, green and blue where alpha is 0: every way a texture's picture is made smaller
+        # (or larger) averages the channels on their own, never weighted by alpha
+        img = synthetic(64, 48, seed=11)
+        clear, half = img.copy(), img.copy()
+        clear[..., 3] = 0
+        half[:, ::2, 3] = 0
+        opaque = img.copy()
+        opaque[..., 3] = 255
+        ways = {"mips": lambda p: pixels.mips(p, 7), "halved": lambda p: [pixels.resize(p, 32, 24)],
+                "shrunk": lambda p: [pixels.resize(p, 37, 11)], "grown": lambda p: [pixels.resize(p, 90, 100)],
+                "preview": lambda p: [pixels.stand_in(p)]}
+        for name, way in ways.items():
+            want = way(opaque)
+            for pic in (clear, half):
+                for got, w in zip(way(pic), want, strict=True):
+                    with self.subTest(way=name, size=got.shape[:2]):
+                        np.testing.assert_array_equal(got[..., :3], w[..., :3])
+        # and through the encoders that have an alpha of their own: the colour is as good with alpha 0 as with 255
+        for fmt in (0x02, 0x07, 0x16):
+            off = []
+            for pic in (opaque, clear):
+                back = pixels.decode(fmt, 64, 48, pixels.encode(fmt, pic), linear=True)
+                self.assertTrue((back[..., 3] == pic[0, 0, 3]).all())
+                off.append(np.abs(back[..., :3].astype(int) - img[..., :3]).mean())
+            with self.subTest(fmt=hex(fmt)):
+                self.assertLessEqual(off[1], off[0] + 0.1)
+
     def test_resize_and_average(self):
         img = np.arange(4 * 4 * 4, dtype=np.uint8).reshape(4, 4, 4)
         half = pixels.resize(img, 2, 2)

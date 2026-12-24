@@ -468,8 +468,8 @@
       h("p", { class: "lib-hint" }, p.path + (p.changed_by_mods ? " · a mod changes this pack in your game; these are the originals" : "")),
       h("div", { class: "cr-bar" }, search,
         h("div", { class: "field check" }, surf, h("label", { for: "cr-surface" }, "Show surface maps")),
-        btn("EXPORT ALL SHOWN", "ghost", () => exportPack(shownEntries().map((e) => e.index)), "Saves every texture shown here as a PNG."),
-        btn("EXPORT THE WHOLE PACK", "ghost", () => exportPack(null), "Saves every texture of this pack as a PNG.")),
+        btn("EXPORT ALL SHOWN", "ghost", () => exportPack(shownEntries().map((e) => e.index)), "Saves every texture shown here as a PNG (lighting textures as EXR)."),
+        btn("EXPORT THE WHOLE PACK", "ghost", () => exportPack(null), "Saves every texture of this pack as a PNG (lighting textures as EXR).")),
       h("p", { class: "field-hint cr-pad", id: "cr-tex-progress" }),
       grid);
     fill();
@@ -482,7 +482,7 @@
     h("div", { class: "cr-thumb" + (String(e.index) in tx.failed ? " none" : "") }, img),
     h("span", { class: "cr-tile-name" }, e.name),
     h("span", { class: "cr-tile-sub" }, `${e.width}x${e.height}`, e.in_mod ? h("b", { class: "cr-mine" }, " IN MY MOD") : null,
-      !e.writable ? h("i", {}, " export only") : null));
+      !e.writable && !e.light ? h("i", {}, " export only") : null));
     return el;
   }
 
@@ -503,6 +503,7 @@
     tx.picked = i;
     for (const t of txMain.querySelectorAll(".cr-tile")) t.classList.toggle("on", Number(t.dataset.index) === i);
     const e = tx.pack.entries.find((x) => x.index === i);
+    tx.layer = e && e.light && e.layers_in_mod.length ? e.layers_in_mod[0] : 1;
     tx.view = e && e.in_mod ? "mine" : "original";
     tx.zoom = 0;
     renderSide();
@@ -520,6 +521,10 @@
     // ON A BAT: a bat's colour texture on the BATS tab (batview.js loaded)
     const onBat = tx.kind === "bats" && !!window.BatView && /-color$/i.test(e.name) && (e.drawable || e.in_mod);
     if (tx.view === "bat" && !onBat) tx.view = e.in_mod ? "mine" : "original";
+    // a stadium's lighting texture: an EXR per layer, drawn toned; mineHere: the mod has a picture for the layer shown
+    const layer = e.light ? tx.layer || 1 : null;
+    const mineHere = e.light ? e.layers_in_mod.includes(layer) : e.in_mod;
+    if (tx.view === "mine" && !mineHere) tx.view = "original";
     const stage = h("div", { class: "cr-stage" + (tx.view === "bat" ? " bat" : "") });
     const img = h("img", { class: "cr-big", alt: e.name, draggable: "false" });
     stage.append(img);
@@ -544,22 +549,22 @@
         BatView.render(stage, { name: e.name, src, onNote: (t) => { note.textContent = t ? `${whose} on the game's bat. ${t}` : ""; } });
         return;
       }
-      if (tx.view === "mine") {
+      if (tx.view === "mine" && !e.light) {
         img.src = C + "tex/mine?" + new URLSearchParams({ path: tx.pack.path, name: e.name, t: Date.now() });
         note.textContent = "Your picture, as it goes into the game.";
       } else if (!e.drawable) {
         note.textContent = "The manager can't draw this texture's format; EXPORT PNG saves the game's own copy of it.";
       } else {
-        const kind = tx.pack.uniform && !tx.alpha ? "rgb" : "full";
+        const kind = e.light ? (tx.view === "mine" ? "mine" : "layer") + layer : tx.pack.uniform && !tx.alpha ? "rgb" : "full";
         note.textContent = "Drawing …";
-        const r = await post("tex/picture", { path: tx.pack.path, index: e.index, kind });
+        const r = await post("tex/picture", { path: tx.pack.path, index: e.index, kind, name: e.name });
         if (!r.ok) { note.textContent = r.data.error; return; }
         try { await waitJob(r.data); } catch (err) { note.textContent = err.message; return; }
-        if (tx.picked !== e.index) return;
+        if (tx.picked !== e.index || !img.isConnected) return;
         const failed = (r.data.failed || {})[e.index];
         if (failed) { note.textContent = failed; return; }
-        img.src = C + "tex/picture?" + new URLSearchParams({ path: tx.pack.path, i: e.index, kind });
-        note.textContent = tx.pack.uniform ? (tx.alpha ? "With its mask as see-through." : "Colour only (uniforms keep a mask in the alpha).") : "";
+        img.src = C + "tex/picture?" + new URLSearchParams({ path: tx.pack.path, i: e.index, kind, t: tx.view === "mine" ? Date.now() : 0 });
+        note.textContent = e.light ? "Brightened or dimmed so you can see it; the EXR holds the real light." : tx.pack.uniform ? (tx.alpha ? "With its mask as see-through." : "Colour only (uniforms keep a mask in the alpha).") : "";
       }
     };
     // zoom 0: the whole picture fits; 1, 2, 4, 8: that many screen pixels a texel
@@ -594,8 +599,8 @@
     const views = h("div", { class: "pick-tabs" },
       h("button", { class: "pill small" + (tx.view === "original" ? " active" : ""), type: "button",
         onclick: () => { tx.view = "original"; renderSide(); } }, "ORIGINAL"),
-      h("button", { class: "pill small" + (tx.view === "mine" ? " active" : ""), type: "button", disabled: !e.in_mod,
-        title: e.in_mod ? null : "Your mod has no picture for this texture yet.",
+      h("button", { class: "pill small" + (tx.view === "mine" ? " active" : ""), type: "button", disabled: !mineHere,
+        title: mineHere ? null : `Your mod has no picture for this ${e.layers > 1 && e.light ? "layer" : "texture"} yet.`,
         onclick: () => { tx.view = "mine"; renderSide(); } }, "IN MY MOD"),
       onBat ? h("button", { class: "pill small" + (tx.view === "bat" ? " active" : ""), type: "button",
         title: "Shows the texture on the game's bat in 3D.",
@@ -603,30 +608,37 @@
     const alpha = tx.pack.uniform && tx.view === "original" ? h("div", { class: "field check" },
       h("input", { type: "checkbox", id: "cr-alpha", checked: !!tx.alpha, onchange: (ev) => { tx.alpha = ev.target.checked; renderSide(); } }),
       h("label", { for: "cr-alpha" }, "Show the mask")) : null;
+    const layers = e.light && e.layers > 1 ? h("div", { class: "pick-tabs" }, ...Array.from({ length: e.layers }, (_, k) =>
+      h("button", { class: "pill small" + (layer === k + 1 ? " active" : ""), type: "button",
+        onclick: () => { tx.layer = k + 1; renderSide(); } }, `LAYER ${k + 1}`))) : null;
     put(txSide, 
       h("h3", { class: "card-title cr-title" }, e.name),
       h("p", { class: "panel-note" }, `${e.width}x${e.height} · ${e.format} · ${e.mips} mip${e.mips === 1 ? "" : "s"}`),
-      views, alpha,
+      views, layers, alpha,
       tx.view === "bat" ? null : h("div", { class: "cr-zoom" }, h("span", {}, "ZOOM"), zoom),
       stage, note,
-      e.writable ? null : h("p", { class: "cr-badge warn" }, "The manager can't write this format yet: export only."),
+      e.writable || e.light ? null : h("p", { class: "cr-badge warn" }, "The manager can't write this format yet: export only."),
       h("div", { class: "cr-actions" },
-        btn("EXPORT PNG", "ghost", () => exportPack([e.index]),
-          tx.pack.uniform ? "Saves this texture as a PNG, and its mask as _mask.png." : "Saves this texture as a PNG."),
+        btn(e.light ? "EXPORT EXR" : "EXPORT PNG", "ghost", () => exportPack([e.index]),
+          e.light ? "Saves each layer as an EXR you can edit, and as a PNG that is only for looking." : tx.pack.uniform ? "Saves this texture as a PNG, and its mask as _mask.png." : "Saves this texture as a PNG."),
+        e.light ? btn("REPLACE WITH EXR", "mint", () => replaceTexture(e),
+          "Puts an EXR you pick (or drop on the picture) into your mod in place of the layer shown.") : null,
         e.writable ? btn("REPLACE WITH PNG", "mint", () => replaceTexture(e),
           "Puts a picture you pick (or drop on the picture) into your mod in place of this texture.") : null,
-        e.in_mod ? btn("PUT BACK THE ORIGINAL", "ghost danger", () => putBack(e), "Takes your picture of this texture out of your mod.") : null),
+        mineHere ? btn("PUT BACK THE ORIGINAL", "ghost danger", () => putBack(e), "Takes your picture of this texture out of your mod.") : null),
       e.writable ? h("p", { class: "field-hint" }, `Same size, or exactly 2, 4 or 8 times larger for a sharper texture; any other size is fitted to ${e.width}x${e.height}.`) : null,
+      e.light ? h("p", { class: "field-hint" }, `The EXR must be exactly ${e.width}x${e.height}.`) : null,
       savingLine(tx.pack.saving, reloadPack));
     showView();
   }
 
   async function replaceTexture(e, fileArg) {
-    const file = fileArg || await pickFile("image/png,image/jpeg,image/webp");
+    const layer = e.light ? tx.layer || 1 : null;
+    const file = fileArg || await pickFile(e.light ? ".exr" : "image/png,image/jpeg,image/webp");
     if (!file) return;
     try {
-      const up = await upload(file, true);
-      const r = await post("tex/replace", { path: tx.pack.path, name: e.name, upload: up });
+      const up = await upload(file, !e.light);
+      const r = await post("tex/replace", { path: tx.pack.path, name: e.name, upload: up, layer });
       if (!r.ok) throw new Error(r.data.error);
       wrote(r.data, e.name);
       tx.view = "mine";
@@ -636,7 +648,7 @@
 
   async function putBack(e) {
     if (!await confirmDialog(`Takes your picture of ${e.name} out of your mod; the game's own texture comes back at your next Play.`, "PUT BACK THE ORIGINAL")) return;
-    const r = await post("tex/put-back", { path: tx.pack.path, name: e.name });
+    const r = await post("tex/put-back", { path: tx.pack.path, name: e.name, layer: e.light ? tx.layer || 1 : null });
     if (!r.ok) { toast(r.data.error, true); return; }
     tx.view = "original";
     await reloadPack();

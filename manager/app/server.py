@@ -23,6 +23,7 @@ from . import musicapi   # the MUSIC+ tab: every /api/music/ request
 from . import createapi   # GAME FILES and TEXTURES screens: every /api/create/ request
 from . import samples     # SAMPLE MODS: /api/samples, /api/samples/make
 from . import plainchanges   # SHOW CHANGES in plain words
+from . import savebackups, supportapi   # REPORT A PROBLEM and SAVE BACKUPS: /api/report/, /api/saves
 from .config import Settings
 
 HOST = "127.0.0.1"
@@ -162,6 +163,9 @@ class _Stopped(Exception):
     rest goes to the log."""
 
 
+OTHER_WAY_BACK = "What going back does has changed since you were asked, so nothing was started; press the button again."
+
+
 class SelectionError(Exception):
     """selection.json exists but cannot be read: every mod counts as off, Play is refused."""
 
@@ -169,7 +173,7 @@ class SelectionError(Exception):
 # errors whose first line is already a plain sentence for the player (no class name in front)
 PLAIN_ERRORS = (releases.ReleaseError, applier.GameRunning, applier.StepFailed, _Stopped,
                 SelectionError, launcher.PlayStopped, layer.LayerError, transfer.TransferError,
-                mtsm.MtsmError, codemods.CodeModError, updateall.UpdateFailed, extras.ExtrasError)
+                mtsm.MtsmError, codemods.CodeModError, updateall.UpdateFailed, extras.ExtrasError, savebackups.BackupError)
 
 
 def _error_text(err: Exception) -> str:
@@ -210,6 +214,7 @@ class App:
         self._shared_lock = threading.Lock()   # one fetch of the lists at a time
         self._adding = threading.Lock()        # one shared mod added at a time
         self.net_opener = None                 # tests: stands in for the network (shared.py's opener)
+        self.support = supportapi.Support(self)
         self._clean_uploads()
 
     # selection -------------------------------------------------------------
@@ -380,7 +385,7 @@ class App:
             all_mods = mods.visible(mods.load_all(self.settings), self.settings)
         except (mods.ManifestError, OSError) as err:
             return dict(out, mods=[], selected=[], build=None, profile=None, error=str(err),
-                        update_all=self._update_offer(None))
+                        update_all=self._update_offer(None), go_back=self._back_offer(None))
         try:
             selected = self.selected(all_mods)
         except SelectionError as err:
@@ -430,7 +435,7 @@ class App:
             out["build"] = builder.state(self.settings)
         except builder.BuildFailed as err:
             out["build"] = {"error": str(err)}
-        out["update_all"] = self._update_offer(out["build"])
+        out["update_all"], out["go_back"] = self._update_offer(out["build"]), self._back_offer(out["build"])
         cant_run = set((out["build"] or {}).get("code_cant_run") or ())   # only code mods, none can run here
         for m in out["mods"]:
             m["code_cant_run"] = m["id"] in cant_run
@@ -442,6 +447,7 @@ class App:
         out["play_block"] = (out["play_block"] or launcher.missing_needs(set(selected), all_mods, cant_run)
                              or launcher.layer_block(set(selected), all_mods, self.settings))
         out["profile"] = str(profiles.for_selection(set(selected), all_mods, self.settings))
+        out["saves"] = self.support.state(out["profile"])
         out["game_card"] = gamecard.card(ready[1], ready[0], all_mods, self._installed)
         return out
 
@@ -496,8 +502,9 @@ class App:
         """A 409 answer for `what` while a Play/build is under way, else None."""
         status = self.session.status
         if self.updating:
+            stop = "STOP GOING BACK" if self.updating.back else "STOP UPDATING"
             return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while {self.doing(status)}; wait for it to finish, or "
-                                                  "press STOP UPDATING."}
+                                                  f"press {stop}."}
         if self.changing:
             return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while {self.doing(status)}; wait for it to finish, "
                                                   "or press STOP in SETTINGS > OFFLINE EXTRAS."}
@@ -509,7 +516,7 @@ class App:
     def doing(self, status: str) -> str:
         """The busy session in words: "the game is being built"."""
         if self.updating:
-            return "everything is being updated"
+            return "Fastball is being changed to an older one" if self.updating.back else "everything is being updated"
         return "the offline extras are being changed" if self.changing else BUSY_WORDS.get(status, status)
 
     # release mods: the picker's list, Get mods, Remove ------------------------------
@@ -1502,31 +1509,89 @@ class App:
         found = updateall.offer(self.settings, self._index, self._newer, build, tidy=idle)
         return found and dict(found, running=False, stopping=False, restarting=False)
 
-    def update_all(self) -> tuple[int, dict]:
+    def update_all(self, body=None) -> tuple[int, dict]:
         """Update the manager, Fastball, the mods and the game build, or go on with an update that was not finished.
-        Refused, with nothing begun, when something has to be done first (updateall.offer's "cannot") or closed."""
-        if self.updating:
-            return HTTPStatus.CONFLICT, {"error": "Everything is being updated already."}
-        status = self.session.status
-        if status in launcher.BUSY:
-            return HTTPStatus.CONFLICT, {"error": f"Cannot update everything while {self.doing(status)}; wait for that "
-                                                  "to finish, then try again."}
+        {"without_backup": true}: go on when the saves cannot be backed up. Refused, with nothing begun, when something
+        has to be done first (updateall.offer's "cannot") or closed."""
+        busy = self._updating_busy("update everything")
+        if busy:
+            return busy
         found = updateall.offer(self.settings, self._index, self._newer)
         if found is None:
             return HTTPStatus.CONFLICT, {"error": "There is nothing to update."}
+        return self._update_checked(found, lambda: self._begin_update(without_backup=self._without_backup(body)))
+
+    @staticmethod
+    def _without_backup(body) -> bool:
+        return isinstance(body, dict) and body.get("without_backup") is True
+
+    def _updating_busy(self, what: str) -> tuple[int, dict] | None:
+        if self.updating:
+            return HTTPStatus.CONFLICT, {"error": f"Cannot {what}: {self.doing(self.session.status)} already."}
+        status = self.session.status
+        if status in launcher.BUSY:
+            return HTTPStatus.CONFLICT, {"error": f"Cannot {what} while {self.doing(status)}; wait for that to finish, "
+                                                  "then try again."}
+        return None
+
+    def _update_checked(self, found: dict, begin: Callable) -> tuple[int, dict]:
+        """begin() what `found` offers, unless something has to be done first or closed."""
         why = found["cannot"] or (fastball.running(self.settings) if found["steps"] != ["manager"] else None)
         if why:
             return HTTPStatus.CONFLICT, {"error": why}
-        return self._begin_update()
+        return begin()
 
-    def _begin_update(self, also: Callable[[], str] = str) -> tuple[int, dict]:
-        """`also`: what the start had to say, asked for when the update ends and put after its own last sentence."""
+    # GO BACK TO FASTBALL: the same job, for a Fastball that is newer than any release's mods
+    def _back_offer(self, build: dict | None) -> dict | None:
+        """"go_back" in /api/state: updateall.back_offer's answer; None while a job runs, and until the first check for
+        a newer release of the manager, which may fit that Fastball, has answered or failed."""
+        if self.updating or (self._index is None and self._newer_wait != NEWER_RETRY):
+            return None
+        return updateall.back_offer(self.settings, self._index, self._newer, build)
+
+    def go_back(self, body) -> tuple[int, dict]:
+        """Go back to the Fastball the mods need, asked for by the player: {"version", "steps"} are what the question
+        named. Refused, with nothing begun, when that is not what would be done now, or when a newer release of the
+        manager may do instead: it is looked for again when the last check failed."""
+        what = "go back to an older Fastball"
+        busy = self._updating_busy(what)
+        if busy:
+            return busy
+        if self._index is None:
+            self._newer_at = None   # not 5 minutes after the check that failed
+        self.check_newer()   # at most once an hour
+        if self._index is None:
+            return HTTPStatus.CONFLICT, {"error": "The manager could not reach GitHub, so nothing was changed; check "
+                                                  "your internet connection, then try again."}
+        found = updateall.back_offer(self.settings, self._index, self._newer)
+        if found is None:
+            return HTTPStatus.CONFLICT, {"error": "There is no need to go back to an older Fastball now; HOME shows "
+                                                  "what there is to update."}
+        if not isinstance(body, dict) or any(body.get(key) != found[key] for key in ("version", "steps")):
+            return HTTPStatus.CONFLICT, {"error": OTHER_WAY_BACK}
+        return self._update_checked(found, lambda: self._begin_update(back=True, without_backup=self._without_backup(body)))
+
+    def keep_fastball(self) -> tuple[int, dict]:
+        """KEEP FASTBALL: HOME no longer offers to go back while no mod needs the older one (updateall.keep)."""
+        try:
+            if self.updating or not updateall.keep(self.settings, self._index, self._newer):
+                return HTTPStatus.CONFLICT, {"error": "This Fastball cannot be kept as it is; HOME says what is left "
+                                                      "to do."}
+        except OSError as err:
+            return HTTPStatus.CONFLICT, {"error": f"The choice could not be saved ({err})."}
+        return HTTPStatus.OK, {"status": "kept"}
+
+    def _begin_update(self, also: Callable[[], str] = str, back: bool = False,
+                      without_backup: bool = False) -> tuple[int, dict]:
+        """`back`: to the older Fastball the mods need. `also`: what the start had to say, asked for when the update
+        ends and put after its own last sentence. `without_backup`: the player said to go on without one."""
         if not self.session.claim():
             return HTTPStatus.CONFLICT, {"error": f"Cannot update everything while {self.doing(self.session.status)}; "
                                                   "wait for that to finish, then try again."}
         try:
             run = updateall.Run(self.settings, self.session, self._newer, self._take_out_before_update,
-                                self.finish_quit, plain=(_Stopped,))
+                                self.finish_quit, plain=(_Stopped, savebackups.BackupError), back=back,
+                                keep_saves=self.support.keep("update", without_backup))
         except Exception as err:
             self.session.set("error", str(err).splitlines()[0] if str(err) else type(err).__name__)
             raise
@@ -1540,7 +1605,8 @@ class App:
                 raise updateall.UpdateFailed("\n".join([f"{first} {also()}".rstrip(), *rest])) from err
             finally:
                 self.updating = None
-        return self._run_session("downloading", "Updating everything ...", work)
+        return self._run_session("downloading", "Going back to the older Fastball ..." if run.back else
+                                 "Updating everything ...", work)
 
     def update_all_stop(self) -> tuple[int, dict]:
         """End the running update as soon as that is safe ("stopping"), or forget one that was not finished."""
@@ -1620,9 +1686,11 @@ class App:
             self._extras_seen = now
             job = self.changing = threading.Event()
         bar = self.session.progress = progress.Progress(1)
+        keep_saves = self.support.keep("extras", body.get("without_backup") is True)
 
         def work(settings: Settings) -> str:
             try:
+                keep_saves()
                 return extras.done_text(equipment, dd, extras.change(
                     settings, equipment, dd, self.session.add, bar, self.settings_path, job.is_set))
             except extras.Stopped as err:   # the player asked for it: no error
@@ -1707,9 +1775,9 @@ class App:
             if local is not None:
                 actions.open_folder(Path(local))
                 return {"opened": str(local)}
-        if what in ("help", "report", "guides"):   # the project page, its guides, or a new problem report (nothing
-            page = f"https://github.com/{self._repo()}" + {   # is sent)
-                "help": "#readme", "report": "/issues/new", "guides": "/tree/HEAD/guides#readme"}[what]
+        if what in ("help", "guides"):   # the project page or its guides
+            page = f"https://github.com/{self._repo()}" + {
+                "help": "#readme", "guides": "/tree/HEAD/guides#readme"}[what]
             actions.open_page(page)
             return {"opened": page}
         if what == "manager-log":
@@ -1839,6 +1907,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._rosters(method, url)
             if url.path.startswith(createapi.PREFIX):
                 return createapi.handle(self, method, url)
+            if url.path == supportapi.SAVES or url.path.startswith((supportapi.REPORT, supportapi.SAVES + "/")):
+                return supportapi.handle(self, method, url)
             if url.path.startswith(musicapi.PREFIX):
                 return musicapi.handle(self, method, url)
             body = (self._body(MAX_CODE_BODY if url.path == "/api/code/add" else MAX_BODY)
@@ -1927,9 +1997,13 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and url.path == "/api/update/download":
                 return self._json(*app.update_download())
             if method == "POST" and url.path == "/api/update/all":
-                return self._json(*app.update_all())
+                return self._json(*app.update_all(body))
             if method == "POST" and url.path == "/api/update/all/stop":
                 return self._json(*app.update_all_stop())
+            if method == "POST" and url.path == "/api/update/back":
+                return self._json(*app.go_back(body))
+            if method == "POST" and url.path == "/api/update/back/keep":
+                return self._json(*app.keep_fastball())
             if method == "POST" and url.path == "/api/extras":
                 return self._json(*app.change_extras(body))
             if method == "POST" and url.path == "/api/extras/stop":

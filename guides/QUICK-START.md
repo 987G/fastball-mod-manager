@@ -19,6 +19,10 @@ When a newer release is out, **HOME** says so. Press **UPDATE EVERYTHING**: it u
 mods, and builds the game again. An older manager has **UPDATE THE MANAGER** there instead; the
 [README](../README.md#updating) has the steps for that.
 
+If you updated Fastball in its own window and there are no mods for that version yet, HOME offers **GO BACK TO
+FASTBALL** with the version your mods need. The [README](../README.md#when-fastball-is-newer-than-the-mods) says what it
+does.
+
 ## Try something now
 
 - **MODS → SAMPLE MODS** makes ready-made mods from your own game: aluminum bats, a club in its oldest
