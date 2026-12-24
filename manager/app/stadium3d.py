@@ -14,6 +14,10 @@ A lit sign also names a glow texture ("..._Emissive"): emissive_of finds it, inf
 REPLACE WITH PNG can change both (scenesapi: the glow gets the same picture, so the new sign lights up at night
 instead of the old ad).
 
+A sign's shine texture ("..._roughness") has the old lettering in it too: it shows on a repainted sign when the light
+catches it. shine_of names it, so the page can say which other texture to change. light_of names the part's corner of
+the park's baked light (models/light.py).
+
 What the game will show: mod_pictures finds the pictures switched-on mods (and the Saving-to mod) put in a pack's
 textures folder, the last in library order winning as at Play (layer.texture_parts); info marks those textures
 "mine" and the page draws the mod's picture instead of the game's.
@@ -26,6 +30,7 @@ longest ago go first.
 import os
 import hashlib
 import json
+import math
 import re
 import struct
 import threading
@@ -36,10 +41,11 @@ from pathlib import Path
 
 from . import gamefiles, layer, models3d, packs, textures
 from .layouts import palette
-from .models import iff, modl
+from .models import iff, light, modl
 
 UNREADABLE = "This park is stored in a way the manager can't read yet."
 EMISSIVE = re.compile(r"emissive", re.I)
+SHINE = re.compile(r"_roughness$", re.I)
 NO_GLOW = re.compile(r"^(default|black|blank)", re.I)   # the game's shared maps for "no glow"
 HELPER = re.compile(r"^(phdepthonly|occlusion|phgrassshadow)\b", re.I)
 ROOF = re.compile(r"roof", re.I)
@@ -160,6 +166,32 @@ def emissive_of(model: modl.Model, i: int) -> str | None:
     return None
 
 
+def shine_of(model: modl.Model, i: int) -> str | None:
+    """The part's own shine texture (how matt or glossy each spot is), or None."""
+    return next((t for t in model.mesh_textures(i) if t and SHINE.search(t)), None)
+
+
+def light_of(settings, park, model: modl.Model) -> dict:
+    """{part number: {"pack", "index", "texture", "box": [left, top, right, bottom] in the texture's pixels}}: where
+    the park's baked light for the part is. Empty when the park has none, or none that can be read."""
+    here = f"NSW/STADIUMS/{park}/FLUX_LIGHTMAPS"
+    try:
+        from .tex import tx12
+        pack = gamefiles.spelling(settings, here + ".TEX")
+        found = light.places(model, light.read(gamefiles.original(settings, here + "_BINDINGS.FBN").read_bytes()))
+        atlases = {e.name.lower(): e for e in tx12.read_table(gamefiles.original(settings, pack))}
+    except Exception:          # no baked light, or a file that can't be read: the part just names none
+        return {}
+    out = {}
+    for part, (atlas, x0, y0, x1, y1) in found.items():
+        e = atlases.get(f"atlas_{atlas}_a")
+        if e is not None:
+            box = [math.floor(x0 * e.width), math.floor(y0 * e.height),
+                   math.ceil(x1 * e.width), math.ceil(y1 * e.height)]
+            out[part] = {"pack": pack, "index": e.index, "texture": e.name, "box": box}
+    return out
+
+
 def mod_pictures(mods_in_order, pack_rels) -> dict:
     """{(pack as given, texture name lower): the picture that goes into the game} from these mods' textures folders,
     the last one in library order winning (as Play builds the pack)."""
@@ -240,17 +272,20 @@ def forget() -> None:
 
 
 def info(settings, park, mods_in_order=()) -> dict:
-    """The park's parts (index, name, texture, emissive, roof, skip, why) and where their textures are
+    """The park's parts (index, name, texture, emissive, shine, light, roof, skip, why) and where their textures are
     ({pack, index, writable, own: in the park's own folder, mine: a mod's picture goes in})."""
     park, rel, a, b = _files(settings, park)
     model = _read(a, b)
     parts, names = [], set()
+    lights = light_of(settings, park, model)
     try:
         for m in model.meshes:
             tex = colour_of(model, m.index) if m.why is None else None
             glow = emissive_of(model, m.index) if m.why is None else None
-            names.update(n for n in (tex, glow) if n)
+            shine = shine_of(model, m.index) if m.why is None else None
+            names.update(n for n in (tex, glow, shine) if n)
             parts.append({"index": m.index, "name": m.name, "texture": tex, "emissive": glow,
+                          "shine": shine, "light": lights.get(m.index),
                           "roof": is_roof(m.name, tex), "skip": is_helper(m.name), "why": m.why})
     except Exception:
         raise StadiumError(UNREADABLE) from None

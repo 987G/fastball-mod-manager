@@ -1,7 +1,8 @@
 """Synthetic models for the 3D MODELS tests: NAME.MOD + NAME.0.MOD laid out by hand the way the game's are (phase 8a
 plan, "Format facts"). Nothing here comes from the game, and nothing here uses app/models to build them.
 
-model(meshes, kind) -> (desc, geo). meshes: [{"name", "positions" [(x, y, z)], "normals", "uvs", "triangles"}].
+model(meshes, kind) -> (desc, geo). meshes: [{"name", "positions" [(x, y, z)], "normals", "uvs", "triangles"}],
+"light" too for "prop": its places in the baked light.
 kind "bat": positions 4 x half (w = z), normal + tangent packed 10:10:10:2, two UV sets as halves (strides 8, 8, 8);
 "prop": positions 4 x float + colour 4 x byte, tangent and normal 4 x half, UV halves + lightmap UV floats (20, 16,
 12); "skinned": bone indices and weights + positions as halves, normal + tangent packed (16, 8); "plain3": positions,
@@ -57,7 +58,8 @@ def vertex_bytes(kind, m):
     elif kind == "prop":
         out.append(b"".join(struct.pack("<4f4B", x, y, z, z, 200, 100, 50, 255) for x, y, z in pos))
         out.append(b"".join(struct.pack("<8e", 1, 0, 0, 1, *n, 0) for n in nrm))
-        out.append(b"".join(struct.pack("<2e2f", u, v, 0.25, 0.75) for u, v in uvs))
+        light = m.get("light") or [(0.25, 0.75)] * len(pos)
+        out.append(b"".join(struct.pack("<2e2f", u, v, *b) for (u, v), b in zip(uvs, light)))
     elif kind == "plain3":
         out.append(b"".join(struct.pack("<3f", *p) for p in pos))
         out.append(b"".join(struct.pack("<6f", *n, 1.0, 0.0, 0.0) for n in nrm))

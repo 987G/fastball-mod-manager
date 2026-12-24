@@ -563,5 +563,57 @@ class SharedLight(ShareCase):
         self.assertIn(f"Dome/textures/{MAPS}/atlas_0_b.exr", self.names(share.pack(mod, self.settings)["path"]))
 
 
+@needs_numpy
+class PartOfAPicture(unittest.TestCase):
+    """An EXR that stores only a part of its picture (the data window) changes only that part of the texture."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        maps_pack(self.dir / "FLUX.TEX", (64, 32))
+        self.pack = tx12.Pack.read(self.dir / "FLUX.TEX")
+        self.entry = self.pack.find("atlas_0_a")[0]
+        size = self.entry.levels[0].size
+        self.old = bc6h.decode(64, 32, self.pack.unpacked(self.entry)[size:])       # layer 2
+
+    def test_write_stores_only_the_part(self):
+        pic = light(64, 32, 7)
+        exr.write(self.dir / "a.exr", pic, box=(16, 8, 40, 21))
+        w, h, got = exr.read(self.dir / "a.exr")
+        self.assertEqual((w, h, exr.stored(self.dir / "a.exr")), (64, 32, (16, 8, 40, 21)))
+        np.testing.assert_array_equal(got[8:21, 16:40], pic[8:21, 16:40])
+        self.assertFalse(got[:8].any() or got[21:].any() or got[:, :16].any() or got[:, 40:].any())
+        exr.write(self.dir / "b.exr", pic)
+        self.assertIsNone(exr.stored(self.dir / "b.exr"))
+
+    def test_the_rest_keeps_the_games_light(self):
+        pic = np.zeros((32, 64, 3), np.uint16)
+        pic[...] = np.float16(5).view(np.uint16)
+        box = (17, 8, 40, 20)
+        entry, changed = replace.lit_entry(self.pack, self.entry, pic, 2, box=box)
+        size = self.entry.levels[0].size
+        self.assertEqual(entry.levels[0][2][:size], self.pack.unpacked(self.entry)[:size])     # layer 1 untouched
+        got = bc6h.decode(64, 32, entry.levels[0][2][size:])
+        self.assertEqual(changed, 6 * 3)
+        np.testing.assert_array_equal(got[8:20, 20:40], pic[8:20, 20:40])
+        far = np.ones((32, 64), bool)
+        far[8:20, 16:40] = False
+        np.testing.assert_array_equal(got[far], self.old[far])
+
+    def test_play_puts_only_the_part_in(self):
+        """The texture worker, as Play runs it."""
+        pic = np.zeros((32, 64, 3), np.uint16)
+        exr.write(self.dir / "p.exr", pic, box=(0, 0, 8, 8))
+        texworker.build({"pack": str(self.dir / "FLUX.TEX"), "out": str(self.dir / "OUT.TEX"),
+                       "replace": [{"name": "atlas_0_a", "exr": str(self.dir / "p.exr"), "layer": 2}]})
+        out = tx12.Pack.read(self.dir / "OUT.TEX")
+        size = self.entry.levels[0].size
+        got = bc6h.decode(64, 32, out.unpacked(out.find("atlas_0_a")[0])[size:])
+        self.assertFalse(got[:8, :8].any())
+        np.testing.assert_array_equal(got[8:], self.old[8:])
+        np.testing.assert_array_equal(got[:, 8:], self.old[:, 8:])
+
+
 if __name__ == "__main__":
     unittest.main()

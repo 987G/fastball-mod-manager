@@ -8,6 +8,10 @@ public description of the file ("OpenEXR File Layout", openexr.com): a magic num
 type, size, value) up to an empty name, a table of chunk offsets, then the chunks (first row, size, data), each row's
 channels one after another in alphabetical order.
 
+A picture may store only a part of itself (the format's data window): stored() says which. Put in a texture, such a
+picture changes that part and leaves the rest the game's, so a mod that mends one corner of a big lighting texture
+holds that corner only.
+
 read_size() needs the standard library only (the manager checks a mod's pictures with it); read() and write() need
 numpy and run in the texture worker. Pixels are (h, w, 3) uint16, the half floats' own bits (app/tex/bc6h.py).
 """
@@ -114,6 +118,23 @@ def read_size(path):
     return x1 - x0 + 1, y1 - y0 + 1
 
 
+def stored(path):
+    """(left, top, right, bottom) of the part the picture stores, in its own pixels and without the right and bottom
+    edge, or None when it stores all of itself."""
+    try:
+        with open(path, "rb") as f:
+            head = _header(f.read(HEAD_LIMIT))
+    except OSError:
+        raise ExrError("This picture can't be opened.") from None
+    x0, y0, x1, y1 = head["data"]
+    dx0, dy0, dx1, dy1 = head["window"]
+    if x0 <= dx0 and y0 <= dy0 and x1 >= dx1 and y1 >= dy1:
+        return None
+    w, h = dx1 - dx0 + 1, dy1 - dy0 + 1
+    left, top = min(max(x0 - dx0, 0), w), min(max(y0 - dy0, 0), h)
+    return left, top, max(left, min(x1 - dx0 + 1, w)), max(top, min(y1 - dy0 + 1, h))
+
+
 def _un_rle(src, size):
     out, i = bytearray(), 0
     while i < len(src) and len(out) <= size:
@@ -211,19 +232,23 @@ def _attribute(name, kind, value):
     return name + b"\0" + kind + b"\0" + struct.pack("<i", len(value)) + value
 
 
-def write(path, halves, run=None):
+def write(path, halves, run=None, box=None):
     """An (h, w, 3) uint16 array of half float bits as an EXR file, put in place whole. run(jobs), when given, calls
-    the jobs (one per 16 rows), a few at once."""
+    the jobs (one per 16 rows), a few at once. box: only this part is stored (stored()'s left, top, right, bottom)."""
     import numpy as np
 
     h, w = halves.shape[:2]
     if halves.dtype != np.uint16 or halves.shape[2:] != (3,) or not (0 < w <= MAX_SIDE and 0 < h <= MAX_SIDE):
         raise ExrError(f"An EXR picture must be 1 to {MAX_SIDE} pixels on each side.")
+    left, top, right, bottom = box or (0, 0, w, h)
+    if not (0 <= left < right <= w and 0 <= top < bottom <= h):
+        raise ExrError("The part of the picture to store lies outside the picture.")
+    full, halves, h = struct.pack("<4i", 0, 0, w - 1, h - 1), halves[top:bottom, left:right], bottom - top
     channels = b"".join(c + b"\0" + struct.pack("<iB3xii", 1, 0, 1, 1) for c in (b"B", b"G", b"R")) + b"\0"
-    box = struct.pack("<4i", 0, 0, w - 1, h - 1)
+    data = struct.pack("<4i", left, top, right - 1, bottom - 1)
     head = struct.pack("<II", MAGIC, 2) + b"".join(_attribute(*a) for a in (
-        (b"channels", b"chlist", channels), (b"compression", b"compression", b"\3"), (b"dataWindow", b"box2i", box),
-        (b"displayWindow", b"box2i", box), (b"lineOrder", b"lineOrder", b"\0"),
+        (b"channels", b"chlist", channels), (b"compression", b"compression", b"\3"), (b"dataWindow", b"box2i", data),
+        (b"displayWindow", b"box2i", full), (b"lineOrder", b"lineOrder", b"\0"),
         (b"pixelAspectRatio", b"float", struct.pack("<f", 1)), (b"screenWindowCenter", b"v2f", bytes(8)),
         (b"screenWindowWidth", b"float", struct.pack("<f", 1)))) + b"\0"
     count = -(-h // 16)
@@ -237,7 +262,7 @@ def write(path, halves, run=None):
         steps[1:] = flat[1:] - flat[:-1] + np.uint8(128)
         packed = zlib.compress(steps.tobytes(), 4)
         body = packed if len(packed) < raw.nbytes else raw.tobytes()
-        chunks[k] = struct.pack("<ii", k * 16, len(body)) + body
+        chunks[k] = struct.pack("<ii", top + k * 16, len(body)) + body
     jobs = [lambda k=k: job(k) for k in range(count)]
     if run is None:
         for j in jobs:

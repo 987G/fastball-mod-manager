@@ -267,10 +267,11 @@ def decode(w, h, data, top=None, every=1):
     return np.ascontiguousarray(pic[:h, :w])
 
 
-def encode_over(w, h, data, picture, top=None, say=None):
+def encode_over(w, h, data, picture, top=None, say=None, box=None):
     """(the mip's block-linear bytes with `picture` (h, w, 3 uint16 half float bits) in place of what it held, how
     many blocks that changed). A block whose texels are all what they were keeps its bytes, so an export put back
-    unchanged gives the game's own texture. say(done, total) is called as the encoding goes on."""
+    unchanged gives the game's own texture. box (left, top, right, bottom): only this part of the picture counts, the
+    rest stays what it was. say(done, total) is called as the encoding goes on."""
     blocks, rows, cols = _stored(data, w, h, top)
     pic = np.minimum(picture, HALF_MAX)
     if (rows * 4, cols * 4) != (h, w):
@@ -279,7 +280,13 @@ def encode_over(w, h, data, picture, top=None, say=None):
     inside = np.ones((rows * 4, cols * 4), bool)         # texels past the picture's edge don't count
     inside[h:], inside[:, w:] = False, False
     inside = inside.reshape(rows, 4, cols, 4).transpose(0, 2, 1, 3).reshape(-1, 16)
-    changed = np.nonzero(((new != _texels(blocks)).any(2) & inside).any(1))[0]
+    old = _texels(blocks)
+    if box is not None:
+        part = np.zeros((rows * 4, cols * 4), bool)
+        part[box[1]:box[3], box[0]:box[2]] = True
+        part = part.reshape(rows, 4, cols, 4).transpose(0, 2, 1, 3).reshape(-1, 16)
+        new = np.where(part[..., None], new, old)
+    changed = np.nonzero(((new != old).any(2) & inside).any(1))[0]
     out = blocks.copy()
     for at in range(0, len(changed), SAY_EVERY):
         batch = changed[at:at + SAY_EVERY]

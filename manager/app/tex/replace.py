@@ -264,10 +264,11 @@ def _old_alpha(pack, entry, w, h):
     return old[..., 3].copy()
 
 
-def lit_entry(pack, entry, picture, layer=None, before=None, say=None):
+def lit_entry(pack, entry, picture, layer=None, before=None, say=None, box=None):
     """(the tx12.NewEntry with `picture` (an (h, w, 3) uint16 array of half float bits, exr.read's) as the light of
     one layer (1 is the first) of `entry`, how many of its 4x4 blocks changed). before: the NewEntry another layer's
-    picture already made. say(done, total): bc6h.encode_over's."""
+    picture already made. box: only this part of the picture goes in (exr.stored). say(done, total):
+    bc6h.encode_over's."""
     from . import bc6h
 
     why = light_problem(entry, True, layer, (picture.shape[1], picture.shape[0]))
@@ -276,6 +277,6 @@ def lit_entry(pack, entry, picture, layer=None, before=None, say=None):
     data = pack.unpacked(entry) if before is None else before.levels[0][2]
     w, h, size = entry.width, entry.height, entry.levels[0].size
     at = ((layer or 1) - 1) * size
-    new, changed = bc6h.encode_over(w, h, data[at:at + size], picture, say=say)
+    new, changed = bc6h.encode_over(w, h, data[at:at + size], picture, say=say, box=box)
     return (tx12.NewEntry(entry.fmt, [(w, h, data[:at] + new + data[at + size:])], None,
                           entry.average or (0.0, 0.0, 0.0, 0.0), max(1, entry.layers)), changed)

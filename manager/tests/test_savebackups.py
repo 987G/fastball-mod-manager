@@ -491,7 +491,9 @@ class RestoreTests(Case):
         real = savebackups._rename
 
         def rename(src, dst):
-            if Path(dst) == self.profile:   # the old saves are aside, the new ones not in place: the game is started by hand
+            # the old saves are aside, the new ones not in place: the game is started by hand. By name: restore() names
+            # the folder in full where TEMP may be a short 8.3 path (GitHub's PCs)
+            if Path(dst).name == self.profile.name:
                 fill(self.profile, {"account.uid": b"a new one"})
                 raise PermissionError("in use")
             real(src, dst)

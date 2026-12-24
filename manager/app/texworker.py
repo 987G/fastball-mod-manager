@@ -133,6 +133,7 @@ def _light(pack, replaced, entries, picture, layer, replace):
     """Puts an EXR in as the light of one layer of `entries`, into `replaced`; the note."""
     try:
         _w, _h, halves = exr.read(picture)
+        box = exr.stored(picture)
     except exr.ExrError as err:
         raise tx12.TexError(f"{picture.name}: {err}") from None
     changed = 0
@@ -140,7 +141,8 @@ def _light(pack, replaced, entries, picture, layer, replace):
         def say(done, total, name=entry.name):
             _say(f"encoding {name}: {done} of {total} blocks")
         try:
-            replaced[entry.index], n = replace.lit_entry(pack, entry, halves, layer, replaced.get(entry.index), say)
+            replaced[entry.index], n = replace.lit_entry(pack, entry, halves, layer, replaced.get(entry.index), say,
+                                                         box)
         except tx12.TexError as err:
             raise tx12.TexError(f"{pack.name}: {err}") from None
         changed += n

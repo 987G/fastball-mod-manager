@@ -21,14 +21,22 @@ textures/NSW/OBJECTS/BALLTEXTURES.TEX/ball-color.png
 On **TEXTURES**, **EXPORT PNG** gives you the game's picture to start from (a uniform also gives `_mask.png`), and
 **REPLACE WITH PNG** puts yours into the "Saving to" mod. The **JERSEY BUILDER** recolours, adds pinstripes or logos
 and takes lettering off without an image editor; **ON A PLAYER** shows a uniform on the game's player models.
-**3D STADIUMS** opens a park in 3D: click a sign to find its texture.
+**3D STADIUMS** opens a park in 3D: click a sign to find its texture, its shine texture and the corner of the park's
+baked light it uses.
+
+### The old lettering still shows on a new sign
+
+A sign has more than one texture. `<sign>_basecolor` is the picture; `<sign>_roughness` says how matt or glossy each
+spot is, and on many signs the old lettering is in it too. Repaint only the picture and the old letters show faintly
+when the light catches the wall. Replace the `_roughness` texture as well, with one plain colour: the one around the old
+letters. On most wall signs that is a light grey (about 235, 235, 235), but some are darker, and a few of these textures
+are not grey at all.
 
 ### A park's lighting
 
 The light that is baked onto a park's walls, seats and grass is in `NSW/STADIUMS/<park>/FLUX_LIGHTMAPS.TEX`: the
-`atlas_..._a` textures and `toplighting` hold two layers each, the `atlas_..._b` ones hold one. When you repaint a sign,
-the old one can stay faintly visible because its light is still there. These textures are far brighter than a PNG can
-hold, so they come and go as EXR pictures, one per layer:
+`atlas_..._a` textures and `toplighting` hold two layers each, the `atlas_..._b` ones hold one. These textures are far
+brighter than a PNG can hold, so they come and go as EXR pictures, one per layer:
 
 ```
 textures/NSW/STADIUMS/OLD_SEA/FLUX_LIGHTMAPS.TEX/atlas_0_a__layer2.exr
@@ -40,8 +48,20 @@ textures/NSW/STADIUMS/OLD_SEA/FLUX_LIGHTMAPS.TEX/atlas_0_b.exr
 - Edit the EXR in a program that keeps its full range (GIMP, Krita, Photoshop, Affinity Photo), save it at the same size
   with red, green and blue and ZIP compression (or none), and put it back with **REPLACE WITH EXR**.
 - What you leave as it was stays exactly the game's; only the 4x4 blocks you change are made again.
-- Layer 2 is the light itself. What the game reads from layer 1 is not known yet, so leave it alone unless you want to
-  find out.
+- An EXR that stores only a part of the picture (a "data window") changes only that part, so a mod that mends one
+  corner holds that corner only.
+
+What each one does, as seen in the game:
+
+| Texture | What it holds |
+|---|---|
+| `atlas_..._a`, layer 2 | the stadium lights on every surface. It lights a dome at any hour; in an open park it does nothing in the middle of the day. |
+| `atlas_..._a`, layer 1 | green: how open each spot is (0 in a corner, 1 in the open). Lower it and the daylight there gets darker; in a dome you see next to nothing of it. Blue: most likely how much sky the spot sees. Red is empty. Keep the values from 0 to 1. |
+| `atlas_..._b` | daylight thrown back by the surroundings. You see it by day in an open park. |
+| `toplighting` | the same two layers for the field, seen from above, with home plate at the bottom. |
+
+A wall is one part cut into many small pieces that lie anywhere in the atlas. **3D STADIUMS → SHOW LIGHT** tells you
+which texture and which area a part uses.
 
 **SAMPLE MODS → Fireball Ball** writes one PNG per ball texture, at each one's size.
 

@@ -196,9 +196,27 @@
               where.writable ? btn("REPLACE WITH PNG", "mint", () => replace(part.index), "Puts a picture you pick into your mod in place of this texture.") : null),
             where.writable ? null : h("p", { class: "field-hint" }, "This texture is in a format the manager can't write yet, so it can't be replaced; EXPORT on the TEXTURES screen still saves it."),
             where.writable && part.emissive ? h("p", { class: "field-hint" }, "This sign glows at night: your picture replaces its glow too, so the new sign lights up instead of the old one.") : null,
+            shineLine(part, f),
             where.writable && !where.own ? h("p", { class: "field-hint" }, "This texture is shared by other parks, so a new picture changes it in those parks too.") : null],
+      lightLine(part.light),
       btn("CLEAR", "ghost", () => pickPart(-1), "Unpicks the part."),
       shared() ? shared().savingLine(f.saving, () => openPark(st.park)) : null);
+  }
+
+  function shineLine(part, f) {   // the old lettering is in the shine texture too
+    const where = part.shine ? f.textures[part.shine] : null;
+    if (!where) return null;
+    return [h("p", { class: "field-hint" }, `Its shine is in ${part.shine}. If the old lettering still shows faintly on your new sign, fill that texture with the colour around the old letters.`),
+      h("div", { class: "cr-actions" },
+        btn("SHOW SHINE", "ghost", () => window.openTexturesPack && window.openTexturesPack(where.pack, where.index), "Opens the shine texture on the TEXTURES screen."))];
+  }
+
+  function lightLine(light) {     // where the park's baked light for this part is
+    if (!light) return null;
+    const [x0, y0, x1, y1] = light.box;
+    return [h("p", { class: "field-hint" }, `Its baked light is in ${light.texture}, from ${x0} to ${x1} across and ${y0} to ${y1} down.`),
+      h("div", { class: "cr-actions" },
+        btn("SHOW LIGHT", "ghost", () => window.openTexturesPack && window.openTexturesPack(light.pack, light.index), "Opens the park's baked light on the TEXTURES screen."))];
   }
 
   async function replace(index) {
