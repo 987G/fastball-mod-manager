@@ -129,23 +129,43 @@ site  pitcher_shapes  main  24afcc  bd410e62  bd410e62 39404a69 5100512a 5ac0114
 # real 52.2): over the same distance the movement above is his own, from the hand it was 5-12 % more. The flight step
 # f_7001658448 (the path solve at release, f_7001666bc0, runs it too, so the aim still lands on the target) scales its
 # Magnus force (spin x velocity) by s0 at 0x70016585f4; for a pitch (ball +0x2c5, the route's pitch flag: no wind) it
-# is multiplied by N / d^2, d = this pitch's release (+0x410 / +0x418) to crossing (+0x420 / +0x428) distance, N =
-# (59.08 - the delivery's real extension)^2 at page +0xc00 (runtime/mlb/shapes.c; 0 = off). Flag-free (a site may
-# not set or read NZCV): k = N / d^2 clamped to 0.78..1.125, then 1 + pitch x min(N, 1) x (k - 1).
-# x8 / x9 (set again before use), s4 / s5 (reloaded after), s16-s18 (written before any later read) are free.
+# is multiplied by k = N / d^2 clamped to 0.78..1.125, d = this pitch's release (+0x410 / +0x418) to crossing (+0x420 /
+# +0x428) distance, N = (59.08 - the delivery's real extension)^2 at page +0xc00 (runtime/mlb/shapes.c; 0 = off).
+#
+# The factor is worked out once, at the start of the path solve, and kept on the page: +0xc04 = min(N, 1) x (k - 1),
+# 0 = as the game has it. A replay (the broadcast's, the pause menu's, the vault's) flies the pitch again on a bare
+# ball of 0x380 bytes on the stack (f_700138bcd4): the step read its distance from beyond that ball's end, k came out
+# at the 1.125 stop, and every replayed pitch broke 16-19 % more than the real one, 0.1-0.2 ft at the plate
+# (2026-12-22). With the factor on the page the replay flies with its own pitch's until the next pitch is thrown.
+#
+# Site 1, f_7001666bc0 just after it loaded release (s0, s1) and crossing (s9, s14), past the set ball_start's move of
+# the release and before its first flight step. Only a pitch writes the word: a mask from the flag, no NZCV.
+# x10-x13, s4, s5, s16 are free there.
+#   ldr  s14, [x0, #0x428]       bd44280e   the game's own word
+#   ldrb w10, [x0, #0x2c5]       394b140a   pitch flag
+#   adrp x11, <patch page>       @page:x11
+#   ldr  s4, [x11, #0xc00]       bd4c0164   N
+#   fsub s5, s9, s0              1e203925
+#   fsub s16, s14, s1            1e2139d0
+#   fmul s5, s5, s5 ; fmadd s5, s16, s16, s5   1e2508a5 1f101605   d^2
+#   fdiv s5, s4, s5              1e251885   k
+#   fmov s16, #0.78125 / fmaxnm s5; fmov s16, #1.125 / fminnm s5; fmov s16, #1.0; fsub s5, s5, s16
+#   fminnm s4, s4, s16           1e307884   min(N, 1): 0 when off
+#   fmul s5, s4, s5              1e250885
+#   ldr w12, [x11, #0xc04] ; fmov w13, s5 ; neg w10, w10 ; eor w13, w13, w12 ; and w13, w13, w10 ; eor w12, w12, w13 ;
+#   str w12, [x11, #0xc04]       the new factor for a pitch, else what was there
+site pitcher_shapes  main  1666c1c  bd44280e  bd44280e 394b140a @page:x11 bd4c0164 1e203925 1e2139d0 1e2508a5 1f101605 1e251885 1e2d3010 1e3068a5 1e2e5010 1e3078a5 1e2e1010 1e3038a5 1e307884 1e250885 b94c056c 1e2600ad 4b0a03ea 4a0c01ad 0a0a01ad 4a0d018c b90c056c   # flight length: the pitch's factor
+# Site 2, the flight step. x8 / x9 (set again before use), s4 (reloaded after), s16 / s18 (written before any later
+# read) are free.
 #   fmul s0, s0, s4              1e240800   the game's Magnus scale
 #   ldrb w8, [x19, #0x2c5]       394b1668   pitch flag (1 from the release to the plate; 0 once hit, and for throws)
 #   ucvtf s18, w8                1e230112
 #   adrp x9, <patch page>        @page:x9
-#   ldr  s4, [x9, #0xc00]        bd4c0124   N
-#   ldr s5 / s16 +0x420 / +0x410, fsub; ldr s16 / s17 +0x428 / +0x418, fsub; fmul, fmadd: s5 = d^2
-#   fdiv s5, s4, s5              1e251885   k
-#   fmov s16, #0.78125 / fmaxnm s5; fmov s16, #1.125 / fminnm s5; fmov s16, #1.0; fsub s5, s5, s16
-#   fminnm s4, s4, s16           1e307884   min(N, 1): 0 when off
-#   fmul s4, s4, s18             1e320884
-#   fmadd s4, s4, s5, s16        1f054084   1 + ... x (k - 1)
+#   ldr  s4, [x9, #0xc04]        bd4c0524   the pitch's factor less one
+#   fmov s16, #1.0               1e2e1010
+#   fmadd s4, s18, s4, s16       1f044244
 #   fmul s0, s0, s4              1e240800
-site pitcher_shapes  main  16585f4  1e240800  1e240800 394b1668 1e230112 @page:x9 bd4c0124 bd442265 bd441270 1e3038a5 bd442a70 bd441a71 1e313a10 1e2508a5 1f101605 1e251885 1e2d3010 1e3068a5 1e2e5010 1e3078a5 1e2e1010 1e3038a5 1e307884 1e320884 1f054084 1e240800   # flight length
+site pitcher_shapes  main  16585f4  1e240800  1e240800 394b1668 1e230112 @page:x9 bd4c0524 1e2e1010 1f044244 1e240800   # flight length
 
 page pitcher_shapes  780  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000   # break display: direction by type (deg; shapes.c: the break's, 0 down, + glove side)
 page pitcher_shapes  800  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000   # break display: size by type (shapes.c: break ft / 1.10; 0: no chevrons)
@@ -236,11 +256,19 @@ page  rubber_spot  e00  666626bf6666263f
 set  delivery_styles  MLB_DELIVERY_STYLES  0
 
 # slide_steps: every 2026 pitcher throws his own slide step (made from his edited stretch; the Pitching Animation
-# Research chat, deliveries/ship/HANDOVER.md) instead of the game's four shared ones. No code sites: the file step puts
+# Research chat, deliveries/ship/HANDOVER.md) instead of the game's four shared ones. The file step puts
 # them in PITCHERSLIDE.XBN, and runtime/mlb/slidestep.c points the game's four slide-step clips at the pitcher on the
 # mound's own while this set is on (the game's back when switched off; off by itself without the file). Needs
 # delivery_styles on.
+#
+# After a slide step the game copies the shared clips for keys 7 to 11 over the pitcher's own records (f_7001450950,
+# mode 0). While patch page +0x58 (+88..91) is 1 the site skips keys 8 to 11 (bit 3 of the key in w8), so his own waiting,
+# catching and walk-back clips follow his own slide step; key 7, the slide step itself, is still copied.
+# runtime/mlb/slidestep.c sets the word while his own slide step is in the table and clears it for everyone else.
+#   mov x1, x22   ->   mov x1, x22 ; adrp x9, page ; ldr w9, [x9, #0x58] ; and w9, w9, w8, lsr #3 ;
+#                      tbnz w9, #0, 0x7001450a10      (the next record; x9 is loaded anew there)
 set  slide_steps  MLB_SLIDE_STEPS  0
+site slide_steps  main  1450a54  aa1603e1  aa1603e1  @page:x9  b9405929  0a480d29  3707fde9
 
 # ---------------------------------------------------------------------------------------------------------------------
 # airbender: pitch type 20, "Airbender" (Devin Williams' changeup-screwball), generated by tools/make_airbender.py
@@ -366,17 +394,26 @@ page airbender  54c  00000000   # index 19 (the airbender) of the array at +0x50
 # Pitching++ ball_start: the pitch starts where he really lets the ball go. The game's hand holds the ball 5.5 in from the
 # wrist and lets it go there; a real ball leaves the fingertips, about 10.5 in from it. So the deliveries had to move the
 # whole body to bring the ball to his real release point. With this set the body stays as he really moves and the flight
-# starts at his real release: +0xed4 (x, y, z, ft) is the way there from the hand (runtime/mlb/ballstart.c, by delivery,
+# starts at his real release: +0x938, +0x958, +0x978 (x, y, z, ft) is the way there from the hand (runtime/mlb/ballstart.c, by delivery,
 # windup or stretch). What is seen has no jump: the path's first four points (one every 0.025 s) are eased from the hand
 # to the true path, over about 14 ft. Pitches only (ball +0x2c5); throws and pickoffs keep the game's release.
+# Its seven words are the spare last two of the first four rows of pitch_usage's table (+0x900, 24 rows of 8 words, of which
+# rt and the site use 0 to 5): +0x918 a new release, then the way x, y, z and, at +0x93c, +0x95c, +0x97c, the way this pitch
+# used. Until 2026-12-24 they were +0xed0..0xeeb, inside a line of public Hitting++ 0.1.3: the two could not be built together.
 set   ball_start  MLB_BALL_START  0
 # f_700166b774, the hand's matrix is copied to the ball at the release: note that it is a new one
-site  ball_start  main  166b7e4  39120669  39120669 1e2e1000 @page:x10 bd0ed140
+site  ball_start  main  166b7e4  39120669  39120669 1e2e1000 @page:x10 bd091940
 # f_7001666bc0, the pitch's path is worked out from the release (ball +0x410): move the release there, once a pitch
-site  ball_start  main  1666bf8  aa0003f4  aa0003f4 394b1408 1e230110 @page:x9 bd4ed131 1e300a32 1e323a31 bd0ed131 bd4ed533 bd441016 1f135a56 bd041016 bd4ee137 1e373a78 1f185e57 bd0ee137 bd4ed933 bd441416 1f135a56 bd041416 bd4ee537 1e373a78 1f185e57 bd0ee537 bd4edd33 bd441816 1f135a56 bd041816 bd4ee937 1e373a78 1f185e57 bd0ee937
+site  ball_start  main  1666bf8  aa0003f4  aa0003f4 394b1408 1e230110 @page:x9 bd491931 1e300a32 1e323a31 bd091931 bd493933 bd441016 1f135a56 bd041016 bd493d37 1e373a78 1f185e57 bd093d37 bd495933 bd441416 1f135a56 bd041416 bd495d37 1e373a78 1f185e57 bd095d37 bd497933 bd441816 1f135a56 bd041816 bd497d37 1e373a78 1f185e57 bd097d37
 # the end of f_7001666bc0: the path's first points, eased from the hand
-site  ball_start  main  1667168  12000000  12000000 394b1688 1e230110 @page:x9 bd4ee131 bd4ee532 bd4ee933 1e300a31 1e300a52 1e300a73 b981868a 937ffd4d 8a2d014a f941768b d2845b0c f2a08b8c f2c00e0c f940018c f86a798c 8a0d016b 8a2d018c aa0c016b f940016b 1e2e1014 bd401175 1f14d635 bd001175 bd401575 1f14d655 bd001575 bd401975 1f14d675 bd001975 1e2d7014 bd404975 1f14d635 bd004975 bd404d75 1f14d655 bd004d75 bd405175 1f14d675 bd005175 1e2c1014 bd408175 1f14d635 bd008175 bd408575 1f14d655 bd008575 bd408975 1f14d675 bd008975 1e289014 bd40b975 1f14d635 bd00b975 bd40bd75 1f14d655 bd00bd75 bd40c175 1f14d675 bd00c175
-page  ball_start  ed0  00000000000000000000000000000000000000000000000000000000
+site  ball_start  main  1667168  12000000  12000000 394b1688 1e230110 @page:x9 bd493d31 bd495d32 bd497d33 1e300a31 1e300a52 1e300a73 b981868a 937ffd4d 8a2d014a f941768b d2845b0c f2a08b8c f2c00e0c f940018c f86a798c 8a0d016b 8a2d018c aa0c016b f940016b 1e2e1014 bd401175 1f14d635 bd001175 bd401575 1f14d655 bd001575 bd401975 1f14d675 bd001975 1e2d7014 bd404975 1f14d635 bd004975 bd404d75 1f14d655 bd004d75 bd405175 1f14d675 bd005175 1e2c1014 bd408175 1f14d635 bd008175 bd408575 1f14d655 bd008575 bd408975 1f14d675 bd008975 1e289014 bd40b975 1f14d635 bd00b975 bd40bd75 1f14d655 bd00bd75 bd40c175 1f14d675 bd00c175
+page  ball_start  918  00000000
+page  ball_start  938  00000000
+page  ball_start  93c  00000000
+page  ball_start  958  00000000
+page  ball_start  95c  00000000
+page  ball_start  978  00000000
+page  ball_start  97c  00000000
 
 # Real Pitch Speed: a faster pitch raises exit velocity at the real rate (code patch, recomp/patches.py).
 # Generated by tools/make_patches.py --q 0.2 --neutral 87.5; do not edit by hand.

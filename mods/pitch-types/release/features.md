@@ -1,10 +1,13 @@
 **Every pitcher moves like their real self**
 - **Real motion:** set position, leg lift, stride, throw and follow-through come from each pitcher's own MLB 3D tracking
-- **Real release point:** the ball leaves where it really does, and no longer jumps out of the hand
+- **Real release point:** the ball leaves the fingers where it really does, usually within a quarter inch of the hand
+- **Hands in the glove:** while they wait with their hands together, the throwing hand is in the glove
 - **Real tempo:** windups and stretches take as long as the real ones
 - **Their own slide step:** from their own quick deliveries where they really use one
 - **Real spot on the rubber:** they stand where they really do
 - **Triple-A pitchers too:** pitchers without MLB tracking get their real arm angle, release point and extension
+- **Their own finish and walk back:** they follow through as they really do, then most of them wait for the ball and walk back to the rubber in their own way, also after a slide step
+- **Feet on the ground:** while they wait, in the windup and after the pitch
 - **Kept, not swapped:** each pitcher keeps the delivery they already have in the game, with their own motion edited in
 - **Player editor:** every pitcher's delivery is listed there, so you can give it to any player
 - **Hop-Step:** a new delivery in the player editor list, "Hop-Step (Pitching++)": a Carter Capps style hop off the rubber before the front foot lands, releasing about 8 ft out

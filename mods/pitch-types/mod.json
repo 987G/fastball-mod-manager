@@ -2,7 +2,7 @@
  "card": "release/card.json",
  "features": "release/features.md",
  "name": "Pitching++",
- "version": "8.0",
+ "version": "9.0",
  "order": 20,
  "art": "ICON_COACH_PITCHING_LG",
  "description": "Every pitcher pitches like their real 2026 self. They move the way MLB's 3D tracking saw them move, from the set position to the follow-through, and let go of the ball where they really do. They throw their real pitches, at their real speeds and with their real break, as often as they really throw each by batter side and count. CPU pitchers aim at the spots they really aim at, and one with good control or a fresh arm misses by less. They stand where they really do on the rubber and have their own slide step. Every pitcher's delivery is also listed in the player editor, so you can give it to any player. Movement ratings follow real MLB movement, so ratings changes in franchise modes still count. The Fastball and Offspeed Pitch Speed sliders reach real MLB pitch speed at +5 (0 and below stay the game's own), and a faster pitch adds exit velocity at the real rate.",

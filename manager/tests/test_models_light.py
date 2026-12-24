@@ -8,10 +8,11 @@ from pathlib import Path
 
 from app import config, gamefiles, stadium3d
 from app.models import light, modl
+from app.tex.tx12 import mip_size
 from tests import model_fixtures as fx
 from tests.test_gamefiles import make_game
 from tests.test_textures_screen import BC1, entry, pack_bytes
-from tests.test_tex_light import maps_pack
+from tests.test_tex_tx12 import make_pack, rand, spec, stored
 
 PARK = "NSW/STADIUMS/NYY/"
 AT = PARK + "FLUX_LIGHTMAPS_BINDINGS.FBN"
@@ -86,8 +87,12 @@ class StadiumLightTest(unittest.TestCase):
         return stadium3d.info(settings, "NYY")["parts"]
 
     def lit(self):
+        """atlas_0_a, 32x16, with noise for light: what it shows does not matter, and the manager's own Python (GitHub's
+        too) has no numpy to make a picture with."""
+        data = rand(1, 2 * mip_size(0x15, 32, 16))
         with tempfile.TemporaryDirectory() as tmp:
-            return maps_pack(Path(tmp) / "x.TEX")         # atlas_0_a is 32x16
+            made = make_pack(Path(tmp) / "x.TEX", [spec("atlas_0_a", 0x15, 32, 16, 1, [(0, 1, stored(data))], data=data, layers=2)])
+            return made if isinstance(made, bytes) else Path(made).read_bytes()
 
     def test_part_names_its_light(self):
         parts = self.park({AT: bindings([(0, .5, .5, .5, 0, light.key(0))]), PARK + "FLUX_LIGHTMAPS.TEX": self.lit()})

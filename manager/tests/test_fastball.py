@@ -516,7 +516,8 @@ class FastballTests(unittest.TestCase):
         (fake / "__init__.py").write_text("")
         (fake / "update.py").write_text("def apply(new, root, log):\n    log('bad \\udc81 name')\n"
                                         "    open(root, 'w').close()\n")
-        run = subprocess.run([sys.executable, "-c", fastball.APPLY, "new", str(self.tmp / "went on"), str(log)],
+        here = f"import sys; sys.path.insert(0, {str(fake.parent)!r})\n"   # what the ._pth of Fastball's Python does
+        run = subprocess.run([sys.executable, "-c", here + fastball.APPLY, "new", str(self.tmp / "went on"), str(log)],
                              cwd=str(fake.parent), capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue((self.tmp / "went on").exists())
