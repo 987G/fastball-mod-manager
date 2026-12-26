@@ -220,10 +220,16 @@ data pitch_location main 1d75d04 fnv64:8fee112479bf8dd5 000000000000000000000000
 set  release_extension  MLB_RELEASE_EXTENSION  0
 
 # pitch_classes: each retyped pitch is the game type that fits the pitcher's real pitch (an arm-side cutter is a
-# running fastball, a riding sinker a 2-seam, a Statcast sweeper a sweeper; tools/pitch_classes.py). No code sites:
+# running fastball, a riding sinker a 2-seam, a Statcast sweeper a sweeper; tools/pitch_classes.py).
 # runtime/mlb/classes.c rewrites those slots' type and velocity rating (same mph) in the loaded roster while this set is
 # on, and puts them back when it is switched off.
+# One code site: when the player editor is left it sorts a man's six pitch slots by their share (f_70006a9e64), but its
+# comparison (f_70006aa2c8) says "comes after" for an empty slot against a pitch and also for a pitch against an empty
+# slot. A man with five pitches whose order changes then gets the empty slot before his last pitch: that slot is not
+# written and keeps its old pitch, so he has one pitch twice and his last one is lost. The added pitches put more men out
+# of order (100 instead of 13 in the shipped roster). w0 = -1 when the second slot is empty, else 1 as before.
 set  pitch_classes  MLB_PITCH_CLASSES  0
+site pitch_classes  main  6aa2e8  52800020  1100052a 5ac0114a 53057d4a 52800020 4b0a0400   # editor's pitch order: empty slots go last
 
 # pitch_usage: each pitcher's real pitch mix by batter side and count. f_70000cd760 (the CPU's pitch choice) loads the
 # arsenal's 5 slot weights (arsenal +0x38..+0x48, set by slot position in f_7000245bb8) to [x29 - 0x5c .. - 0x4c] and

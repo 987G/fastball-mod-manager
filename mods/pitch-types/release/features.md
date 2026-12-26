@@ -14,6 +14,7 @@
 
 **Every pitcher throws their real pitches**
 - **Their real pitches:** each pitcher throws the pitches they really throw, and how often by batter side and count
+  - With a roster mod, a pitcher never gets a pitch they already have
 - **Their real shapes:** each pitch has their own break as seen from their hand, scaled to real MLB movement
 - **Their real speeds:** the hardest pitches are no longer held back by the game's 99 cap. Created and Road to the Show players keep the speeds they have
 - Based on each pitcher's real 2026 season
@@ -32,3 +33,6 @@
   - With Pitching++ a fastball takes about 0.38 to 0.43 s on screen (MLB: 0.384 s)
 - **Even steps:** from 0 to +5 each pitch moves in even steps from the game's own speed to real speed; -5 to 0 stay exactly as the game made them
 - **Faster pitches hit harder:** each mph of pitch adds about +0.2 mph of exit velocity, up to 111 mph (the game counts about 0.1 and stops at 100)
+
+**If you turn it off later**
+- A career, franchise or roster saved with Pitching++ on keeps the real pitches it gave to pitchers. Turning the mod off doesn't take them out of that save again. Everything still works, with one exception: a pitch the original game doesn't have, the Airbender, is then missing, and the pitcher throws their other ones. It's back as soon as the mod is on again.
