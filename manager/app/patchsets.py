@@ -83,6 +83,7 @@ class SetInfo:
     sites: list = field(default_factory=list)       # (module, offset, original, [replacement words])
     mtsm_words: list = field(default_factory=list)  # what only Mod the Show Manager's own C understands
     data: int = 0                                   # its data and page lines (numbers, not code)
+    hooks: list = field(default_factory=list)       # (module, offset, original): calls of the runtime's C code
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\"])")
@@ -186,7 +187,7 @@ def parse(text: str) -> list[SetInfo]:
     ($dial:sN, @page:xN, a site starting with mov x16, xN, or #global: a #global line naming a set of
     the file marks that set, any other marks every set of the file)."""
     sets, by_name, group = [], {}, None
-    notes, tags, dials, turns, sites, globals_, data_of = {}, {}, {}, [], [], [], []
+    notes, tags, dials, turns, sites, globals_, data_of, hooks = {}, {}, {}, [], [], [], [], []
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("#"):
@@ -227,6 +228,10 @@ def parse(text: str) -> list[SetInfo]:
             offset, original = _hex(f[3]), _hex(f[4])
             if offset is not None and original is not None:
                 sites.append((f[1], (f[2], offset, original, f[5:])))
+        elif len(f) >= 6 and f[0] == "hook":
+            offset, original = _hex(f[3]), _hex(f[4])
+            if offset is not None and original is not None:
+                hooks.append((f[1], (f[2], offset, original)))
         elif len(f) >= 3 and f[0] in ("data", "page"):
             data_of.append(f[1])
     declared = declared_dials(text)
@@ -243,6 +248,7 @@ def parse(text: str) -> list[SetInfo]:
     for info in sets:
         info.description = notes.get(info.name, "")
         info.data = data_of.count(info.name)
+        info.hooks = [hook for name, hook in hooks if name == info.name]
         info.tags = list(tags.get(info.name, []))
         if info.name in dials:
             info.dials.append(dict(dials[info.name]))
@@ -356,11 +362,12 @@ def collect(all_mods, check: bool = True, builtin: Builtin | None = None, drop=N
 
 
 def _drop(text: str, names) -> str:
-    """The text without the `set` / `site` lines of the sets in `names`."""
+    """The text without any line of the sets in `names` (the generator stops at a line of a set it does not know)."""
     if not names:
         return text
     return "".join(line for line in text.splitlines(keepends=True)
-                   if not ((f := _fields(line)) and f[0] in ("set", "site") and len(f) > 1 and f[1] in names))
+                   if not ((f := _fields(line)) and f[0] in ("set", "site", "hook", "data", "page") and len(f) > 1
+                           and f[1] in names))
 
 
 def _keep(text: str, names) -> str:

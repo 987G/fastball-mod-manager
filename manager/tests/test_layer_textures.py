@@ -9,6 +9,7 @@ import dataclasses
 import importlib.util
 import io
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -668,6 +669,171 @@ class TextureLayer(PackFixture):
         (self.settings.mods / "a" / "mod.json").write_text(json.dumps({"name": "Kits", "keep_normals": True}),
                                                           encoding="utf-8")
         self.assertNotEqual(layer.input_hash(layer.targets(self.wanted("a"))[uni]), first)
+
+
+# A script mod that changes the logo of the pack: it puts its own version of the pack in place, keeps the game's beside
+# its script, and looks for its logo to say whether it is there (with a picture of another mod in the pack too).
+SCRIPT = """import sys, pathlib
+what, game, rel = sys.argv[1:4]
+here = pathlib.Path(__file__).parent
+f, kept = pathlib.Path(game) / "game" / "romfs" / rel, here / "original"
+if what == "install":
+    if not kept.exists(): kept.write_bytes(f.read_bytes())
+    f.write_bytes((here / "new.tex").read_bytes())
+elif what == "uninstall" and kept.exists():
+    f.write_bytes(kept.read_bytes()); kept.unlink()
+now = f.read_bytes()
+logo = {name: (here / name).read_bytes() in now for name in ("logo", "old-logo") if (here / name).exists()}
+print("pack:", "installed" if logo["logo"] else "older" if logo.get("old-logo") else "original")
+"""
+
+
+class PictureOnAScriptsFile(PackFixture):
+    """A mod that replaces a picture in a file which a script mod changes too: its picture goes on top of the script's
+    file, whatever was switched on first. Only a mod that brings the whole file cannot be on beside it."""
+
+    def setUp(self):
+        super().setUp()
+        self.file = self.romfs / PACK
+        self.vanilla = team_pack(self.file)
+        with self.tsv.open("ab") as f:
+            f.write(f"{len(self.vanilla)}\t999\t/{PACK}\r\n".encode())
+        self.versions = {}
+        for seed in (5, 6):
+            self.versions[seed] = team_pack(self.settings.state / f"{seed}.tex", logo_seed=seed)
+        self.script_mod(5)
+        self.pack("Picture", {f"{PACK}/jersey-color.png": png_bytes(16, 16, RED)}, sub="textures")
+
+    def script_mod(self, seed: int, touches: bool = True) -> None:
+        """The script mod in the version with this logo; an older version of it is replaced, as an update does."""
+        folder = self.settings.mods / "scripted"
+        folder.mkdir(exist_ok=True)
+        if (folder / "logo").exists():
+            (folder / "old-logo").write_bytes((folder / "logo").read_bytes())
+        (folder / "logo").write_bytes(rand(seed, sum(chain(RGBA8, 8, 8, 1))))
+        (folder / "new.tex").write_bytes(self.versions[seed])
+        (folder / "run.py").write_text(SCRIPT, encoding="utf-8")
+        files = {what: ["python", "run.py", what, "{game}", PACK] for what in ("install", "uninstall", "status")}
+        doc = {"name": "Scripted", "description": "x", "files": dict(files, cwd="{mod}", installed_when="pack: installed",
+                                                                     present_when="pack: (installed|older)")}
+        if touches:
+            doc["touches"] = [PACK]
+        (folder / "mod.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def worker(self, _settings, job, _rel, _count, _log) -> None:
+        """Stands in for the texture worker: the pack it was given, and the colour of the picture behind it."""
+        work = json.loads(Path(job).read_text(encoding="utf-8"))
+        Path(work["out"]).write_bytes(Path(work["pack"]).read_bytes() + b"|RED")
+
+    def play(self, *on) -> list:
+        packs.forget_hashes()
+        all_mods = library.ordered(self.all_mods(), self.settings)
+        self.assertIsNone(launcher.layer_block(set(on), all_mods, self.settings))
+        steps = applier.plan(set(on), all_mods, self.settings)
+        with mock.patch.object(layer, "_run_worker", self.worker):
+            applier.apply(steps, all_mods, self.settings, lambda _line: None, selected=set(on))
+        packs.forget_hashes()
+        return steps
+
+    def right(self, *on, seed: int = 5) -> None:
+        """The game has what these mods make of it, and PLAY has nothing more to do."""
+        base = self.versions[seed] if "scripted" in on else self.vanilla
+        self.assertEqual(self.file.read_bytes(), base + (b"|RED" if "Picture" in on else b""), on)
+        self.assertEqual(self.play(*on), [], on)
+        kept = self.settings.mods / "scripted" / "original"
+        self.assertEqual(kept.read_bytes() if kept.exists() else None, self.vanilla if "scripted" in on else None)
+
+    def test_only_a_whole_file_clashes(self):
+        self.pack("Whole", {PACK: self.vanilla})
+        self.pack("Both", {"CROSS/OTHER.BIN": b"x"})   # whole files, but another one, and a picture in this one
+        shutil.copytree(self.settings.mods / "Picture" / "textures", self.settings.mods / "Both" / "textures")
+        self.pack("Rows", {"x.json": b"{}"}, sub="rosters")
+        self.pack("Tones", {f"{PACK}/x.wav": b"x"}, sub="sounds")
+
+        def block(*on):
+            return launcher.layer_block({"scripted", *on}, self.all_mods(), self.settings)
+        for on in (["Picture"], ["Both"], ["Rows"], ["Tones"], ["Picture", "Both", "Rows", "Tones"]):
+            self.assertIsNone(block(*on), on)
+        for on in (["Whole"], ["Whole", "Picture"], ["Picture", "Whole", "Both"]):
+            self.assertEqual(block(*on), f"Scripted and Whole both change {PACK}; switch one of them off.", on)
+
+    def test_every_order_of_switching(self):
+        states = [(), ("scripted",), ("Picture",), ("scripted", "Picture")]
+        for first in states:
+            for second in states:
+                with self.subTest(first=first, second=second):
+                    self.play(*first)
+                    self.right(*first)
+                    self.play(*second)
+                    self.right(*second)
+        self.play()
+        self.right()
+        self.assertFalse(self.backups().exists())
+
+    def test_the_picture_comes_out_before_the_script_and_goes_back_on_its_new_file(self):
+        self.play("Picture")
+        seen, real = [], applier._run
+
+        def look(mod, key, *args, **kwargs):
+            if key != "status":
+                seen.append((key, self.file.read_bytes()))
+            return real(mod, key, *args, **kwargs)
+        with mock.patch.object(applier, "_run", look):
+            steps = self.play("scripted", "Picture")
+            self.play("Picture")
+        self.assertEqual(steps, [("install", "scripted"), applier.SYNC])
+        self.assertEqual(seen, [("install", self.vanilla), ("uninstall", self.versions[5])])
+
+    def test_the_script_mod_is_updated(self):
+        app = server.App(self.settings, self.settings.state / "settings.json")
+        for by_the_manager in (True, False):   # an update of a download; a developer who changes the folder
+            for on in (("scripted", "Picture"), ("scripted",)):
+                with self.subTest(by_the_manager=by_the_manager, on=on):
+                    self.script_mod(5)
+                    (self.settings.mods / "scripted" / "old-logo").unlink(missing_ok=True)
+                    self.play(*on)
+                    self.right(*on)
+                    if by_the_manager:
+                        with mock.patch("app.releases.installed", return_value={"scripted": "2026.12.1"}):
+                            app._take_out_before_update({"release": "2026.12.9", "mods": []}, self.settings, lambda _line: None)
+                        self.assertEqual(self.file.read_bytes(), self.vanilla)
+                    self.script_mod(6)
+                    self.play(*on)
+                    self.right(*on, seed=6)   # not the pack that was built on the older file
+                    self.play("Picture")
+                    self.right("Picture")
+                    self.play(*on)
+                    self.right(*on, seed=6)
+                    self.play()
+                    self.right()
+
+    def test_both_from_before_the_script_mod_named_its_file(self):
+        for then in (("scripted", "Picture"), ("scripted",), ("Picture",), ()):
+            with self.subTest(then=then):
+                self.script_mod(5, touches=False)
+                (self.settings.mods / "scripted" / "old-logo").unlink(missing_ok=True)
+                self.play("scripted", "Picture")
+                self.right("scripted", "Picture")
+                self.script_mod(6)
+                self.play(*then)
+                self.right(*then, seed=6)
+                self.play()
+                self.right()
+
+    @needs_numpy
+    def test_with_the_real_worker_both_are_in_the_pack(self):
+        with mock.patch.object(PictureOnAScriptsFile, "worker", staticmethod(layer._run_worker)):
+            self.play("Picture")
+            self.play("scripted", "Picture")
+            both = self.file.read_bytes()
+            self.assertIn((self.settings.mods / "scripted" / "logo").read_bytes(), both)
+            self.assertNotEqual(both, self.versions[5])
+            self.assertEqual(self.play("scripted", "Picture"), [])
+            self.play("scripted")
+            self.assertEqual(self.file.read_bytes(), self.versions[5])
+            self.play()
+        self.assertEqual(self.file.read_bytes(), self.vanilla)
+
 
 if __name__ == "__main__":
     unittest.main()

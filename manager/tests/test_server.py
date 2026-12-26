@@ -1876,6 +1876,18 @@ class ServerTests(unittest.TestCase):
             mods_ = {m["id"]: m for m in self.request("/api/state")[1]["mods"]}
         self.assertEqual((mods_["alpha"]["code_cant_run"], mods_["beta"]["code_cant_run"]), (False, True))
 
+    def test_code_switch_of_a_set_its_mod_keeps_off(self):
+        folder = self.settings.mods / "tried"
+        folder.mkdir(parents=True)
+        (folder / "mod.json").write_text(json.dumps({"name": "Tried", "patches": "patches.txt", "runtime": {
+            "branch": "mod/x", "env_on": {"MLB_DONE": "1", "MLB_TEST": "0"}, "env_off": {}}}), encoding="utf-8")
+        (folder / "patches.txt").write_text("set done MLB_DONE 0\nset test MLB_TEST 0\n", encoding="utf-8")
+        rows = {r["name"]: (r["switch"], r["kept_off"]) for r in self.request("/api/code")[1]["sets"]
+                if r["mod"] == "tried"}
+        self.assertEqual(rows, {"done": (True, None), "test": (False, "Tried keeps this off for now.")})
+        code, body, _ = self.request("/api/code/switch", {"mod": "tried", "name": "test", "on": True})
+        self.assertEqual((code, body["error"]), (409, "Tried keeps this off for now."))
+
     def test_code_switch_stores_and_refuses_left_out(self):
         self._coded()
         code, body, _ = self.request("/api/code/switch", {"mod": "coded", "name": "hard", "on": True})

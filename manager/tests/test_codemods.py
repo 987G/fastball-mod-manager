@@ -666,6 +666,18 @@ class CantRunMoreTests(CodeModsFixture):
         self.assertEqual({cs.mod_id: cs.problem for cs in sets if cs.mod_id != "ours"}, {"taker": "taken", "mtsm": "mtsm"})
         self.assertEqual(codemods.cant_run_mods(sets, all_mods), {"mtsm"})
 
+    def test_a_set_its_mod_keeps_off(self):
+        # Hitting++: a part still being tested has "0" in the mod's own env_on, which wins at the start
+        self.make_mod("ours", {"runtime": {"branch": "mod/x", "env_on": {"MLB_DONE": "1", "MLB_TEST": "0"}, "env_off": {}}},
+                      patches="set done MLB_DONE 0\nset test MLB_TEST 0\n")
+        all_mods, state = mods.load_all(self.settings), codemods.load_state(self.settings)
+        plan = codemods.plan(self.settings, all_mods)
+        self.assertEqual([(cs.name, cs.kept_off, codemods.is_on(cs, True, state)) for cs in plan],
+                         [("done", False, True), ("test", True, False)])
+        codemods.set_switch(self.settings, "ours", "test", True)   # stored by an older manager, or in the game's list
+        self.assertEqual(codemods.env_values(self.settings, all_mods, {"ours"}), {"MLB_DONE": "1", "MLB_TEST": "0"})
+        self.assertIn("test=0\n", codemods.cfg_text(self.settings, all_mods, {"ours"}))
+
     def test_preset_mod_keeps_its_switch(self):
         self.make_mod("preset", {"code_settings": {"sets": {"ours/x": True}}},
                       code={"a.patch": "set m MLB_M 0\nsite m main 0 11111111 @page:x1\n"})

@@ -20,6 +20,14 @@ BRANCHES = ["fakeserver/login-probe", "mod/pitch-types"]
 REAL_RUN_GEN = builder._run_gen
 
 
+def setUpModule():
+    """As many processes on every PC (app/hostmem.py asks for the free memory)."""
+    for name, number in (("gen_jobs", 3), ("compiler_jobs", 5)):
+        patch = mock.patch.object(builder.hostmem, name, return_value=number)
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
+
+
 class FakeGit:
     """Stands in for builder._git; `conflicts` maps a merged branch to the
     conflicted paths that `git diff --diff-filter=U` reports after it."""
@@ -174,7 +182,7 @@ class BuilderTests(_BuildCase):
                     "--deps", str(s.setup / "runtime/deps"),
                     "--ninja", str(s.setup / "bin/ninja.exe"),
                     "--gen", str(s.build_out.parent / "gen"),
-                    "--version", "1.0.20", "--out", str(s.build_out)]
+                    "--version", "1.0.20", "--out", str(s.build_out), "--jobs", "5"]
         with mock.patch("app.procs.python_exe", return_value=r"C:\Py\python.exe"):
             self.assertEqual(builder.build_command(s), expected)
         seen = {}
@@ -400,7 +408,7 @@ class CodePatchBuildTests(_BuildCase):
         self.assertEqual(self.gen.calls, [[
             r"C:\Py\python.exe", "-I", "-X", "utf8", "recomp/gen.py",
             "--exefs", str(self.settings.game / "game" / "exefs"),
-            "--out", str(self.tmp / "gen.new"), "--modules", "main,sdk"]])
+            "--out", str(self.tmp / "gen.new"), "--modules", "main,sdk", "--jobs", "3"]])
         self.assertFalse((self.tmp / "patches.txt").exists())
 
     def test_gen_runs_under_the_setup_python_when_present(self):
@@ -1442,7 +1450,7 @@ class PlayerBuildTests(unittest.TestCase):
                                 "-I", "-X", "utf8", "-c", procs.BOOT,
                                 str(root / "recomp" / "gen.py"),
                                 "--exefs", str(self.settings.game / "game" / "exefs"),
-                                "--out", str(out), "--modules", "main,sdk",
+                                "--out", str(out), "--modules", "main,sdk", "--jobs", "3",
                                 "--patches", str(patch_file)])
         # run it: the toolkit's recomp/patches.py, not one elsewhere on sys.path, in the
         # generator and in its spawned workers
@@ -1476,7 +1484,7 @@ class PlayerBuildTests(unittest.TestCase):
                                          "--ninja", str(s.setup / "bin/ninja.exe"),
                                          "--runtime-lib", "../runtime-lib/libmlbrt.a",
                                          "--gen", "../gen",
-                                         "--version", "1.0.20", "--out", "../../out"],
+                                         "--version", "1.0.20", "--out", "../../out", "--jobs", "5"],
                                         root)])
         # patches.c compiled against this build's own gen/patches.h, with the setup's
         # tools/build.py runtime flags, into a copy of the library; the toolkit's stays as laid
@@ -1623,7 +1631,7 @@ class PlayerBuildTests(unittest.TestCase):
             self.assertEqual(args, {"--toolchain": str(setup / "llvm"), "--deps": "runtime/deps",
                                     "--ninja": str(setup / "bin/ninja.exe"),
                                     "--runtime-lib": "../runtime-lib/libmlbrt.a", "--gen": "../gen",
-                                    "--version": "1.0.20", "--out": "../current"})
+                                    "--version": "1.0.20", "--out": "../current", "--jobs": "5"})
             spaced = [a for a in argv[3:] if " " in a]
             self.assertEqual(spaced, [str(setup / "llvm"), str(setup / "bin/ninja.exe")])
             self.assertTrue((root / "runtime" / "deps" / "bin" / "SDL3.dll").is_file())

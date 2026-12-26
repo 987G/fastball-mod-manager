@@ -1323,6 +1323,8 @@ class App:
                      if "start" in d else dict(d, read=False, set_by=None) for d in cs.dials]
             if cs.key in state["preset"]["sets"]:   # a preset mod that is on (Moonshot League) holds this switch
                 stored = state["preset"]["sets"][cs.key]
+            if cs.kept_off:
+                stored = False
             group = cs.group or cs.mod_name
             out["sets"].append({   # label: its name made readable; description: its #: line or the manager's note
                 "name": cs.name, "label": codemods.readable_name(cs.name), "mod": cs.mod_id, "mod_name": cs.mod_name,
@@ -1333,7 +1335,7 @@ class App:
                 "on": codemods.is_on(cs, on_now.get(cs.mod_id, False), state),
                 "problem": cs.problem, "reason": codemods.row_note(cs), "checked": cs.checked,
                 "runs": runs.get(cs.name), "ran_on": ran_on.get(cs.name), "shared_ran": shared_ran,
-                "set_by": by.get(cs.key)})
+                "set_by": by.get(cs.key), "kept_off": codemods.kept_off_text(cs)})
         out["last_game"] = {"values": last["values"], "when": last["when"], "runs": last["runs"] is not None,
                             "in_progress": last["in_progress"]}
         ticked = set(codemods.startup_names(self.settings))
@@ -1363,7 +1365,7 @@ class App:
             raise BadRequest(f"There is no code mod called {body['name']!r}.", HTTPStatus.NOT_FOUND)
         if body["on"] and cs.problem:
             raise BadRequest(codemods.row_text(cs))
-        held = codemods.preset_refusal(codemods.load_state(self.settings), cs.key)
+        held = codemods.kept_off_text(cs) or codemods.preset_refusal(codemods.load_state(self.settings), cs.key)
         if held:
             raise BadRequest(held, HTTPStatus.CONFLICT)
         codemods.set_switch(self.settings, cs.mod_id, cs.name, body["on"])

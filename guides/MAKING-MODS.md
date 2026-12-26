@@ -57,7 +57,7 @@ Only `name` is needed. Fields any mod may use:
 | `patches` | one code patch file of the mod's own (instead of a `code/` folder) |
 | `set_defaults` | `true`: each code mod in `patches` starts as its `set` line's 0 or 1 says, until the player switches it |
 | `code_settings` | a preset: `{"sets": {"<mod id>/<set>": true}, "dials": {"<mod id>/<dial>": 1.3}}` switches other mods' code mods and sets their dials while this mod is on (see [Code mods](CODE-MODS.md)) |
-| `touches` | for mods that run an installer: the game files the installer changes. The manager then never switches it on beside a mod that replaces one of them, and takes such a mod out before the installer runs |
+| `touches` | for mods that run an installer: the game files the installer changes. The manager then never plays it beside a mod that brings one of these files whole (`romfs`), and takes every mod that changes one out before the installer runs; pictures, sounds, layouts and roster files go back in on top of what the installer made |
 | `workspace`, `shared_id` | written by Mod the Show Manager (the kind an automatic mod collects; the shared-list entry it came from); read here the same way |
 | `art`, `card`, `features`, `folders` | the card's art strip, title card, feature list and extra "Open ... folder" buttons |
 

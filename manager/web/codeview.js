@@ -73,9 +73,10 @@
   }
 
   /** The section's ALL ON / ALL OFF: ALL ON while any of its switches is off, else ALL OFF; targets are the code mods
-   *  it switches. null when none of its switches can be changed here (left out of the build or held by a preset). */
+   *  it switches. null when none of its switches can be changed here (left out of the build, or held by a
+   *  preset or its own mod). */
   function bulk(sec) {
-    const free = sec.sets.filter((s) => !s.problem && !s.set_by);
+    const free = sec.sets.filter((s) => !s.problem && !s.set_by && !s.kept_off);
     if (!free.length) return null;
     const on = free.some((s) => !s.switch);
     return { on, label: on ? "ALL ON" : "ALL OFF", targets: free.filter((s) => !!s.switch !== on) };

@@ -156,7 +156,10 @@ def layer_block(selected, all_mods: list, settings: Settings) -> str | None:
         reason = mods.unavailable_reason(mod)
         if reason:
             return reason if reason.startswith(mod.name) else f"{mod.name}: {reason}"
-    wanted = [m for m in ordered if mods.is_layer_mod(m)]
+    # only a whole file: pictures, layouts, sounds and roster files are built into the file that is there, the script's
+    # (they come out before it runs and go back in on what it made: applier._on_top)
+    wanted = [replace(m, textures=None, rosters=None, layouts=None, sounds=None) for m in ordered
+              if mods.is_layer_mod(m) and m.romfs is not None]
     by_id = {m.id: m for m in wanted}
     try:
         plan = layer.targets(wanted) if any(m.touches for m in ordered) else {}

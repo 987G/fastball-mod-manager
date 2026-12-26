@@ -71,6 +71,37 @@ class RelocateTests(CodeModsFixture):
         self.store("ours", self.signature())
         self.assertEqual(self.plan()["fly"].problem, "version")
 
+    def hooked(self) -> str:
+        """A mod with a set of places only, one of a hook only and one of both."""
+        return (LINE + "set call MLB_CALL 0\nhook call main 20 1e210813 c_call x0 x19   # C code of the runtime\n"
+                "set both MLB_BOTH 0\nsite both main 24 1e200808 1e210a73\nhook both main 28 1e200809 c_both\n"
+                "data both main 40 fnv64:0011223344556677 00\npage both 10 00\n")
+
+    def test_a_mod_with_hooks_is_all_or_nothing(self):
+        self.use_main(OLD)
+        self.make_mod("ours", patches=self.hooked())
+        self.assertEqual({n: (cs.problem, cs.checked) for n, cs in self.plan().items()},
+                         {"fly": (None, True), "call": (None, True), "both": (None, True)})
+        changed = OLD[:10] + [0x1E200777] + OLD[11:]   # one hook's word alone is another in this game
+        for name, main in (("moved", NEW), ("one word", changed)):
+            with self.subTest(name):
+                self.use_main(main)
+                self.store("ours", self.signature())   # "fly" could move by itself
+                all_mods = mods.load_all(self.settings)
+                plan = codemods.plan(self.settings, all_mods)
+                self.assertEqual([(cs.problem, cs.moved) for cs in plan], [("version", {})] * 3)
+                self.assertEqual(codemods.row_text(plan[1]), "Made for another game version, so it is left out.")
+                drop, only = codemods.build_filter(self.settings, all_mods, plan, {"ours"})
+                text, _ = patchsets.combine(all_mods, drop=drop, only=only, moves=codemods.moves(plan))
+                self.assertEqual([line for line in text.splitlines() if line and not line.startswith("#")], [])
+
+    def test_a_mod_with_hooks_leaves_the_others_alone(self):
+        self.use_main(NEW)
+        self.make_mod("ours", patches=self.hooked())
+        self.make_mod("other", patches="set still MLB_STILL 0\nsite still main 0 %08x 1e210a73\n" % NEW[0])
+        self.assertEqual({n: cs.problem for n, cs in self.plan().items()},
+                         {"fly": "version", "call": "version", "both": "version", "still": None})
+
     def test_pc_relative_word_never_moves(self):
         self.use_main(NEW)
         self.make_mod("ours", patches="set fly MLB_FLY 0\nsite fly main 20 1e210813 1e210813 94000010\n")

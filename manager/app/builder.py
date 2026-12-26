@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import codemods, config, mods, patchsets, procs, toolkit
+from . import codemods, config, hostmem, mods, patchsets, procs, toolkit
 from .config import MANAGER, Settings, write_json_atomic
 
 GAME_VERSION = config.GAME_VERSION
@@ -163,7 +163,8 @@ def gen_command(settings: Settings, out: Path, patch_file: Path | None,
     script = (["recomp/gen.py"] if root is None else
               ["-c", procs.BOOT, str(Path(root) / "recomp" / "gen.py")])
     argv = ([gen_python(settings), "-I", "-X", "utf8"] + script
-            + ["--exefs", str(_exefs(settings)), "--out", str(out), "--modules", GEN_MODULES])
+            + ["--exefs", str(_exefs(settings)), "--out", str(out), "--modules", GEN_MODULES,
+               "--jobs", str(hostmem.gen_jobs())])
     if patch_file is not None:
         argv += ["--patches", str(patch_file)]
     return argv
@@ -191,13 +192,15 @@ def build_command(settings: Settings, root: Path | None = None,
                 "--ninja", str(setup / "bin/ninja.exe"),
                 "--runtime-lib", runtime_lib,
                 "--gen", _from_toolkit(gen_dir(settings), root),
-                "--version", GAME_VERSION, "--out", _from_toolkit(settings.build_out, root)]
+                "--version", GAME_VERSION, "--out", _from_toolkit(settings.build_out, root),
+                "--jobs", str(hostmem.compiler_jobs())]
     return [procs.python_exe(), "-I", "tools/build.py",
             "--toolchain", str(setup / "llvm"),
             "--deps", str(setup / "runtime/deps"),
             "--ninja", str(setup / "bin/ninja.exe"),
             "--gen", str(gen_dir(settings)),
-            "--version", GAME_VERSION, "--out", str(settings.build_out)]
+            "--version", GAME_VERSION, "--out", str(settings.build_out),
+            "--jobs", str(hostmem.compiler_jobs())]
 
 
 def heads(branches: list[str], settings: Settings, missing_ok=()) -> dict[str, str]:

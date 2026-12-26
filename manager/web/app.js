@@ -2423,16 +2423,17 @@ function cantRow(s) {
 function codeRow(s, busy) {
   const blocked = !!s.problem;
   const w = CodeView.rowWords(s, false);
-  if (s.set_by && !blocked) {   // a preset mod that is on holds this switch: shown on and locked, a click says why
+  if ((s.set_by || s.kept_off) && !blocked) {   // a preset mod that is on, or its own mod, holds it: locked, a click says why
+    const why = s.kept_off || heldText(s.set_by);
     const sw = h("button", { class: "switch locked" + (s.switch ? " on" : ""), type: "button", role: "switch",
-      "aria-checked": s.switch ? "true" : "false", "aria-disabled": "true", title: heldText(s.set_by),
-      "data-key": "code:switch:" + codeKey(s), onclick: () => toast(heldText(s.set_by)) },
+      "aria-checked": s.switch ? "true" : "false", "aria-disabled": "true", title: why,
+      "data-key": "code:switch:" + codeKey(s), onclick: () => toast(why) },
     h("span", { class: "switch-text" }, s.switch ? "ON" : "OFF"), h("span", { class: "switch-knob" }));
     return h("div", { class: "code-row held" + (s.on ? " on" : ""), "data-key": "code:" + codeKey(s) },
       h("div", { class: "code-info" },
         codeTitle(s, w),
         w.desc ? h("p", { class: "code-desc" }, w.desc) : null,
-        h("p", { class: "code-line" }, `Set by ${s.set_by}.`),
+        h("p", { class: "code-line" }, s.kept_off || `Set by ${s.set_by}.`),
         (s.dials || []).map((d) => codeDial(s, d, busy))),
       h("div", { class: "lib-sw" }, sw));
   }

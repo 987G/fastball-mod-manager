@@ -28,7 +28,9 @@ Another game version (relocate.py): one of our own sets whose words don't fit is
 site that doesn't fit. Its signature comes from the mod's "<patch file>.near.json" (tools/sign_code.py) or from
 state\\code-near.json, where record_near keeps one for every site of our own that fitted a build. A set whose every
 such site is found at exactly one place (and none of whose words depends on where it sits) is built at the new places
-(CodeSet.moved; combine writes them, moves); otherwise it stays left out. Guest sets never move.
+(CodeSet.moved; combine writes them, moves); otherwise it stays left out. Guest sets never move. A patch file with
+`hook` lines (calls of the runtime's C code, which reads the game at fixed addresses) is all or nothing: none of its
+sets moves, and when one does not fit, all of them are left out.
 
 What is built (build_filter): our own sets but the left-out ones, and a guest set only while its mod is on and it is
 switched on, so a guest set's switch changes the build (Play rebuilds) and a guest set that is off can never stop a
@@ -121,6 +123,8 @@ class CodeSet:
     data: bool = False            # it has data or page lines (numbers the game reads)
     runtime: bool = False         # its switch is one its mod's runtime part reads ("runtime" env_on)
     mod_note: str = ""            # "Part of <its mod>." (patchsets.mod_note)
+    hooks: list = field(default_factory=list)   # (module, offset, original) of its calls of the runtime's C code
+    kept_off: bool = False        # one of ours that its mod's own "env_on" has at "0": off whatever its switch says
 
     @property
     def guest(self) -> bool:
@@ -243,6 +247,11 @@ def preset_refusal(state: dict, key: str) -> str | None:
     return f"{by} sets this while it is on; switch {by} off to change it." if by else None
 
 
+def kept_off_text(cs: CodeSet) -> str | None:
+    """Why the switch of a set its own mod keeps off can't be used, or None."""
+    return f"{cs.mod_name} keeps this off for now." if cs.kept_off else None
+
+
 def _save(settings: Settings, state: dict) -> None:
     write_json_atomic(_state_path(settings), {k: v for k, v in state.items() if k != "preset"})
 
@@ -345,15 +354,15 @@ def check_lines(text: str) -> tuple[bool, set[str]]:
 
 
 def _check_versions(settings: Settings, sets: list[CodeSet], builtin_sites=()) -> None:
-    """Mark every set with a site in a module the build doesn't translate "module", and one whose sites don't fit the
-    game's main / sdk "version"; `checked` when its words were read."""
+    """Mark every set with a site or hook in a module the build doesn't translate "module", and one whose sites or hooks
+    don't fit the game's main / sdk "version"; `checked` when its words were read."""
     for cs in sets:
-        if cs.problem is None and any(module not in MODULES for module, *_ in cs.sites):
+        if cs.problem is None and any(module not in MODULES for module, *_ in cs.sites + cs.hooks):
             cs.problem = "module"
     wanted: dict[str, set[int]] = {}
     for cs in sets:
         if cs.problem is None:
-            for module, offset, _orig, _words in cs.sites:
+            for module, offset, *_ in cs.sites + cs.hooks:
                 wanted.setdefault(module, set()).add(offset)
     found: dict[str, dict | None] = {}
     for module, offsets in wanted.items():
@@ -365,7 +374,7 @@ def _check_versions(settings: Settings, sets: list[CodeSet], builtin_sites=()) -
         if cs.problem is not None:
             continue
         readable = True
-        for module, offset, original, _words in cs.sites:
+        for module, offset, original, *_ in cs.sites + cs.hooks:
             table = found.get(module)
             if table is None:
                 readable = False
@@ -373,7 +382,12 @@ def _check_versions(settings: Settings, sets: list[CodeSet], builtin_sites=()) -
             if table.get(offset) != original:
                 cs.problem = "version"
                 break
-        cs.checked = cs.problem == "version" or (readable and bool(cs.sites))
+        cs.checked = cs.problem == "version" or (readable and bool(cs.sites or cs.hooks))
+    whole = {patchsets.path_key(cs.file) for cs in sets if cs.hooks}   # all or nothing
+    unfit = {patchsets.path_key(cs.file) for cs in sets if cs.problem == "version"} & whole
+    for cs in sets:
+        if cs.problem is None and patchsets.path_key(cs.file) in unfit:
+            cs.problem, cs.checked = "version", True
     stored = None
     # places a moved site may not land on: the built-in file's and every set's that stays at its own place
     # {(module, offset): who may share it}: None for nobody; a moved site's (file, offset in it, original word), so
@@ -381,7 +395,7 @@ def _check_versions(settings: Settings, sets: list[CodeSet], builtin_sites=()) -
     taken = {(m, o): None for m, o in builtin_sites}
     taken.update({(m, o): None for cs in sets if cs.problem is None for m, o, *_ in cs.sites})
     for cs in sets:
-        if cs.problem == "version" and not cs.guest:
+        if cs.problem == "version" and not cs.guest and patchsets.path_key(cs.file) not in whole:
             stored = _load_near(settings) if stored is None else stored
             _relocate(settings, cs, stored, taken)
             if cs.moved:
@@ -558,7 +572,8 @@ def plan(settings: Settings, all_mods, builtin: patchsets.Builtin | None = None)
                             info.description, info.tags, info.dials, origin, label, sites=info.sites,
                             file_hash=digest, use_default=getattr(mod, "set_defaults", False) and not guest,
                             data=info.data > 0, runtime=isinstance(runtime_env, dict) and info.env in runtime_env,
-                            mod_note=patchsets.mod_note(mod))
+                            mod_note=patchsets.mod_note(mod), hooks=info.hooks,
+                            kept_off=not guest and isinstance(runtime_env, dict) and str(runtime_env.get(info.env)) == "0")
                     for info in patchsets.parse(text)]
             if guest:
                 ok, bad = check_lines(text)
@@ -774,14 +789,14 @@ def screen_description(cs: CodeSet, notes: dict | None = None) -> str:
 def default_on(cs: CodeSet) -> bool:
     """Without a stored switch: guest sets start off; our own start on, or as their `set` line says when their mod
     asks for that (mod.json "set_defaults": the Arcade mod, whose sets a player picks one by one)."""
-    if cs.guest:
+    if cs.guest or cs.kept_off:
         return False
     return cs.default == 1 if cs.use_default else True
 
 
 def is_on(cs: CodeSet, mod_on: bool, state: dict) -> bool:
     """Whether the set runs: its mod is on, it is not left out, and its switch (or its default) is on."""
-    if not mod_on or cs.problem is not None:
+    if not mod_on or cs.problem is not None or cs.kept_off:
         return False
     preset = state.get("preset", {}).get("sets", {}).get(cs.key)
     if preset is not None:
