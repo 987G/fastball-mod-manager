@@ -291,7 +291,8 @@ class App:
                 if mods.is_layer_mod(mod):   # its state depends on the selection and the library order
                     result[mod.id] = applier.layer_status(mod, self.settings, selected, all_mods)
                 else:
-                    result[mod.id] = applier.is_installed(mod, self.settings, profile)
+                    result[mod.id] = (applier.is_installed(mod, self.settings, profile) if mod.id in selected
+                                      else applier.in_game(mod, self.settings, all_mods, profile))
             except applier.PackNote as note:  # a pack part-way: the next Play finishes it
                 result[mod.id] = None
                 if note.kind == "stale":  # a layout recipe that no longer fits: Play refuses it
@@ -686,9 +687,7 @@ class App:
     @staticmethod
     def _files_in_game(mod, settings: Settings, what: str, all_mods: list) -> bool:
         try:
-            if mods.is_layer_mod(mod):
-                return applier.in_game(mod, settings, all_mods)
-            return applier.is_installed(mod, settings)
+            return applier.in_game(mod, settings, all_mods)
         except applier.StepFailed as err:
             raise _Stopped(f"Cannot tell whether {mod.name}'s files are in the game, so it was "
                            f"not {what}.\n{err}") from None

@@ -159,14 +159,14 @@ def layer_status(mod: Mod, settings: Settings, selected: set[str], all_mods: lis
 
 
 def in_game(mod: Mod, settings: Settings, all_mods: list[Mod], profile=None) -> bool:
-    """Whether a mod that is switched off still has files in the game (a script mod's status; a
-    game-file mod: recorded by the layer). A mod with no file steps and no game-file parts
+    """Whether a mod that is switched off still has files in the game (a script mod's status, also when
+    only a part or an older version is there: _present; a game-file mod: recorded by the layer). A mod with no file steps and no game-file parts
     (runtime-only, or an empty new one) has nothing in the game. StepFailed when that cannot be said."""
     if not mod.has_files:
         return False
     if mods.is_layer_mod(mod):
         return layer_status(mod, settings, set(), all_mods)
-    return is_installed(mod, settings, profile)
+    return _present(mod, _status(mod, settings, profile))
 
 
 def is_installed(mod: Mod, settings: Settings, profile=None) -> bool:
@@ -177,10 +177,39 @@ def is_installed(mod: Mod, settings: Settings, profile=None) -> bool:
         return False
     if mods.is_layer_mod(mod):
         return layer_status(mod, settings, {mod.id}, [mod])
+    return _installed(mod, _status(mod, settings, profile))
+
+
+def _status(mod: Mod, settings: Settings, profile=None) -> str:
+    """What the script mod's status step says; StepFailed when it fails."""
     code, output = _run(mod, "status", settings, profile=profile)
     if code != 0:
         raise StepFailed(mod.id, _tail(output), what=f"status check failed (exit {code})")
+    return output
+
+
+def _installed(mod: Mod, output: str) -> bool:
     return re.search(mod.files["installed_when"], output) is not None
+
+
+def _present(mod: Mod, output: str) -> bool:
+    """Whether any of the script mod's files are in the game: all of them ("installed_when"), or, when the mod says how
+    its status tells that, some or an older version's ("present_when"), as after an update until the next Play."""
+    some = mod.files.get("present_when")
+    return _installed(mod, output) or (isinstance(some, str) and re.search(some, output) is not None)
+
+
+def _on_top(steps: list[tuple[str, str]], by_id: dict[str, Mod], settings: Settings) -> set[str]:
+    """The game-file mods that are in the game now in a file that a script of `steps` changes ("touches"). They have to
+    come out before it runs: it would take their file for the game's own, or put the game's over theirs. A script mod
+    that does not say which files it changes may change any, so then it is every one of them."""
+    scripts = [by_id[step[1]] for step in steps if step != SYNC and step[1] in by_id]
+    if any(not mod.touches for mod in scripts):
+        return layer.recorded_mods(settings)
+    keys = {packs.key(rel) for mod in scripts for rel in mod.touches}
+    if not keys:
+        return set()
+    return {mod_id for k, entry in layer._read_layer(settings).items() if k in keys for mod_id in entry.get("from", [])}
 
 
 def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
@@ -189,8 +218,10 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
     A script mod whose last step was interrupted or failed (journal) gets a step toward the
     selection whatever its status says: the status reads one marker, the scripts change
     several files, so a half-done step can look done. Journal ids that are no script mod
-    are ignored, and so are mods that are a part of the manager now (mods.RETIRED). Game-file
-    mods get one ("sync", "layer") step when the layer would change (or its last run did not finish)."""
+    are ignored, and so are mods that are a part of the manager now (mods.RETIRED). A mod that is off is
+    uninstalled when any of its files are in the game (_present). Game-file mods get one ("sync", "layer")
+    step when the layer would change (or its last run did not finish), and when apply() has to take one of
+    them out for a script (_on_top) and it is to stay."""
     pending = pending_from_journal(settings)
     redo = {mod_id for action, mod_id in pending if (action, mod_id) != SYNC}
     uninstalls, installs = [], []
@@ -203,10 +234,11 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
             else:
                 uninstalls.append(("uninstall", mod.id))
             continue
-        installed = is_installed(mod, settings, profile)
-        if mod.id in selected and not installed:
-            installs.append(("install", mod.id))
-        elif mod.id not in selected and installed:
+        status = _status(mod, settings, profile)
+        if mod.id in selected:
+            if not _installed(mod, status):
+                installs.append(("install", mod.id))
+        elif _present(mod, status):
             uninstalls.append(("uninstall", mod.id))
     wanted = layer_mods(selected, all_mods, settings)
     try:
@@ -214,7 +246,8 @@ def plan(selected: set[str], all_mods: list[Mod], settings: Settings,
             rel = next(iter(layer.missing_files(settings, mod)), None)
             if rel is not None:
                 raise PackRefused(mod.id, missing_text(mod, rel))
-        sync = SYNC in pending or layer.needs_sync(settings, wanted)
+        sync = (SYNC in pending or layer.needs_sync(settings, wanted)
+                or bool(_on_top(uninstalls + installs, {m.id: m for m in all_mods}, settings) & {m.id for m in wanted}))
     except (layer.LayerError, packs.PackError, OSError) as err:
         raise _layer_refused(err) from err
     return uninstalls + installs + ([SYNC] if sync else [])
@@ -232,6 +265,8 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
           log: Callable[[str], None], profile=None, selected: set[str] | None = None) -> None:
     """Run each step's script in order ({profile} = `profile`), journaling it before and after.
     The ("sync", "layer") step builds the game files of the `selected` mods (required with it).
+    Game-file mods that lie over a file one of the scripts changes come out first (_on_top); the sync
+    step puts back those that stay, or without one the next Play does.
     Refuses (GameRunning) before touching anything while mlb.exe runs and there are
     steps; with no steps it changes nothing (not even the journal) and never refuses.
     Stops at the first failing step (StepFailed). Steps an earlier apply left
@@ -248,6 +283,19 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
         if (action, mod_id) != SYNC and mod_id in by_id and mods.is_layer_mod(by_id[mod_id]):
             raise ValueError(f"{mod_id} is a game-file mod: take it out with the layer sync step")
 
+    try:
+        out = _on_top(steps, by_id, settings)
+        if any(action == "install" for action, _mod_id in steps) and any(layer.foreign_files(settings, i) for i in out):
+            out = set()   # an uninstall once ran over a pack's file (up to 2026.12.20): this install puts right what the
+            #               pack was laid over, and only then can the pack come out
+        stay = layer.recorded_mods(settings) - out if out else set()
+    except layer.LayerError as err:
+        raise _layer_refused(err) from err
+    order = [(step, selected) for step in steps]
+    if out:
+        log(f"Taking the game files of {', '.join(sorted(by_id[i].name if i in by_id else i for i in out))} out first.")
+        order.insert(0, (SYNC, stay))
+
     def carries(e) -> bool:   # an unfinished step of a script mod, or of the layer
         step = tuple(e["step"])
         if step == SYNC:
@@ -257,7 +305,7 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
 
     carried = [e for e in _pending_entries(settings) if carries(e)]
     entries = list(carried)
-    for action, mod_id in steps:
+    for (action, mod_id), chosen in order:
         step = (action, mod_id)
         entries = [e for e in entries
                    if not (any(e is c for c in carried)
@@ -268,7 +316,7 @@ def apply(steps: list[tuple[str, str]], all_mods: list[Mod], settings: Settings,
         _write_journal(settings, entries)
         try:
             if step == SYNC:
-                code, output = _run_layer(layer_mods(selected, all_mods, settings), all_mods,
+                code, output = _run_layer(layer_mods(chosen, all_mods, settings), all_mods,
                                           settings, log)
             else:
                 code, output = _run(by_id[mod_id], action, settings, log, profile)

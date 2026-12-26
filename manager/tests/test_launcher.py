@@ -134,6 +134,18 @@ class PatchSwitchTests(unittest.TestCase):
         self.assertEqual((on["MLB_FAST"], on["MLB_SLOW"]), ("1", "0"))
         self.assertEqual((off["MLB_FAST"], off["MLB_SLOW"]), ("1", "0"))
 
+    def test_a_set_switched_off_by_hand_is_off_although_the_mod_names_its_switch(self):
+        """Pitching++ and Hitting++ name all their switches in env_on: turning one off on CODE MODS did nothing."""
+        from app import codemods
+        self.patchy.runtime = {"branch": "b", "env_on": {"MLB_FAST": "1", "MLB_SLOW": "1", "MLB_OTHER": "1.07"},
+                               "env_off": {}}
+        self.assertEqual([self._env({"patchy"})[k] for k in ("MLB_FAST", "MLB_SLOW")], ["1", "1"])
+        codemods.set_switch(self.settings, "patchy", "slow", False)
+        env = self._env({"patchy"})
+        self.assertEqual([env[k] for k in ("MLB_FAST", "MLB_SLOW", "MLB_OTHER")], ["1", "0", "1.07"])
+        codemods.set_switch(self.settings, "patchy", "slow", True)
+        self.assertEqual(self._env({"patchy"})["MLB_SLOW"], "1")
+
     def test_patch_only_mod_uses_combined_exe(self):
         s = self.settings
         all_mods = [self.patchy, self.plain]

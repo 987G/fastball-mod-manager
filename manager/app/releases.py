@@ -780,8 +780,7 @@ def remove(mod_id: str, settings: Settings, log: Log) -> None:
                                "once so they are taken out, then remove it.")
         if mod and mod.has_files:
             try:
-                in_game = (applier.in_game(mod, settings, mods.load_all(settings))
-                           if mods.is_layer_mod(mod) else applier.is_installed(mod, settings))
+                in_game = applier.in_game(mod, settings, mods.load_all(settings))
             except applier.StepFailed as err:
                 raise ReleaseError(f"Cannot tell whether {name}'s files are still in the game "
                                    f"({err}); fix that first, then remove it.") from None

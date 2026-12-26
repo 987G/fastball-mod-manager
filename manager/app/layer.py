@@ -1636,8 +1636,8 @@ def _index_spellings(settings) -> dict[str, str]:
 
 def _foreign_text(rel: str) -> str:
     return (f"{rel} in the game was changed by something else since the manager last wrote it, so "
-            "nothing was changed. Put the game's original file back (or switch off the mods that "
-            "change it and press Play), then try again.")
+            "nothing was changed. If you switched a mod off just before this, switch it on again and press "
+            "Play. Otherwise put the game's original file back, then try again.")
 
 
 def _check_backup(settings, entry: dict) -> Path:

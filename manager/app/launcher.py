@@ -293,7 +293,7 @@ def exe_for(selected: set[str], all_mods: list, settings: Settings) -> Path:
 def launch_env(selected: set[str], all_mods: list, settings: Settings, profile) -> dict[str, str]:
     """The game's environment: the install's paths, every code patch set's switch ("1" when its
     mod is selected and the set is switched on, codemods.env_values; else "0"), then the manifests'
-    env_on / env_off, which win."""
+    env_on / env_off, which win, but not over a set the player switched off (codemods.switched_off)."""
     env = dict(os.environ)
     env["MLB_EXEFS"] = str(Path(settings.game) / "game" / "exefs")
     env["MLB_ROMFS"] = str(Path(settings.game) / "game" / "romfs")
@@ -306,6 +306,7 @@ def launch_env(selected: set[str], all_mods: list, settings: Settings, profile) 
         values = mod.runtime.get("env_on" if mod.id in selected else "env_off") or {}
         for key, value in mods.expand(values, mod, settings).items():
             env[key] = _norm(str(value))
+    env.update(dict.fromkeys(codemods.switched_off(sets, set(selected), codemods.load_state(settings)), "0"))
     return env
 
 

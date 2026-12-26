@@ -85,7 +85,7 @@ class ApplierTests(unittest.TestCase):
         self.assertEqual((mod.folder / "seen").read_text(), r"P:\here")
         self.assertTrue(applier.is_installed(mod, self.settings, profile))
         self.assertFalse(applier.is_installed(mod, self.settings, Path(r"Q:\else")))
-        with mock.patch("app.applier.is_installed", return_value=True) as check:
+        with mock.patch("app.applier._status", return_value="MARKER: modded") as check:
             applier.plan({"a"}, [mod], self.settings, profile)
         check.assert_called_once_with(mod, self.settings, profile)
 

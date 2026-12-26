@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from app import __main__ as app_main
+from app import applier, __main__ as app_main
 from app import builder, config, extras, fastball, launcher, mods, server
 from tests import make_game, test_extras
 
@@ -29,6 +29,14 @@ BETA = {"name": "Beta", "order": 20, "art": "ART_B", "description": "b",
         "runtime": {"branch": "br/beta", "env_on": {}, "env_off": {}}}
 BUILD_STATE = {"exe": None, "built_from": None, "needed": {}, "up_to_date": False,
                "last_error": None}
+
+
+_REAL_IN_GAME = applier.in_game
+
+
+def _in_game(mod, settings, all_mods, profile=None):
+    return (_REAL_IN_GAME(mod, settings, all_mods, profile) if mods.is_layer_mod(mod) or not mod.has_files
+            else applier.is_installed(mod, settings, profile))
 
 
 class ServerTests(unittest.TestCase):
@@ -57,6 +65,7 @@ class ServerTests(unittest.TestCase):
         patches = [
             mock.patch("app.builder.state", return_value=BUILD_STATE),
             mock.patch("app.applier.is_installed", return_value=True),
+            mock.patch("app.applier.in_game", _in_game),   # a script mod that is off: as the line above says
             mock.patch("app.procs.running_games", return_value=[]),
         ]
         for p in patches:

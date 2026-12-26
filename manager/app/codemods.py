@@ -829,6 +829,14 @@ def env_values(settings: Settings, all_mods, selected, sets=None) -> dict[str, s
     return out
 
 
+def switched_off(cs_sets, selected, state: dict) -> set[str]:
+    """The switches of the sets that the player (or a preset) turned off while their mod is on. They win over the mod's
+    own "env_on", which names every switch of the mod: without this, turning off one set of it changed nothing."""
+    preset = state.get("preset", {}).get("sets", {})
+    return {cs.env for cs in cs_sets if cs.env and cs.mod_id in selected and cs.problem is None
+            and preset.get(cs.key, state["sets"].get(cs.key)) is False}
+
+
 # ---- Start-up Switches ----------------------------------------------------------------------------------------
 STARTUP_REL = "BOOT/CONFIG_MAIN_USER.TXT"
 _MAY_DO_NOTHING = "Developer switch; it may do nothing."
